@@ -31,7 +31,7 @@ fn raw_put_i64(value: i64) -> Vec<u8> {
     rayrust::sys::clear_error();
     let bytes =
         unsafe { rayrust::sys::ray_put(data.as_ptr() as *const std::os::raw::c_char, data.len()) };
-    let guard = rayrust::sys::CBytesGuard::from(bytes).unwrap_or_else(|| {
+    let guard = unsafe { rayrust::sys::CBytesGuard::from_owned_ffi(bytes) }.unwrap_or_else(|| {
         panic!(
             "ray_put failed: {:?}",
             rayrust::sys::last_error().unwrap_or_else(|| "no error recorded".to_string())
@@ -46,7 +46,7 @@ fn raw_get_it(id: &[u8]) -> i64 {
     let bytes = unsafe {
         rayrust::sys::ray_get(id.as_ptr() as *const std::os::raw::c_char, id.len(), 5000)
     };
-    let guard = rayrust::sys::CBytesGuard::from(bytes).unwrap_or_else(|| {
+    let guard = unsafe { rayrust::sys::CBytesGuard::from_owned_ffi(bytes) }.unwrap_or_else(|| {
         panic!(
             "ray_get failed: {:?}",
             rayrust::sys::last_error().unwrap_or_else(|| "no error recorded".to_string())

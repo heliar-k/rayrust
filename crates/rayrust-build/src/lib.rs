@@ -84,8 +84,27 @@ pub fn parse_ray_version(raw: &str) -> Result<(u32, u32, u32), String> {
     Ok((major, minor, patch))
 }
 
+/// `2.56.1rc0`、`2.56.1.dev0` 这类预发布版本不是正式版。
+pub fn is_prerelease(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(dot) = trimmed.match_indices('.').nth(1).map(|(i, _)| i) else {
+        return false;
+    };
+    let patch = &trimmed[dot + 1..];
+    let digits = patch.bytes().take_while(|b| b.is_ascii_digit()).count();
+    !patch[digits..].is_empty()
+}
+
 pub fn check_minimum_ray_version(version: &str) -> Result<(), String> {
     let parsed = parse_ray_version(version)?;
+    // 预发布版本的 ABI 与正式版不保证一致，不能因为 `2.56.1rc0` 解析出 (2, 56, 1)
+    // 就当成 2.56.1 放过去。
+    if is_prerelease(version) {
+        return Err(format!(
+            "Ray {} is a pre-release; rayrust requires a released Ray >= {MIN_SUPPORTED_RAY_VERSION}",
+            version.trim()
+        ));
+    }
     if parsed < MIN_SUPPORTED_RAY_VERSION_TUPLE {
         return Err(format!(
             "Ray {} is unsupported; rayrust requires Ray >= {MIN_SUPPORTED_RAY_VERSION}",
@@ -159,7 +178,9 @@ pub fn format_warning(sdk: &Sdk, source: Source) -> String {
 pub struct Args {
     pub ray_cpp_dir: Option<PathBuf>,
     pub ray_version: String,
-    pub cache_root: PathBuf,
+    /// 缓存根目录。`RAYRUST_CACHE_DIR`/`HOME`/`USERPROFILE` 都没有时为 `None`：
+    /// 只用 `RAY_CPP_DIR` 或 pip 安装的构建不需要它，用到时再向用户要。
+    pub cache_root: Option<PathBuf>,
     pub python3: Option<PathBuf>,
     pub download: bool,
 }
@@ -223,15 +244,15 @@ pub fn from_env() -> Result<Args, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_RAY_VERSION.to_string());
     let cache_root = match env::var("RAYRUST_CACHE_DIR").ok().filter(|s| !s.is_empty()) {
-        Some(dir) => resolve_env_path(&dir),
+        Some(dir) => Some(resolve_env_path(&dir)),
+        // Windows 通常没有 HOME（用户环境变量是 USERPROFILE）；都缺时先记 None，
+        // RAY_CPP_DIR / python3 路径不受影响，真正要用缓存目录时才报错。
         None => match env::var("HOME").ok().filter(|s| !s.is_empty()) {
-            Some(home) => PathBuf::from(home).join(".cache").join("rayrust"),
-            None => {
-                return Err(
-                    "HOME is not set; please set RAYRUST_CACHE_DIR to specify the Ray C++ SDK cache directory"
-                        .to_string(),
-                );
-            }
+            Some(home) => Some(PathBuf::from(home).join(".cache").join("rayrust")),
+            None => env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache").join("rayrust")),
         },
     };
     let download = match env::var("RAYRUST_DOWNLOAD") {
@@ -377,17 +398,21 @@ fn check_sdk_dir(dir: &Path) -> Result<(), String> {
         .ok()
         .map(|entries| {
             entries.flatten().any(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("libray_api")
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                // `libray_api.so`（linux）/ `libray_api.dylib`（macOS）/ `ray_api.lib`
+                // （Windows）—— 三种平台的库名前缀不同。
+                (name.starts_with("libray_api") || name.starts_with("ray_api"))
                     && entry.path().is_file()
             })
         })
         .unwrap_or(false);
 
     if !has_lib {
-        return Err(format!("missing `libray_api*` in {}", lib_dir.display()));
+        return Err(format!(
+            "missing `libray_api*` or `ray_api*` in {}",
+            lib_dir.display()
+        ));
     }
 
     Ok(())
@@ -629,6 +654,11 @@ fn probe_parent_version_py(cpp_dir: &Path) -> Option<String> {
 /// 2. `cpp_dir/../_version.py` (`version = "..."` or `version = '...'`).
 ///
 /// Unreadable, non-ELF, or stripped files without `../_version.py` return `None`.
+/// 探测 SDK 的 Ray 版本：先读 `lib/libray_api.so` 的 ELF 符号表里的
+/// `kRayVersion`，读不到再退回 `../_version.py`。
+///
+/// ELF 探测只对 Linux 有效：macOS 的 `.dylib` 与 Windows 的 `.lib` 没有 ELF `.symtab`，
+/// 那边直接走 `_version.py`。两边都读不到时返回 `None`，由调用方决定用请求的版本号。
 pub fn probe_sdk_version(cpp_dir: &Path) -> Option<String> {
     let so_path = cpp_dir.join("lib").join("libray_api.so");
     if so_path.is_file() {
@@ -640,14 +670,18 @@ pub fn probe_sdk_version(cpp_dir: &Path) -> Option<String> {
 }
 
 const PYTHON_PROBE_SCRIPT: &str = "\
-import ray, os, sys
-ver = getattr(ray, '__version__', '')
-for p in sys.path:
-    c = os.path.join(p, 'ray', 'cpp')
-    h = os.path.join(c, 'include', 'ray', 'api.h')
-    ld = os.path.join(c, 'lib')
-    if os.path.exists(h) and os.path.isdir(ld) and any(f.startswith('libray_api') for f in os.listdir(ld)):
-        print(f'{c}\\t{ver}'); break
+import os, ray
+# 只信任 `import ray` 实际解析到的那份安装：sys.path 里可能同时存在 venv 的 ray（无
+# cpp）与 site-packages 的 ray/cpp，把 venv 的 __version__ 配到别的安装的 cpp 目录上
+# 会同时造成假阳性与假阴性。
+root = ray.__path__[0] if ray.__path__ else None
+cpp = os.path.join(root, 'cpp') if root else None
+h = os.path.join(cpp, 'include', 'ray', 'api.h') if cpp else None
+ld = os.path.join(cpp, 'lib') if cpp else None
+if h and os.path.exists(h) and ld and os.path.isdir(ld) and any(
+    f.startswith('libray_api') or f.startswith('ray_api') for f in os.listdir(ld)
+):
+    print(f'{cpp}\\t{ray.__version__}')
 ";
 
 fn probe_python(python3: &Path) -> Result<Option<(PathBuf, String)>, String> {
@@ -730,7 +764,14 @@ fn resolve_inner(
 
     let platform_supported = match platform_tag(env::consts::OS, env::consts::ARCH) {
         Ok(platform) => {
-            let cached = cache_dir(&args.cache_root, &args.ray_version, platform);
+            let cache_root = args.cache_root.as_ref().ok_or_else(|| {
+                ResolveFailure::Fatal(
+                    "neither RAYRUST_CACHE_DIR, HOME, nor USERPROFILE is set; please set \
+                     RAYRUST_CACHE_DIR to specify the Ray C++ SDK cache directory"
+                        .to_string(),
+                )
+            })?;
+            let cached = cache_dir(cache_root, &args.ray_version, platform);
             match build_sdk(&cached, args.ray_version.clone(), None) {
                 Ok(mut sdk) => {
                     if let Some(probed) = probe_sdk_version(&sdk.cpp_dir) {
@@ -740,10 +781,43 @@ fn resolve_inner(
                                 cached.display()
                             ))
                         })?;
+                        // 缓存目录名里的版本号只是名字：目录内容可能被手工拷贝或损坏。
+                        // 探测出的版本与请求的不一致时不能把内容当成请求的版本用——
+                        // Linux 侧的 build.rs 还会再核一次，其他平台就静默链接了。
+                        // 与 Env 分支同样的处理：跳过这个缓存条目，交给下载分支。
+                        if !version_matches(&probed, &args.ray_version) {
+                            checked.push(format!(
+                                "cache ({}): contains Ray {} but {} was requested",
+                                cached.display(),
+                                probed,
+                                args.ray_version
+                            ));
+                        } else {
+                            let pin_path =
+                                pin_file_path(cache_root, &args.ray_version, platform);
+                            match read_pin_file(&pin_path) {
+                                Ok(digest) => sdk.sha256 = digest,
+                                Err(err) => println!(
+                                    "cargo:warning=rayrust-build: {err}; treating the cached SDK as \
+                                     unverified and continuing"
+                                ),
+                            }
+                            return Ok((sdk, Source::Cache));
+                        }
+                    } else {
+                        // 探测不到版本（非 ELF 平台、symtab 被剔）：目录名里的版本号是
+                        // 唯一标识，维持原行为。
+                        let pin_path =
+                            pin_file_path(cache_root, &args.ray_version, platform);
+                        match read_pin_file(&pin_path) {
+                            Ok(digest) => sdk.sha256 = digest,
+                            Err(err) => println!(
+                                "cargo:warning=rayrust-build: {err}; treating the cached SDK as \
+                                 unverified and continuing"
+                            ),
+                        }
+                        return Ok((sdk, Source::Cache));
                     }
-                    let pin_path = pin_file_path(&args.cache_root, &args.ray_version, platform);
-                    sdk.sha256 = read_pin_file(&pin_path).map_err(ResolveFailure::Fatal)?;
-                    return Ok((sdk, Source::Cache));
                 }
                 Err(e) => checked.push(format!("cache ({}): {e}", cached.display())),
             }
@@ -824,20 +898,23 @@ fn unsupported_platform_panic(resolve_err: &str) -> String {
 
 pub fn download(args: &Args, platform: &str) -> Result<Sdk, String> {
     check_minimum_ray_version(&args.ray_version)?;
-    let target_dir = cache_dir(&args.cache_root, &args.ray_version, platform);
-    let pin_path = pin_file_path(&args.cache_root, &args.ray_version, platform);
-    fs::create_dir_all(&args.cache_root).map_err(|e| {
-        format!(
-            "failed to create cache root {}: {e}",
-            args.cache_root.display()
-        )
+    let cache_root = args.cache_root.as_ref().ok_or_else(|| {
+        "neither RAYRUST_CACHE_DIR, HOME, nor USERPROFILE is set; please set \
+         RAYRUST_CACHE_DIR to specify the Ray C++ SDK cache directory"
+            .to_string()
+    })?;
+    let target_dir = cache_dir(cache_root, &args.ray_version, platform);
+    let pin_path = pin_file_path(cache_root, &args.ray_version, platform);
+    fs::create_dir_all(cache_root).map_err(|e| {
+        format!("failed to create cache root {}: {e}", cache_root.display())
     })?;
 
     let pid = process::id();
-    let wheel_path = args
-        .cache_root
-        .join(format!("ray_cpp-{}-{platform}-{pid}.whl", args.ray_version));
-    let tmp_extract = args.cache_root.join(format!(
+    let wheel_path = cache_root.join(format!(
+        "ray_cpp-{}-{platform}-{pid}.whl",
+        args.ray_version
+    ));
+    let tmp_extract = cache_root.join(format!(
         "ray_cpp-extract-{}-{platform}-{pid}",
         args.ray_version
     ));
@@ -875,6 +952,10 @@ fn download_into(
             "--fail",
             "--connect-timeout",
             "60",
+            // `--connect-timeout` 只管建立连接；传输中途停下来会无限挂住，所以再加一个
+            // 总的传输时长上限。
+            "--max-time",
+            "1800",
             "--retry",
             "3",
             "-L",
@@ -924,15 +1005,37 @@ fn download_into(
     let extracted_cpp = tmp_extract.join("ray").join("cpp");
     check_sdk_dir(&extracted_cpp)?;
 
-    move_extracted_sdk(&extracted_cpp, target_dir)?;
+    move_extracted_sdk(&extracted_cpp, target_dir, version)?;
 
     write_pin_file(pin_path, &wheel.sha256, pid)?;
     build_sdk(target_dir, version.to_string(), Some(wheel.sha256))
 }
 
-fn move_extracted_sdk(extracted_cpp: &Path, target_dir: &Path) -> Result<(), String> {
+fn move_extracted_sdk(
+    extracted_cpp: &Path,
+    target_dir: &Path,
+    requested_version: &str,
+) -> Result<(), String> {
     // Concurrent cold-start build scripts may download in parallel and race on rename; keep existing valid dir.
     if let Err(rename_err) = fs::rename(extracted_cpp, target_dir) {
+        if check_sdk_dir(target_dir).is_ok() {
+            // 收下既有目录前先核对内容版本：目录结构合法但版本不同（手工拷贝、
+            // 下载分支被跳过后的残留）时，调用方随即会把刚下载的 wheel 的
+            // digest 写进 pin 文件并当作「已验证」——而磁盘上链接的是旧 SDK。
+            // 拒绝并指路删除重建。探测不到版本的平台（非 ELF、symtab 被剔）
+            // 维持「结构合法即收下」的原行为，那里没有别的判定手段。
+            if let Some(probed) = probe_sdk_version(target_dir) {
+                if !version_matches(&probed, requested_version) {
+                    return Err(format!(
+                        "the Ray C++ SDK directory {} contains Ray {} but {} was \
+                         requested (rename lost the race to a different SDK); delete it and rebuild",
+                        target_dir.display(),
+                        probed,
+                        requested_version
+                    ));
+                }
+            }
+        }
         if check_sdk_dir(target_dir).is_err() {
             if target_dir.exists() {
                 return Err(format!(
@@ -955,7 +1058,16 @@ fn move_extracted_sdk(extracted_cpp: &Path, target_dir: &Path) -> Result<(), Str
 fn fetch_index(version: &str) -> Result<String, String> {
     let api_url = format!("https://pypi.org/pypi/ray-cpp/{version}/json");
     let output = Command::new("curl")
-        .args(["-sS", "--fail", "--connect-timeout", "30", "-L", &api_url])
+        .args([
+            "-sS",
+            "--fail",
+            "--connect-timeout",
+            "30",
+            "--max-time",
+            "300",
+            "-L",
+            &api_url,
+        ])
         .output()
         .map_err(|e| format!("curl not available or failed when fetching {api_url}: {e}"))?;
 
@@ -1026,6 +1138,25 @@ pub fn select_wheel(json: &str, version: &str, platform: &str) -> Result<Wheel, 
         "no ray_cpp wheel found for version {version} on platform {platform} (tried {})",
         WHEEL_TAGS.join(", ")
     ))
+}
+
+/// 把影响 SDK 解析的环境变量告诉 cargo。
+///
+/// 三个 `build.rs` 都依赖同一组变量，各写一份时只要有一处忘了加，改那个变量就不会
+/// 触发重新跑构建脚本。
+pub fn emit_rerun_directives() {
+    for var in [
+        "RAY_CPP_DIR",
+        "RAY_VERSION",
+        "RAYRUST_CACHE_DIR",
+        "RAYRUST_DOWNLOAD",
+        "HOME",
+        "PWD",
+        "PATH",
+        "PYTHONPATH",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
 }
 
 pub fn resolve_or_download() -> Sdk {
@@ -1153,7 +1284,7 @@ mod tests {
         let args = Args {
             ray_cpp_dir: Some(env_sdk.clone()),
             ray_version: DEFAULT_RAY_VERSION.to_string(),
-            cache_root: cache_root.clone(),
+            cache_root: Some(cache_root.clone()),
             python3: None,
             download: false,
         };
@@ -1166,7 +1297,7 @@ mod tests {
         let cache_args = Args {
             ray_cpp_dir: None,
             ray_version: DEFAULT_RAY_VERSION.to_string(),
-            cache_root,
+            cache_root: Some(cache_root.clone()),
             python3: None,
             download: false,
         };
@@ -1187,7 +1318,7 @@ mod tests {
         let args = Args {
             ray_cpp_dir: Some(unnormalized),
             ray_version: DEFAULT_RAY_VERSION.to_string(),
-            cache_root: base.join("cache"),
+            cache_root: Some(base.join("cache")),
             python3: None,
             download: false,
         };
@@ -1237,7 +1368,7 @@ mod tests {
         let args = Args {
             ray_cpp_dir: Some(empty_env_sdk.clone()),
             ray_version: DEFAULT_RAY_VERSION.to_string(),
-            cache_root,
+            cache_root: Some(cache_root.clone()),
             python3: None,
             download: false,
         };
@@ -1267,7 +1398,7 @@ mod tests {
         let args = Args {
             ray_cpp_dir: None,
             ray_version: DEFAULT_RAY_VERSION.to_string(),
-            cache_root: cache_root.clone(),
+            cache_root: Some(cache_root.clone()),
             python3: None,
             download: false,
         };
@@ -1522,7 +1653,7 @@ mod tests {
         let args = Args {
             ray_cpp_dir: None,
             ray_version: "2.60.1".to_string(),
-            cache_root: cache_root.clone(),
+            cache_root: Some(cache_root.clone()),
             python3: None,
             download: false,
         };
@@ -1532,27 +1663,12 @@ mod tests {
         assert_eq!(sdk.sha256.as_deref(), Some(digest));
 
         fs::write(&pin, "deadbeef\n").expect("corrupt pin file");
-        let err = resolve(&args).unwrap_err();
-        assert!(
-            err.contains("invalid pin file"),
-            "err should say invalid pin file, got: {err}"
-        );
-        assert!(
-            err.contains(&pin.display().to_string()),
-            "err should mention pin path {}, got: {err}",
-            pin.display()
-        );
-        assert!(
-            err.contains("deadbeef"),
-            "err should mention deadbeef, got: {err}"
-        );
-        assert!(
-            err.contains("Delete"),
-            "err should instruct user to Delete the pin file, got: {err}"
-        );
-        assert!(
-            err.contains("RAYRUST_DOWNLOAD=1"),
-            "err should mention rebuilding with RAYRUST_DOWNLOAD=1, got: {err}"
+        // pin 文件损坏不能把这次构建变成 Fatal：删除后重下就是文档里的恢复路径。
+        let (sdk, source) = resolve(&args).expect("corrupt pin file must not be fatal");
+        assert_eq!(source, Source::Cache);
+        assert_eq!(
+            sdk.sha256, None,
+            "a corrupt pin file must leave the cached SDK unverified"
         );
     }
 
@@ -1566,7 +1682,7 @@ mod tests {
         let args = Args {
             ray_cpp_dir: None,
             ray_version: "2.60.1".to_string(),
-            cache_root: base.join("empty-cache"),
+            cache_root: Some(base.join("empty-cache")),
             python3: None,
             download: false,
         };
@@ -1598,7 +1714,8 @@ mod tests {
         fs::create_dir_all(&corrupt_target).expect("create corrupt target");
         fs::write(corrupt_target.join("leftover"), b"partial").expect("write leftover");
 
-        let err = move_extracted_sdk(&extracted_corrupt, &corrupt_target).unwrap_err();
+        let err = move_extracted_sdk(&extracted_corrupt, &corrupt_target, DEFAULT_RAY_VERSION)
+            .unwrap_err();
         assert!(
             err.contains(&format!(
                 "{} exists but is not a usable SDK — delete it and rebuild",
@@ -1611,7 +1728,7 @@ mod tests {
         populate_fake_sdk(&extracted_race);
         let valid_target = base.join("target-valid");
         populate_fake_sdk(&valid_target);
-        move_extracted_sdk(&extracted_race, &valid_target)
+        move_extracted_sdk(&extracted_race, &valid_target, DEFAULT_RAY_VERSION)
             .expect("existing valid target succeeds on concurrent rename race");
     }
 
@@ -1621,7 +1738,7 @@ mod tests {
         let disabled_args = Args {
             ray_cpp_dir: None,
             ray_version: "2.60.1".to_string(),
-            cache_root: base.join("empty-cache"),
+            cache_root: Some(base.join("empty-cache")),
             python3: None,
             download: false,
         };
@@ -1884,9 +2001,19 @@ mod tests {
             );
         }
 
-        for supported in ["2.56.1", "2.58.2", "2.60.0", "2.60.0rc1", "2.60.1", "3.0.0"] {
+        for supported in ["2.56.1", "2.58.2", "2.60.0", "2.60.1", "3.0.0"] {
             check_minimum_ray_version(supported)
                 .unwrap_or_else(|e| panic!("expected {supported} to pass, got: {e}"));
+        }
+
+        // 预发布版本的 ABI 与正式版不保证一致：`2.60.0rc1` 解析出 (2, 60, 0) 不低
+        // 于下限，但也要拒掉。
+        for prerelease in ["2.60.0rc1", "2.56.1rc0", "2.56.1.dev0"] {
+            let err = check_minimum_ray_version(prerelease).unwrap_err();
+            assert!(
+                err.contains("pre-release"),
+                "expected a pre-release rejection for {prerelease}, got: {err}"
+            );
         }
     }
 
@@ -1903,7 +2030,7 @@ mod tests {
             let args = Args {
                 ray_cpp_dir: None,
                 ray_version: old_ver.to_string(),
-                cache_root: cache_root.clone(),
+                cache_root: Some(cache_root.clone()),
                 python3: None,
                 download: false,
             };
@@ -1938,7 +2065,7 @@ mod tests {
         let elf_old_args = Args {
             ray_cpp_dir: Some(elf_old_sdk.clone()),
             ray_version: DEFAULT_RAY_VERSION.to_string(),
-            cache_root: cache_root.clone(),
+            cache_root: Some(cache_root.clone()),
             python3: None,
             download: false,
         };
@@ -1958,7 +2085,7 @@ mod tests {
         let py_old_args = Args {
             ray_cpp_dir: Some(py_old_sdk),
             ray_version: DEFAULT_RAY_VERSION.to_string(),
-            cache_root: cache_root.clone(),
+            cache_root: Some(cache_root.clone()),
             python3: None,
             download: false,
         };
@@ -1975,7 +2102,7 @@ mod tests {
         let stripped_old_args = Args {
             ray_cpp_dir: Some(stripped_sdk),
             ray_version: "2.51.1".to_string(),
-            cache_root: cache_root.clone(),
+            cache_root: Some(cache_root.clone()),
             python3: None,
             download: false,
         };
@@ -1998,7 +2125,7 @@ mod tests {
         let poisoned_args = Args {
             ray_cpp_dir: None,
             ray_version: "2.56.1".to_string(),
-            cache_root,
+            cache_root: Some(cache_root.clone()),
             python3: None,
             download: false,
         };

@@ -667,7 +667,7 @@ fn main() {
     let mut err_name: *const c_char = std::ptr::null();
     let mut err_name_len: usize = 0;
     unsafe { sys::ray_last_error_bytes(&mut err_name, &mut err_name_len) };
-    let name_guard = sys::CBytesGuard::from(raw_name)
+    let name_guard = unsafe { sys::CBytesGuard::from_owned_ffi(raw_name) }
         .unwrap_or_else(|| fail("post-close ray_metric_get_name returned null".to_string()));
     if name_guard.as_slice() != b"post_close_gauge" || !err_name.is_null() || err_name_len != 0 {
         fail(format!(
@@ -698,7 +698,7 @@ fn main() {
     // 检查三个 ABI/版本诊断入口在关闭后不受关闭闸门拒绝且不留错误
     sys::clear_error();
     let raw_build_ver = unsafe { sys::ray_build_sdk_version() };
-    let build_ver_guard = sys::CBytesGuard::from(raw_build_ver)
+    let build_ver_guard = unsafe { sys::CBytesGuard::from_owned_ffi(raw_build_ver) }
         .unwrap_or_else(|| fail("post-close ray_build_sdk_version returned null".to_string()));
     if build_ver_guard.as_slice() != sys::BUILD_RAY_VERSION.as_bytes()
         || sys::last_error().is_some()
@@ -712,7 +712,7 @@ fn main() {
 
     sys::clear_error();
     let raw_loaded_ver = unsafe { sys::ray_loaded_sdk_version() };
-    let loaded_ver_guard = sys::CBytesGuard::from(raw_loaded_ver)
+    let loaded_ver_guard = unsafe { sys::CBytesGuard::from_owned_ffi(raw_loaded_ver) }
         .unwrap_or_else(|| fail("post-close ray_loaded_sdk_version returned null".to_string()));
     if loaded_ver_guard.as_slice() != sys::BUILD_RAY_VERSION.as_bytes()
         || sys::last_error().is_some()

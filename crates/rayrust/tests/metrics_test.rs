@@ -317,7 +317,7 @@ fn check_raw_ffi_boundaries() {
             (h_raw as *const _, &h_name[..]),
             (s_raw as *const _, &s_name[..]),
         ] {
-            let got = CBytesGuard::from(sys::ray_metric_get_name(handle))
+            let got = CBytesGuard::from_owned_ffi(sys::ray_metric_get_name(handle))
                 .expect("ray_metric_get_name non-null");
             assert_eq!(got.as_slice(), expected);
         }

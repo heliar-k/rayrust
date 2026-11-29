@@ -34,7 +34,7 @@
 //!   字节返回 [`RayError::Serialization`]；
 //! - 声明长度小于剩余字节：后面还有 pickle5 段，Rust 无法解码，
 //!   `deserialize_xlang` 与 `deserialize_xlang_value` 返回
-//!   [`RayError::Serialization`]，需要原始字节的调用方改用
+//!   [`RayError::Pickle5Section`]（含两段的长度），需要原始字节的调用方改用
 //!   `ObjectRef::get_raw_bytes`；
 //! - 声明长度大于剩余字节：同样返回 [`RayError::Serialization`]。
 //!
@@ -93,6 +93,164 @@ impl<'de> serde::de::Visitor<'de> for TrailingByteProbe {
     }
 }
 
+fn check_depth(data: &[u8], context: &str) -> Result<(), RayError> {
+    let depth = msgpack_nesting_depth(data).map_err(|_| {
+        RayError::Serialization(format!(
+            "{context}: payload contains a reserved msgpack marker"
+        ))
+    })?;
+    if depth > MAX_MSGPACK_DEPTH {
+        return Err(RayError::Serialization(format!(
+            "{context}: msgpack nesting depth {depth} exceeds the limit {}",
+            MAX_MSGPACK_DEPTH
+        )));
+    }
+    Ok(())
+}
+
+/// msgpack 嵌套深度上限：`read_value_ref` 是无深度限制的递归下降解析器，几十 KB 的
+/// 嵌套 array 标记就能把默认线程的 8 MB 栈耗尽；异步路径跑在 `spawn_blocking` 的
+/// 更小栈上，门槛更低。远端对象的字节是外部输入（Python worker 或集群内其它节点），
+/// 栈溢出是整个进程的 SIGSEGV，无法变成 `RayError`，所以解析前先做非递归的深度检查。
+const MAX_MSGPACK_DEPTH: usize = 128;
+
+/// 非递归地计算 `data` 首个 msgpack 值的最大嵌套深度。
+///
+/// 只看标记字节做深度检查，不在这一层校验载荷的完整性：截断的载荷在这层不报错，
+/// 后续解码器自会报错。
+fn msgpack_nesting_depth(data: &[u8]) -> Result<usize, ()> {
+    // 栈里存的是「这个容器还剩多少个元素待消费」；元素计数本身不占深度。
+    let mut stack: Vec<u64> = Vec::new();
+    let mut max_depth = 0usize;
+    let mut remaining = data;
+    // 首个顶层值消费完后，剩下的字节是尾随数据：深度检查到此为止，
+    // 尾长的报告交给真正的解码器。
+    let mut first_value_done = false;
+    loop {
+        // 先弹掉已经消费完的容器。
+        while let Some(&0) = stack.last() {
+            stack.pop();
+        }
+        if stack.is_empty() && first_value_done {
+            return Ok(max_depth);
+        }
+        let marker = match remaining.first() {
+            Some(&m) => m,
+            None => return Ok(max_depth),
+        };
+        // 消费掉一个待处理的元素槽。
+        if let Some(last) = stack.last_mut() {
+            *last -= 1;
+        }
+        remaining = &remaining[1..];
+        if stack.is_empty() {
+            first_value_done = true;
+        }
+        fn skip_fixed(n: usize, rest: &[u8]) -> &[u8] {
+            if rest.len() < n {
+                // 载荷截断：深度检查到此为止，剩下的交给真正的解码器。
+                &[]
+            } else {
+                &rest[n..]
+            }
+        }
+        fn read_len(len_len: usize, rest: &[u8]) -> Option<(u64, &[u8])> {
+            if rest.len() < len_len {
+                return None;
+            }
+            let (len_bytes, rest) = rest.split_at(len_len);
+            let mut v = 0u64;
+            for &b in len_bytes {
+                v = (v << 8) | b as u64;
+            }
+            Some((v, rest))
+        }
+        match marker {
+            0x00..=0x7f | 0xe0..=0xff => {}              // 正/负 fixint
+            0xc0 | 0xc2 | 0xc3 => {}                     // nil/bool
+            0xa0..=0xbf => {                             // fixstr：长度是低 5 位
+                remaining = skip_fixed((marker & 0x1f) as usize, remaining);
+            }
+            0x80..=0x8f => {                             // fixmap：键与值各占一个元素槽
+                stack.push(((marker & 0x0f) as u64) * 2);
+                max_depth = max_depth.max(stack.len());
+            }
+            0x90..=0x9f => {                             // fixarray
+                stack.push((marker & 0x0f) as u64);
+                max_depth = max_depth.max(stack.len());
+            }
+            0xc4 | 0xc5 | 0xc6 => {                      // bin8/16/32
+                let len_len = 1usize << (marker - 0xc4);
+                if let Some((len, rest)) = read_len(len_len, remaining) {
+                    remaining = skip_fixed(len as usize, rest);
+                } else {
+                    remaining = &[];
+                }
+            }
+            0xc7 | 0xc8 | 0xc9 => {                      // ext8/16/32：[len 字段][1 字节类型][len 字节数据]
+                let len_len = 1usize << (marker - 0xc7);
+                if let Some((len, rest)) = read_len(len_len, remaining) {
+                    // len 是数据字节数；另加 1 字节类型。len 超出 usize 或剩余输入时
+                    // 由 skip_fixed 截断到输入末尾，深度扫描到此结束。
+                    let skip = usize::try_from(len)
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(1);
+                    remaining = skip_fixed(skip, rest);
+                } else {
+                    remaining = &[];
+                }
+            }
+            0xca | 0xcb | 0xcc | 0xcd | 0xce | 0xcf => {  // f32/f64/u8/u16/u32/u64
+                let n = match marker {
+                    0xca => 4,
+                    0xcb => 8,
+                    0xcc => 1,
+                    0xcd => 2,
+                    0xce => 4,
+                    _ => 8,
+                };
+                remaining = skip_fixed(n, remaining);
+            }
+            0xd0 | 0xd1 | 0xd2 | 0xd3 => {               // i8/i16/i32/i64
+                remaining = skip_fixed(1usize << (marker - 0xd0), remaining);
+            }
+            0xd4..=0xd8 => {                             // fixext1/2/4/8/16：类型字节 + 定长数据
+                remaining = skip_fixed(1 + (1usize << (marker - 0xd4)), remaining);
+            }
+            0xd9 | 0xda | 0xdb => {                      // str8/16/32
+                let len_len = 1usize << (marker - 0xd9);
+                if let Some((len, rest)) = read_len(len_len, remaining) {
+                    remaining = skip_fixed(len as usize, rest);
+                } else {
+                    remaining = &[];
+                }
+            }
+            0xdc | 0xdd => {                             // array16/32
+                let len_len = 1usize << (marker - 0xdc);
+                if let Some((len, rest)) = read_len(len_len, remaining) {
+                    stack.push(len);
+                    max_depth = max_depth.max(stack.len());
+                    remaining = rest;
+                } else {
+                    remaining = &[];
+                }
+            }
+            0xde | 0xdf => {                             // map16/32
+                let len_len = 1usize << (marker - 0xde);
+                if let Some((len, rest)) = read_len(len_len, remaining) {
+                    let elements = len.checked_mul(2).ok_or(())?;
+                    stack.push(elements);
+                    max_depth = max_depth.max(stack.len());
+                    remaining = rest;
+                } else {
+                    remaining = &[];
+                }
+            }
+            _ => return Err(()),                          // 0xc1 及保留标记
+        }
+    }
+}
+
 /// Deserialize a single value from msgpack bytes.
 ///
 /// Reads directly from `data` via `Deserializer::from_read_ref` without allocating
@@ -100,6 +258,7 @@ impl<'de> serde::de::Visitor<'de> for TrailingByteProbe {
 /// that single msgpack value; any trailing bytes after the first value return
 /// [`RayError::Serialization`].
 pub fn deserialize<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, RayError> {
+    check_depth(data, "before deserializing an object value")?;
     let mut de = rmp_serde::Deserializer::from_read_ref(data);
     let value = T::deserialize(&mut de)?;
     match serde::Deserializer::deserialize_option(&mut de, TrailingByteProbe) {
@@ -109,14 +268,23 @@ pub fn deserialize<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, Ray
             Ok(value)
         }
         Ok(()) | Err(_) => {
+            // 用 `rmpv` 重解一次首个值，靠剩下的字节数报出尾长。`rmpv` 会校验 `str`
+            // 的 UTF-8，而 `rmp_serde` 对面向字节的目标（如 `Vec<u8>`）不校验，两者
+            // 对同一段字节能否解析不必一致；重解失败时如实说「长度未知」，不用一个
+            // 写死的数字冒充。
             let mut cursor = data;
-            let unconsumed = match rmpv::decode::read_value_ref(&mut cursor) {
-                Ok(_) => cursor.len().max(1),
-                Err(_) => 1,
+            let tail = match rmpv::decode::read_value_ref(&mut cursor) {
+                Ok(_) if cursor.len() > 0 => {
+                    format!("{} unconsumed byte(s)", cursor.len())
+                }
+                Ok(_) => "an unconsumed tail of unknown length".to_string(),
+                Err(_) => "a trailing tail of unknown length (it does not re-parse as \
+                            a msgpack value)"
+                    .to_string(),
             };
             Err(RayError::Serialization(format!(
-                "trailing bytes after msgpack value: {} unconsumed byte(s) out of {}",
-                unconsumed,
+                "trailing bytes after msgpack value: {} out of {}",
+                tail,
                 data.len()
             )))
         }
@@ -127,7 +295,9 @@ pub fn deserialize<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, Ray
 
 /// Build the 9-byte XLANG header for the given payload length.
 ///
-/// Format: [msgpack_int(data_len)] [zero_padding to 9 bytes]
+/// Format: [shortest msgpack unsigned int for `data_len`] [zero padding up to 9 bytes].
+/// For `data_len >= 2^32` the `0xcf` (uint64) encoding is 1 marker byte plus 8 payload
+/// bytes, which fills all 9 bytes and leaves no padding.
 fn build_xlang_header(data_len: usize) -> [u8; XLANG_HEADER_LEN] {
     let mut header = [0u8; XLANG_HEADER_LEN];
     let len = data_len as u64;
@@ -180,9 +350,49 @@ fn xlang_declared_msgpack_len(data: &[u8]) -> Option<u64> {
     if data.len() < XLANG_HEADER_LEN {
         return None;
     }
-    let mut header = &data[..XLANG_HEADER_LEN];
-    let value = rmpv::decode::read_value(&mut header).ok()?;
-    value.as_u64()
+    // 手写解析，不经 `rmpv`：头部是单个无符号整数（fixint/uint8/16/32/64），
+    // 但 `read_value` 会按声明长度分配缓冲——`0xc6 0xff 0xff 0xff 0xff` 一类
+    // 恶意/畸形头会先零填充 4 GiB 再在 `read_exact` 处失败。这里只读标记与
+    // 长度位，不分配任何缓冲。
+    let header = &data[..XLANG_HEADER_LEN];
+    // header[0] 是标记，载荷紧跟其后（uint8 从 header[1] 起、uint16 从 header[1..3]、
+    // 依此类推，与 build_xlang_header 的写入位置一致）。
+    match header[0] {
+        0x00..=0x7f => Some(header[0] as u64), // 正 fixint
+        0xcc => Some(header[1] as u64),        // uint8
+        0xcd => Some(u16::from_be_bytes([header[1], header[2]]) as u64), // uint16
+        0xce => Some(u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as u64),
+        0xcf => {
+            // uint64：9 字节窗口正好装下标记 + 8 字节载荷。
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&header[1..9]);
+            Some(u64::from_be_bytes(bytes))
+        }
+        // int 系列的非负值同样可能占满头窗口（历史兼容：`read_value` 对非负 int64
+        // 的 `as_u64` 给出 Some）。负值不构成头。
+        0xd0 => match header[1] as i8 {
+            v if v >= 0 => Some(v as u64),
+            _ => None,
+        },
+        0xd1 => match i16::from_be_bytes([header[1], header[2]]) {
+            v if v >= 0 => Some(v as u64),
+            _ => None,
+        },
+        0xd2 => match i32::from_be_bytes([header[1], header[2], header[3], header[4]]) {
+            v if v >= 0 => Some(v as u64),
+            _ => None,
+        },
+        0xd3 => {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&header[1..9]);
+            match i64::from_be_bytes(bytes) {
+                v if v >= 0 => Some(v as u64),
+                _ => None,
+            }
+        }
+        // 不是整数编码：这段载荷不按 XLANG 头解释。
+        _ => None,
+    }
 }
 
 /// 按载荷形状切出 msgpack 段。
@@ -215,13 +425,10 @@ fn xlang_msgpack_bytes(data: &[u8]) -> Result<&[u8], RayError> {
     match split_xlang(data)? {
         None => Ok(data),
         Some((msgpack, 0)) => Ok(msgpack),
-        Some((msgpack, tail)) => Err(RayError::Serialization(format!(
-            "Ray stored the value in a pickle5 section: {} msgpack bytes followed by {} bytes of \
-             pickle5. Rust cannot decode pickle5; read the raw bytes with \
-             ObjectRef::get_raw_bytes",
-            msgpack.len(),
-            tail
-        ))),
+        Some((msgpack, tail)) => Err(RayError::Pickle5Section {
+            msgpack_len: msgpack.len(),
+            pickle_len: tail,
+        }),
     }
 }
 
@@ -236,7 +443,7 @@ fn xlang_msgpack_bytes(data: &[u8]) -> Result<&[u8], RayError> {
 /// original bytes.
 ///
 /// A payload that also carries a pickle5 section is rejected with
-/// [`RayError::Serialization`]: Rust cannot decode pickle5. Read those bytes
+/// [`RayError::Pickle5Section`]: Rust cannot decode pickle5. Read those bytes
 /// with `ObjectRef::get_raw_bytes` instead.
 ///
 /// Data without an XLANG header (local mode, values Rust wrote itself) is
@@ -255,8 +462,9 @@ pub fn deserialize_xlang<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<
 /// Python return value at compile time. The returned `rmpv::Value` can
 /// hold any msgpack type: nil, bool, int, float, str, bin, array, or map.
 ///
-/// A payload that also carries a pickle5 section, or that leaves any trailing
-/// bytes unconsumed after the first msgpack value, is rejected with
+/// A payload that also carries a pickle5 section is rejected with
+/// [`RayError::Pickle5Section`]; a payload that leaves any trailing bytes
+/// unconsumed after the first msgpack value is rejected with
 /// [`RayError::Serialization`]; see [`deserialize_xlang`].
 ///
 /// # Example
@@ -280,6 +488,7 @@ pub fn deserialize_xlang_value(data: &[u8]) -> Result<rmpv::Value, RayError> {
 /// `data` slice must be consumed by a single msgpack value; any trailing bytes
 /// after the first value return [`RayError::Serialization`].
 pub fn deserialize_value(data: &[u8]) -> Result<rmpv::Value, RayError> {
+    check_depth(data, "before decoding a generic msgpack value")?;
     let mut reader = data;
     let value_ref = rmpv::decode::read_value_ref(&mut reader)
         .map_err(|e| RayError::Serialization(format!("msgpack value decode error: {}", e)))?;
@@ -299,6 +508,58 @@ pub fn deserialize_value(data: &[u8]) -> Result<rmpv::Value, RayError> {
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn deep_nesting_is_rejected_before_the_recursive_parser_runs() {
+        // 200 层 fixarray：深度检查必须在 `read_value_ref` 之前拒绝，否则递归下降
+        // 解析器自己会栈溢出。
+        let mut deep = vec![0x91u8; 200];
+        deep.push(0x00);
+        let err = deserialize_value(&deep).unwrap_err();
+        assert!(err.to_string().contains("nesting depth 200"), "got: {err}");
+
+        // 127 层在限制内，正常解码。
+        let mut ok_payload = vec![0x91u8; 127];
+        ok_payload.push(0x00);
+        let value = deserialize_value(&ok_payload).unwrap();
+        assert!(matches!(value, rmpv::Value::Array(_)));
+
+        // 保留标记 0xc1 拒绝。
+        let reserved = vec![0xc1u8];
+        assert!(deserialize_value(&reserved).is_err());
+
+        // 截断的载荷不在这层报错：深度未知交给真正的解码器。
+        let truncated = vec![0xc4u8, 0x05, 0x01];
+        assert!(msgpack_nesting_depth(&truncated).is_ok());
+
+        // 大 map 计数乘 2 不会溢出报错。
+        let big_map = vec![0xdfu8, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert!(msgpack_nesting_depth(&big_map).is_ok());
+
+        // fixstr 长度取低 5 位：16..=31 字节的 fixstr 跳过的字节数必须与长度一致，
+        // 否则字符串尾部会被误读为标记、或深嵌套藏在被漏掉的尾部里绕过深度上限。
+        let mut s31 = vec![0xbfu8];
+        s31.extend(std::iter::repeat(0x41u8).take(31));
+        assert_eq!(msgpack_nesting_depth(&s31).unwrap(), 0);
+        // fixstr(31) 之后再跟 200 层 fixarray：首层之外的尾随载荷不做深度扫描
+        // （`first_value_done` 语义），这里把 fixstr 包进一层 fixarray，嵌套在首值
+        // 内部，确保深度被数到。
+        let mut str_then_deep = vec![0x92u8]; // fixarray(2)：fixstr + 深嵌套
+        str_then_deep.extend(s31.clone());
+        str_then_deep.extend(std::iter::repeat(0x91).take(200));
+        str_then_deep.push(0x00);
+        assert_eq!(msgpack_nesting_depth(&str_then_deep).unwrap(), 201);
+        // ext8：[0xc7][len][type][len 字节]。len=4、type=0xff（时间戳）时，
+        // 跳过的是 1 + 4 字节，不足就把后面误读为标记。
+        let ext_ts = vec![0xc7u8, 0x04, 0xff, 1, 2, 3, 4];
+        assert_eq!(msgpack_nesting_depth(&ext_ts).unwrap(), 0);
+        // ext8(len=4) 之后跟深嵌套，同样包进 fixarray(2) 里数深度。
+        let mut ext_then_deep = vec![0x92u8];
+        ext_then_deep.extend(ext_ts.clone());
+        ext_then_deep.extend(std::iter::repeat(0x91).take(200));
+        ext_then_deep.push(0x00);
+        assert_eq!(msgpack_nesting_depth(&ext_then_deep).unwrap(), 201);
+    }
     use std::collections::HashMap;
 
     // ── Basic round-trip ──────────────────────────────────────
@@ -410,30 +671,23 @@ mod tests {
         data.extend_from_slice(&[0xaa; 700]);
 
         match deserialize_xlang::<i64>(&data) {
-            Err(RayError::Serialization(msg)) => {
-                assert!(msg.contains("pickle5"), "message without pickle5: {}", msg);
-                assert!(
-                    msg.contains("get_raw_bytes"),
-                    "message without the raw-byte hint: {}",
-                    msg
-                );
-                assert!(
-                    msg.contains("1 msgpack bytes"),
-                    "message without the declared msgpack length: {}",
-                    msg
-                );
-                assert!(
-                    msg.contains("700 bytes of pickle5"),
-                    "message without the tail size: {}",
-                    msg
-                );
+            Err(RayError::Pickle5Section {
+                msgpack_len,
+                pickle_len,
+            }) => {
+                assert_eq!(msgpack_len, 1);
+                assert_eq!(pickle_len, 700);
             }
             other => panic!("a payload with a pickle5 tail returned {:?}", other),
         }
 
         match deserialize_xlang_value(&data) {
-            Err(RayError::Serialization(msg)) => {
-                assert!(msg.contains("pickle5"), "message without pickle5: {}", msg)
+            Err(RayError::Pickle5Section {
+                msgpack_len,
+                pickle_len,
+            }) => {
+                assert_eq!(msgpack_len, 1);
+                assert_eq!(pickle_len, 700);
             }
             other => panic!("a payload with a pickle5 tail returned {:?}", other),
         }
@@ -1178,20 +1432,28 @@ mod tests {
             "long fallback value + second value",
         );
 
-        // 4. 对照：tail > 0（pickle5 段）仍返回原有的 pickle5 错误消息
+        // 4. 对照：tail > 0（pickle5 段）仍返回专门的 pickle5 变体
         let mut with_pickle5 = xlang_payload(payload.len(), &payload);
         with_pickle5.extend_from_slice(&[0x80, 0x05, 0x95]);
         match deserialize_xlang::<Vec<i64>>(&with_pickle5) {
-            Err(RayError::Serialization(msg)) => {
-                assert!(msg.contains("pickle5"), "expected pickle5 message: {msg}");
+            Err(RayError::Pickle5Section {
+                msgpack_len,
+                pickle_len,
+            }) => {
+                assert_eq!(msgpack_len, payload.len());
+                assert_eq!(pickle_len, 3);
             }
-            other => panic!("expected pickle5 Serialization error, got {other:?}"),
+            other => panic!("expected a Pickle5Section error, got {other:?}"),
         }
         match deserialize_xlang_value(&with_pickle5) {
-            Err(RayError::Serialization(msg)) => {
-                assert!(msg.contains("pickle5"), "expected pickle5 message: {msg}");
+            Err(RayError::Pickle5Section {
+                msgpack_len,
+                pickle_len,
+            }) => {
+                assert_eq!(msgpack_len, payload.len());
+                assert_eq!(pickle_len, 3);
             }
-            other => panic!("expected pickle5 Serialization error, got {other:?}"),
+            other => panic!("expected a Pickle5Section error, got {other:?}"),
         }
     }
 }

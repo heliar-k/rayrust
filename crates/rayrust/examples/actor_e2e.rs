@@ -48,8 +48,11 @@ impl Counter {
 #[tokio::main]
 async fn main() {
     let address =
-        std::env::var("RAY_ADDRESS").unwrap_or_else(|_| "192.168.42.141:6379".to_string());
-    let node_ip = std::env::var("RAY_NODE_IP").unwrap_or_else(|_| "192.168.42.106".to_string());
+        std::env::var("RAY_ADDRESS").expect(
+            "RAY_ADDRESS must be set to host:port of a reachable Ray cluster",
+        );
+    // 空串让 SDK 自己探测本节点地址；写死某个内网 IP 会让别的机器上的对象传输失败。
+    let node_ip = std::env::var("RAY_NODE_IP").unwrap_or_default();
     let worker_so = std::env::var("RAY_WORKER_SO")
         .ok()
         .filter(|s| !s.is_empty())
@@ -128,8 +131,16 @@ async fn main() {
 
     // 3. Sync caller demonstration
     println!("-- 3. Sync caller --");
-    let r = counter_get_sync(&ray, &handle).expect("sync get failed");
-    let v: i64 = r.get().expect("sync get failed");
+    // 同步 `get` 会阻塞当前线程直到对象就绪（无期限，见 `ObjectRef::get` 的文档），
+    // 放到 blocking 池上执行，与 `get_async` 内部的做法一致；在 tokio worker 线程上
+    // 直接调会把整个运行时钉住。
+    let v: i64 = {
+        let r = counter_get_sync(&ray, &handle).expect("sync get failed");
+        tokio::task::spawn_blocking(move || r.get())
+            .await
+            .expect("sync get task failed")
+            .expect("sync get failed")
+    };
     println!("   get_sync() = {} (expect 115)", v);
     assert_eq!(v, 115);
     println!();
@@ -157,13 +168,19 @@ async fn main() {
     let handle3 =
         counter_actor_create(&ray, &ActorOptions::new(), 0i64).expect("actor3 create failed");
     let t0 = std::time::Instant::now();
-    let mut futs = Vec::new();
+    // 逐个 await 是串行：宏生成的调用器要到 future 第一次被 poll 时才提交 FFI 调用，
+    // 第 N+1 次提交发生在第 N 次完成之后，actor 从未见到两个在途调用。把宏生成的
+    // 调用器本身 spawn 进 JoinSet，提交阶段也并行化，真正的并发进入 actor；调用器
+    // 返回的 future 是 `'static` 的，`&Ray`/`&ActorHandle` 只在提交阶段被借用。
+    let mut submit_set = tokio::task::JoinSet::new();
     for _ in 0..50 {
-        futs.push(counter_increment(&ray, &handle3, 1));
+        submit_set.spawn(counter_increment(&ray, &handle3, 1));
     }
     let mut refs = Vec::new();
-    for f in futs {
-        refs.push(f.await.expect("inc failed").cast::<i64>());
+    while let Some(res) = submit_set.join_next().await {
+        // spawn 里的 panic 已经是 JoinSet 拦下来的 Err；FFI 层的错误保留在 Result 里，
+        // 两层都要收进主流程的断言。
+        refs.push(res.expect("inc submit task failed").expect("inc failed").cast::<i64>());
     }
     let mut set = tokio::task::JoinSet::new();
     for r in refs {

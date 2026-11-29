@@ -114,6 +114,16 @@ static std::unordered_map<std::string, ray_func_callback_t> &get_rust_functions(
     return map;
 }
 
+/// `get_rust_functions()` 的互斥锁。
+///
+/// 注册发生在启动阶段、读取发生在 worker 线程，两者之间没有任何次序保证；这个表
+/// 是 `std::unordered_map`，并发读写是未定义行为。查询时持锁拿到指针就放开，调用
+/// 用户回调时不持锁。
+static std::mutex &rust_functions_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 /// 管理 Rust 回调堆分配缓冲区的 RAII 守卫：离开作用域时释放非空 `data`。
 struct CallbackBufferGuard {
     const char *data;
@@ -174,15 +184,27 @@ static void check_worker_abi_or_throw() {
     if (!rayrust_abi::verify_loaded_sdk_version(ver_err)) {
         throw ray::internal::RayException(ver_err);
     }
+    if (!ver_err.empty()) {
+        // 读不到版本号时核验失败开放，把原因写出来但不是每次调用都刷一遍。
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            std::fprintf(stderr, "rayrust: warning: %s\n", ver_err.c_str());
+        }
+    }
 }
 
 static msgpack::sbuffer invoke_rust_function(const std::string &func_name,
                                               const ray::internal::ArgsBufferList &args_buffer) {
     check_worker_abi_or_throw();
-    auto &fns = get_rust_functions();
-    auto it = fns.find(func_name);
-    if (it == fns.end()) {
-        throw std::runtime_error("Rust function not found: " + func_name);
+    ray_func_callback_t callback = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(rust_functions_mutex());
+        auto &fns = get_rust_functions();
+        auto it = fns.find(func_name);
+        if (it == fns.end()) {
+            throw std::runtime_error("Rust function not found: " + func_name);
+        }
+        callback = it->second;
     }
 
     // Build ray_bytes_t array from ArgsBufferList
@@ -192,15 +214,31 @@ static msgpack::sbuffer invoke_rust_function(const std::string &func_name,
         args_arr.push_back(ray_bytes_t{buf.data(), buf.size()});
     }
 
-    ray_callback_result_t result = it->second(args_arr.data(), args_arr.size());
+    ray_callback_result_t result = callback(args_arr.data(), args_arr.size());
     return unwrap_callback_result(result);
 }
 
 void ray_register_function(const char *func_name, ray_func_callback_t callback) {
-    if (!func_name) return;
+    // 登记阶段就把空名字与空回调送到延迟的登记错误通道（`ray_init` 经由
+    // `get_registration_error` 读出来）：空回调卡进函数表后，第一个用这个名字提交的
+    // 任务会在 worker 线程上调用空函数指针，出错位置离登记处很远。
+    if (!func_name || func_name[0] == '\0') {
+        rayrust_abi::record_registration_error(
+            "ray_register_function: func_name is null or empty; nothing was "
+            "registered");
+        return;
+    }
+    if (!callback) {
+        rayrust_abi::record_registration_error(
+            std::string("ray_register_function: callback is null for \"") + func_name +
+            "\"; nothing was registered");
+        return;
+    }
     std::string name(func_name);
-    auto &fns = get_rust_functions();
-    fns[name] = callback;
+    {
+        std::lock_guard<std::mutex> lock(rust_functions_mutex());
+        get_rust_functions()[name] = callback;
+    }
 
     std::string sym_err;
     auto get_fm = rayrust_abi::resolve_get_function_manager(sym_err);
@@ -225,16 +263,27 @@ static std::unordered_map<std::string, ray_member_callback_t> &get_rust_member_f
     return map;
 }
 
+/// `get_rust_member_functions()` 的互斥锁，作用同 `rust_functions_mutex()`。
+static std::mutex &rust_member_functions_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 // Invoke a Rust member function: deserialize actor pointer, forward to callback.
 static msgpack::sbuffer invoke_rust_member_function(
     const std::string &func_name,
     msgpack::sbuffer *actor_ptr_buf,
     const ray::internal::ArgsBufferList &args_buffer) {
     check_worker_abi_or_throw();
-    auto &fns = get_rust_member_functions();
-    auto it = fns.find(func_name);
-    if (it == fns.end()) {
-        throw std::runtime_error("Rust member function not found: " + func_name);
+    ray_member_callback_t callback = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(rust_member_functions_mutex());
+        auto &fns = get_rust_member_functions();
+        auto it = fns.find(func_name);
+        if (it == fns.end()) {
+            throw std::runtime_error("Rust member function not found: " + func_name);
+        }
+        callback = it->second;
     }
 
     if (!actor_ptr_buf) {
@@ -253,15 +302,28 @@ static msgpack::sbuffer invoke_rust_member_function(
         args_arr.push_back(ray_bytes_t{buf.data(), buf.size()});
     }
 
-    ray_callback_result_t result = it->second(actor_ptr, args_arr.data(), args_arr.size());
+    ray_callback_result_t result = callback(actor_ptr, args_arr.data(), args_arr.size());
     return unwrap_callback_result(result);
 }
 
 void ray_register_member_function(const char *func_name, ray_member_callback_t callback) {
-    if (!func_name) return;
+    if (!func_name || func_name[0] == '\0') {
+        rayrust_abi::record_registration_error(
+            "ray_register_member_function: func_name is null or empty; nothing was "
+            "registered");
+        return;
+    }
+    if (!callback) {
+        rayrust_abi::record_registration_error(
+            std::string("ray_register_member_function: callback is null for \"") +
+            func_name + "\"; nothing was registered");
+        return;
+    }
     std::string name(func_name);
-    auto &fns = get_rust_member_functions();
-    fns[name] = callback;
+    {
+        std::lock_guard<std::mutex> lock(rust_member_functions_mutex());
+        get_rust_member_functions()[name] = callback;
+    }
 
     std::string sym_err;
     auto get_fm = rayrust_abi::resolve_get_function_manager(sym_err);
@@ -306,7 +368,13 @@ void ray_register_member_function(const char *func_name, ray_member_callback_t c
 /// namespace 时就会把 `""` 读成失败。
 static ray_bytes_t dup_bytes(const std::string &s) {
     char *data = static_cast<char *>(std::malloc(s.size() ? s.size() : 1));
-    if (!data) return ray_bytes_t{nullptr, 0};
+    if (!data) {
+        // 所有返回 ray_bytes_t 的入口都经由这里复制结果，OOM 必须留下错误信息，
+        // 否则 Rust 侧看到的是「null 指针 + RAY_ERROR_KIND_NONE」，与成功返回的
+        // 空结果无法区分。
+        set_last_error("out of memory copying the result bytes");
+        return ray_bytes_t{nullptr, 0};
+    }
     std::memcpy(data, s.data(), s.size());
     return ray_bytes_t{data, s.size()};
 }
@@ -459,6 +527,35 @@ static int check_bootstrap_address(const char *field,
     return 0;
 }
 
+/// 把 `j` 读成 `int`，超出 int 范围与浮点值一律拒绝。
+///
+/// 与 `parse_bundle_index` 同一个原因：wheel 里的 nlohmann 3.9.1 的 `get<int>()`
+/// 只有 `static_cast`，`{"max_restarts": 4294967296}` 会静默变成 0（重启关闭），
+/// `{"max_concurrency": 2147483648}` 会变成 INT_MIN，`1.9` 会截断成 1。
+static int parse_json_int(const nlohmann::json &j, const char *field) {
+    if (!j.is_number_integer()) {
+        throw std::runtime_error(std::string(field) +
+                                 " must be a JSON integer, got " + j.dump());
+    }
+    const std::string out_of_range =
+        std::string(field) + " must be between " +
+        std::to_string(std::numeric_limits<int>::min()) + " and " +
+        std::to_string(std::numeric_limits<int>::max()) + ", got ";
+    if (j.is_number_unsigned()) {
+        uint64_t raw = j.get<uint64_t>();
+        if (raw > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error(out_of_range + std::to_string(raw));
+        }
+        return static_cast<int>(raw);
+    }
+    int64_t raw = j.get<int64_t>();
+    if (raw < std::numeric_limits<int>::min() ||
+        raw > std::numeric_limits<int>::max()) {
+        throw std::runtime_error(out_of_range + std::to_string(raw));
+    }
+    return static_cast<int>(raw);
+}
+
 /// `bundle_index` 的 JSON 解码与范围检查：-1，或 0 .. INT_MAX。
 ///
 /// wheel 里的 nlohmann 是 3.9.1，`get<int>()` 走 `get_arithmetic_value`
@@ -600,21 +697,39 @@ static void parse_actor_options(const char *options_json,
     if (!options_json || options_json[0] == '\0') return;
     auto j = nlohmann::json::parse(options_json);
     if (j.contains("name")) {
+        if (!j["name"].is_string()) {
+            throw std::runtime_error(
+                "name must be a JSON string, got " + j["name"].dump());
+        }
         options.name = j["name"].get<std::string>();
     }
     if (j.contains("ray_namespace")) {
+        if (!j["ray_namespace"].is_string()) {
+            throw std::runtime_error(
+                "ray_namespace must be a JSON string, got " +
+                j["ray_namespace"].dump());
+        }
         options.ray_namespace = j["ray_namespace"].get<std::string>();
     }
-    if (j.contains("resources") && j["resources"].is_object()) {
+    if (j.contains("resources")) {
+        if (!j["resources"].is_object()) {
+            throw std::runtime_error("resources must be a JSON object");
+        }
         for (auto it = j["resources"].begin(); it != j["resources"].end(); ++it) {
+            if (!it.value().is_number()) {
+                throw std::runtime_error("resources." + it.key() +
+                                         " must be a JSON number, got " +
+                                         it.value().dump());
+            }
             options.resources[it.key()] = it.value().get<double>();
         }
     }
     if (j.contains("max_restarts")) {
-        options.max_restarts = j["max_restarts"].get<int>();
+        options.max_restarts = parse_json_int(j["max_restarts"], "max_restarts");
     }
     if (j.contains("max_concurrency")) {
-        options.max_concurrency = j["max_concurrency"].get<int>();
+        options.max_concurrency =
+            parse_json_int(j["max_concurrency"], "max_concurrency");
     }
     parse_placement_group_fields(j, options.group, options.bundle_index);
     apply_runtime_env(j, options.serialized_runtime_env_info);
@@ -734,7 +849,11 @@ namespace {
 /// `object_store_` 先于 `task_submitter_` 析构（cpp/src/ray/runtime/abstract_ray_runtime.h:122-124），
 /// 在途任务会往已释放的 store 写结果。`ray_shutdown` 因此要等这些 id 全部就绪。
 struct LocalTaskBookkeeping {
-    std::mutex mutex;
+    /// 递归锁：本地模式的 actor 方法/构造在调用线程里同步执行，方法体里再进 FFI
+    /// （提交任务、调另一个 actor、关运行时）会重进这把锁；非递归锁的二次上锁
+    /// 是未定义行为（glibc 直接挂住）。跨线程的互斥语义不变：`ray_shutdown` 的
+    /// 快照/拆卸仍与其他线程的提交互斥。
+    std::recursive_mutex mutex;
     std::vector<std::string> ids;
     /// 关闭已经开始，从取快照一直到 `ray::Shutdown()` 返回：拒绝新的本地任务提交，
     /// 拒绝排空期间的 `ray_init`，拒绝第二个并发的 `ray_shutdown`。
@@ -814,12 +933,15 @@ static bool verify_cluster_version_from_gsa(ray::gcs::GlobalStateAccessor *gsa,
         if (rayrust_abi::is_below_minimum_ray_version(cluster_version)) {
             err_out += std::string("; Ray ") + cluster_version +
                        " is unsupported; rayrust requires Ray >= " +
-                       rayrust_abi::kMinSupportedRayVersion;
+                       rayrust_abi::min_supported_ray_version();
         }
         return false;
     }
     return true;
 }
+
+/// 前向声明：`ray_init` 的版本校验失败路径在定义点之前使用。
+static void close_runtime_gate(void);
 
 static bool verify_cluster_version_from_runtime(std::string &err_out) {
     auto get_inst_fn = rayrust_abi::resolve_abstract_runtime_get_instance(err_out);
@@ -840,6 +962,12 @@ static bool verify_cluster_version_from_runtime(std::string &err_out) {
     const auto &gsa_ptr = get_gsa_fn(abs_rt.get());
     return verify_cluster_version_from_gsa(gsa_ptr.get(), err_out);
 }
+
+// 引用符号锚（ray_worker_export.cc 定义）：ray_c.o 必然被提取（Rust 侧引用
+// ray_* 入口），它对锚的引用连带把 ray_worker_export.o 拉出归档，锚携带的
+// libray_api.so 未解析引用因此一定上到最终链接行，--as-needed 也不会把它剔掉。
+extern "C" void (*const rayrust_lib_anchor)(void);
+__attribute__((used)) void (*const ray_c_anchor_use)(void) = rayrust_lib_anchor;
 
 int ray_init(const char *address, int local_mode, const char *node_ip,
              const char *code_search_path,
@@ -890,6 +1018,13 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
         }
 
         // Set default actor lifetime: 0 = NON_DETACHED (default), 1 = DETACHED.
+        // 其他值拒掉：`check_bootstrap_address` 一类输入都是「拒掉而不是静默换语义」，
+        // 静默把 2 当成 NON_DETACHED 会让拼写错误直接改掉 actor 的生命周期。
+        if (actor_lifetime != 0 && actor_lifetime != 1) {
+            set_last_error(
+                "actor_lifetime must be 0 (NON_DETACHED) or 1 (DETACHED)");
+            return -1;
+        }
         if (actor_lifetime == 1) {
             config.default_actor_lifetime = ray::ActorLifetime::DETACHED;
         }
@@ -943,6 +1078,12 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
             set_last_error(sdk_ver_err.c_str());
             return -1;
         }
+        if (!sdk_ver_err.empty()) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                std::fprintf(stderr, "rayrust: warning: %s\n", sdk_ver_err.c_str());
+            }
+        }
 
         // 已加载 libray_api.so 版本核验通过后，再调用 ray::RuntimeEnv::Deserialize
         // （cpp/src/ray/runtime/runtime_env.cc:57-76）。
@@ -975,7 +1116,7 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
         }
         const int argc = static_cast<int>(arg_ptrs.size());
 
-        std::lock_guard<std::mutex> lock(local_tasks().mutex);
+        std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
         if (local_tasks().shutting_down) {
             set_last_error("a ray_shutdown is still in progress");
             return -1;
@@ -1013,6 +1154,13 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
                 }
                 ray::Init(config, argc, const_cast<char **>(arg_ptrs.data()));
                 if (!verify_cluster_version_from_runtime(cluster_err)) {
+                    // 运行时已被 `ray::Shutdown()` 拆掉，但门没有关上的话，后续调用
+                    // 会拿到一个指向已亡运行时的非空指针（`RayRuntimeHolder::runtime_`
+                    // 不被 `DoShutdown()` 清空），一路走进
+                    // `CoreWorkerProcess::EnsureInitialized` 的 `QuickExit()/_Exit(1)`。
+                    // 先关门再拆：`close_runtime_gate()` 排空在途调用之后置位
+                    // `runtime_closing()`，所有后续入口被拒。
+                    close_runtime_gate();
                     ray::Shutdown();
                     set_last_error(cluster_err.c_str());
                     return -1;
@@ -1113,6 +1261,9 @@ static void leave_ref_count(void) {
 
 /// `ray_shutdown` 一开始调用：置位关闭标志以拒绝所有取运行时的入口与新的引用计数
 /// 调用，并等待已经进入的引用计数调用退出。
+///
+/// 也被 `ray_init` 的版本校验失败路径使用：运行时已被拆掉后保持关闭状态，直到
+/// 下一次成功的 `ray_init`。
 static void close_runtime_gate(void) {
     std::unique_lock<std::mutex> lock(ref_count_gate_mutex());
     runtime_closing() = true;
@@ -1245,6 +1396,16 @@ ray_bytes_t submit_task_and_record(
     std::vector<ray::internal::TaskArg> &task_args,
     const ray::internal::CallOptions &options) {
     if (!runtime.IsLocalMode()) {
+        // 这类提交是短时操作：计入在途，让 `close_runtime_gate()` 等它退出。否则一个
+        // 已经通过闸门的提交与 `ray_shutdown()` 赛跑，`ray::Shutdown()` 先完成时，
+        // 随后的 `runtime->Call(...)` 会撞进
+        // `CoreWorkerProcess::EnsureInitialized` 的 `QuickExit()/_Exit(1)`——
+        // 那条路径 RAY_CATCH 拦不住。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return ray_bytes_t{nullptr, 0};
+        }
         std::string id = runtime.Call(holder, task_args, options);
         return dup_bytes(id);
     }
@@ -1252,7 +1413,7 @@ ray_bytes_t submit_task_and_record(
     // 关闭开始之后提交的本地任务直接被拒。
     std::string id;
     {
-        std::lock_guard<std::mutex> lock(local_tasks().mutex);
+        std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
         // 关闭已经开始；或者调用方取到 `runtime` 之后已经发生了关闭（关闭已结束，
         // 或关闭之后又建了另一个运行时）。两种情况都不能再用这条运行时：它的线程池
         // 已经 join 过，再投递任务会让进程在退出析构时崩溃。
@@ -1279,7 +1440,7 @@ void ray_shutdown(void) {
     std::shared_ptr<ray::internal::RayRuntime> runtime;
     std::vector<std::string> pending;
     {
-        std::lock_guard<std::mutex> lock(local_tasks().mutex);
+        std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
         // 另一个线程已经在关闭：这一次直接返回，由那一次把运行时关掉。
         if (local_tasks().shutting_down) return;
         local_tasks().shutting_down = true;
@@ -1309,7 +1470,7 @@ void ray_shutdown(void) {
     }
     {
         // 关闭完成之前一直持锁：`ray_init` 也取这把锁，于是「初始化」与「关闭」互斥。
-        std::lock_guard<std::mutex> lock(local_tasks().mutex);
+        std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
         runtime.reset();
         ray::Shutdown();
         local_tasks().shutting_down = false;
@@ -1358,8 +1519,23 @@ ray_bytes_t ray_put(const char *data, size_t len) {
                            "at least one byte");
             return ray_bytes_t{nullptr, 0};
         }
+        // `len > 0` 时 `data` 必须非空：`buffer->write` 直接 memcpy，空源指针是
+        // 未定义行为。`ray_put_xlang` 对同一参数有同样的检查，两个 put 入口的
+        // 契约必须一致，原始 C 驱动也会直接调这套 ABI。
+        if (!data) {
+            set_last_error("data pointer is null");
+            return ray_bytes_t{nullptr, 0};
+        }
         auto runtime = runtime_for_call();
         if (!runtime) return ray_bytes_t{nullptr, 0};
+
+        // 与 `submit_task_and_record` 同一理由：`Put` 是短时有界操作，计入在途，
+        // 避免与 `ray::Shutdown()` 赛进 `QuickExit()/_Exit(1)`。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return ray_bytes_t{nullptr, 0};
+        }
 
         // The data from Rust is already msgpack-serialized (by rmp-serde).
         // Write it directly into the sbuffer without wrapping in pack_bin,
@@ -1463,6 +1639,12 @@ ray_bytes_t ray_put_xlang(const char *data, size_t len) {
         auto meta_buf = std::make_shared<rayrust_abi::OwnedRayBuffer>(
             reinterpret_cast<const uint8_t *>(ray::internal::METADATA_STR_XLANG.data()),
             ray::internal::METADATA_STR_XLANG.size());
+        // `CoreWorker::Put` 是短时有界操作，计入在途（与 `ray_put` 的理由一致）。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return ray_bytes_t{nullptr, 0};
+        }
         ray::RayObject object(std::move(data_buf), std::move(meta_buf));
         ray::ObjectID object_id;
         ray::Status status = cw_put(&cw_get(), object, {}, &object_id);
@@ -1628,9 +1810,14 @@ bool *ray_wait(const ray_bytes_t *ids, size_t count, size_t num_objects, int tim
         auto results = runtime->Wait(id_vec, static_cast<int>(num_objects), timeout_ms);
 
         bool *out = static_cast<bool *>(std::malloc(count * sizeof(bool)));
-        if (!out) return nullptr;
-        for (size_t i = 0; i < count && i < results.size(); i++) {
-            out[i] = results[i];
+        if (!out) {
+            set_last_error("out of memory allocating the result array");
+            return nullptr;
+        }
+        // `Wait` 的结果比 id 列表短时，尾部保持「未就绪」：把 malloc 来的未初始化
+        // 堆内存交给 Rust，任何非零字节都会被读成 true。
+        for (size_t i = 0; i < count; i++) {
+            out[i] = i < results.size() && results[i];
         }
         return out;
     } catch (const std::exception &e) {
@@ -1657,6 +1844,23 @@ static void check_reference_arg_ids(const ray_bytes_t *args, size_t arg_count,
                 "is_ref is null with non-zero is_ref_count (" +
                 std::to_string(is_ref_count) + ")");
         }
+        // 空的 is_ref 约定「全部是值参数」：循环里对值参数的两项检查同样要跑。
+        // 跳过它们的话，`ray_actor_create_*`（默认 is_ref = nullptr）的每一个构造参数
+        // 都完全未经校验，空源指针会走进 `memcpy`，零长度值会进 RAY_CHECK 终止进程。
+        for (size_t i = 0; i < arg_count; i++) {
+            if (args[i].len > 0 && !args[i].data) {
+                throw std::invalid_argument(
+                    "argument " + std::to_string(i) +
+                    " has a null data pointer with non-zero length");
+            }
+            if (args[i].len == 0) {
+                throw std::invalid_argument(
+                    "argument " + std::to_string(i) +
+                    " is a zero-length value argument; Ray wraps argument buffers in "
+                    "LocalMemoryBuffer, which RAY_CHECKs a null data pointer and "
+                    "terminates the process in both modes");
+            }
+        }
         return;
     }
     if (is_ref_count != arg_count) {
@@ -1665,7 +1869,27 @@ static void check_reference_arg_ids(const ray_bytes_t *args, size_t arg_count,
             ") does not match arg_count (" + std::to_string(arg_count) + ")");
     }
     for (size_t i = 0; i < arg_count; i++) {
-        if (!is_ref[i]) continue;
+        // 值参数同样要检查：`build_task_args_cpp` 与 `build_task_args_python` 都会
+        // 把非空长度的值直接写进缓冲区，空源指针是未定义行为。
+        if (args[i].len > 0 && !args[i].data) {
+            throw std::invalid_argument(
+                "argument " + std::to_string(i) +
+                " has a null data pointer with non-zero length");
+        }
+        if (!is_ref[i]) {
+            // 值参数为零长度时，SDK 把参数包进 `ray::LocalMemoryBuffer(buf->data(),
+            // buf->size())`，空 sbuffer 的 `data()` 是空指针，那个 RAY_CHECK 直接终止
+            // 进程（`src/ray/common/buffer.h:77`），RAY_CATCH 拦不住。`ray_put` 对同样
+            // 的情况也是拒绝的。
+            if (args[i].len == 0) {
+                throw std::invalid_argument(
+                    "argument " + std::to_string(i) +
+                    " is a zero-length value argument; Ray wraps argument buffers in "
+                    "LocalMemoryBuffer, which RAY_CHECKs a null data pointer and terminates "
+                    "the process in both modes");
+            }
+            continue;
+        }
         if (!args[i].data) {
             throw std::invalid_argument(
                 "argument " + std::to_string(i) +
@@ -1692,9 +1916,12 @@ static void check_reference_arg_ids(const ray_bytes_t *args, size_t arg_count,
 /// like `get()`: a two-step graph submits a reference whose task has not
 /// finished yet, and waiting for it is the point of the feature. The `!buffer`
 /// branch therefore only covers the case where Ray itself cannot produce a
-/// value; an id of unknown origin never gets here, the Rust side rejects it.
-/// In cluster mode the id stays an id and the core worker delivers the value to
-/// the worker.
+/// value; ids coming from the type-checked `TaskArg` entries are rejected by the
+/// Rust side before they reach this layer, but the raw entries
+/// (`task_call_async` / `actor_call_async` with pre-split `data`/`is_ref`) skip
+/// that validation, so an id of unknown origin can arrive here: local mode then
+/// waits in `runtime->Get(id)` with no deadline. In cluster mode the id stays an
+/// id and the core worker delivers the value to the worker.
 static std::vector<ray::internal::TaskArg>
 build_task_args_cpp(ray::internal::RayRuntime *runtime,
                     const ray_bytes_t *args, size_t arg_count,
@@ -1880,8 +2107,13 @@ static ray_bytes_t submit_python_task(const char *module_name,
             // （cpp/src/ray/runtime/task/local_mode_task_submitter.cc:39-40），任务规格的
             // 语言也写成 CPP（同文件 :52-56）。进程里注册过同名 Rust 函数时，这个「Python
             // 任务」执行的是那个 Rust 回调。
-            auto &fns = get_rust_functions();
-            if (fns.find(std::string(function_name)) != fns.end()) {
+            bool name_conflict;
+            {
+                std::lock_guard<std::mutex> lock(rust_functions_mutex());
+                name_conflict =
+                    get_rust_functions().count(std::string(function_name)) != 0;
+            }
+            if (name_conflict) {
                 set_last_error(
                     ("task_call_python cannot submit \"" + std::string(module_name) + "." +
                      std::string(function_name) +
@@ -2010,6 +2242,18 @@ ray_bytes_t ray_actor_create_with_options(const char *func_name,
 
         auto task_args = build_task_args_cpp(runtime.get(), args, arg_count);
 
+        // 集群模式的提交是短时操作，计入在途（与 `submit_task_and_record` 同一理由）；
+        // 本地模式不碰凭证：本地的 actor 构造在调用线程里同步执行，可能长时间不返回，
+        // 计入在途会让 `close_runtime_gate()` 无限等待。
+        std::optional<RefCountTicket> ticket;
+        if (!runtime->IsLocalMode()) {
+            ticket.emplace();
+            if (!ticket->entered) {
+                set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+                return ray_bytes_t{nullptr, 0};
+            }
+        }
+
         // ActorCreationOptions::bundle_index 没有默认成员初始化器
         // （cpp/include/ray/api/task_options.h:111），GetBundleID
         // （cpp/src/ray/runtime/task/native_task_submitter.cc:57-65）在组非空时会读
@@ -2019,7 +2263,25 @@ ray_bytes_t ray_actor_create_with_options(const char *func_name,
         options.bundle_index = -1;
         parse_actor_options(options_json, options);
         apply_default_actor_cpu(options);
-        std::string id = runtime->CreateActor(holder, task_args, options);
+        std::string id;
+        if (!runtime->IsLocalMode()) {
+            id = runtime->CreateActor(holder, task_args, options);
+        } else {
+            // 与 `ray_actor_call` 的本地分支同一理由：构造在调用线程里同步执行，
+            // 与 `ray_shutdown` 的快照/拆卸互斥，返回的 id 计入排空集合。
+            std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
+            if (local_tasks().shutting_down || !ray::IsInitialized() ||
+                process_runtime().get() != runtime.get()) {
+                set_last_error(
+                    "Ray runtime is shutting down; refusing new local-mode actor creation");
+                return ray_bytes_t{nullptr, 0};
+            }
+            id = runtime->CreateActor(holder, task_args, options);
+            // 不进 local_tasks().ids：那是 ObjectID（28 字节）的排空集合，
+            // `Wait` 会按 ObjectID::FromBinary 校验每个元素，16 字节的 ActorID
+            // 直接 RAY_CHECK 终止进程。本地 actor 的创建在调用线程同步完成，
+            // 锁本身已经把关闭的快照/拆卸排在这之后，无需排空等待。
+        }
         return dup_bytes(id);
     } RAY_CATCH
     return ray_bytes_t{nullptr, 0};
@@ -2107,6 +2369,15 @@ ray_bytes_t ray_actor_create_python_with_options(const char *module_name,
             std::string(module_name), "__init__",
             std::string(class_name), ray::internal::LangType::PYTHON);
 
+        // 与 `ray_actor_create_with_options` 同一理由：本地模式已在上面拒掉，这里
+        // 只剩集群模式的提交；计入在途，避免与 `ray::Shutdown()` 赛进
+        // `QuickExit()/_Exit(1)`。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return ray_bytes_t{nullptr, 0};
+        }
+
         auto task_args = build_task_args_python(args, arg_count);
 
         // 与 ray_actor_create_with_options 同一理由：先给 bundle_index 一个确定值。
@@ -2151,12 +2422,44 @@ ray_bytes_t ray_actor_call(const char *actor_id_data, size_t actor_id_len,
         auto runtime = runtime_for_call();
         if (!runtime) return ray_bytes_t{nullptr, 0};
 
+        // 集群模式的提交是短时操作，计入在途（与 `submit_task_and_record` 同一理由）；
+        // 本地模式不碰这个凭证：本地的 actor 方法在调用线程里同步执行，可能长时间
+        // 不返回（甚至不返回），计入在途会让 `close_runtime_gate()` 无限等待。
+        // 本地模式改用 `local_tasks().mutex` 互斥（与 `submit_task_and_record` 的本地
+        // 分支一致）：提交与 `ray_shutdown` 的快照/拆卸在同一把锁上串行，关闭开始
+        // 之后提交的调用被拒，之前进入的提交由关闭的排空等待。
+        std::optional<RefCountTicket> ticket;
+        if (!runtime->IsLocalMode()) {
+            ticket.emplace();
+            if (!ticket->entered) {
+                set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+                return ray_bytes_t{nullptr, 0};
+            }
+        }
+
         auto task_args =
             build_task_args_cpp(runtime.get(), args, arg_count, is_ref, is_ref_count);
 
         std::string actor_id(actor_id_data, actor_id_len);
         ray::internal::CallOptions options;
-        std::string id = runtime->CallActor(holder, actor_id, task_args, options);
+        // `CallOptions::bundle_index` 没有默认成员初始化器，而 `GetBundleID` 在组非空时
+        // 会读它。其他四个提交入口都显式置 -1，这里保持一致。
+        options.bundle_index = -1;
+        std::string id;
+        if (!runtime->IsLocalMode()) {
+            id = runtime->CallActor(holder, actor_id, task_args, options);
+        } else {
+            std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
+            if (local_tasks().shutting_down || !ray::IsInitialized() ||
+                process_runtime().get() != runtime.get()) {
+                set_last_error(
+                    "Ray runtime is shutting down; refusing new local-mode actor call");
+                return ray_bytes_t{nullptr, 0};
+            }
+            // 本地模式的 actor 方法在调用线程同步执行，返回时对象已在本地
+            // object store 就绪，无需排空；锁保证与关闭的快照/拆卸互斥。
+            id = runtime->CallActor(holder, actor_id, task_args, options);
+        }
         return dup_bytes(id);
     } catch (const std::exception &e) {
         set_last_error_exception(e);
@@ -2243,10 +2546,18 @@ ray_bytes_t ray_actor_call_python(const char *actor_id_data, size_t actor_id_len
             "", std::string(method_name), "",
             ray::internal::LangType::PYTHON);
 
+        // 与 `submit_task_and_record` 同一理由：集群模式的提交是短时操作，计入在途。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return ray_bytes_t{nullptr, 0};
+        }
+
         auto task_args = build_task_args_python(args, arg_count, is_ref, is_ref_count);
 
         std::string actor_id(actor_id_data, actor_id_len);
         ray::internal::CallOptions options;
+        options.bundle_index = -1;
         std::string id = runtime->CallActor(holder, actor_id, task_args, options);
         return dup_bytes(id);
     } catch (const std::exception &e) {
@@ -2281,6 +2592,12 @@ void ray_actor_kill(const char *actor_id_data, size_t actor_id_len, bool no_rest
             return;
         }
         std::string actor_id(actor_id_data, actor_id_len);
+        // 与 `submit_task_and_record` 同一理由：`KillActor` 是短时有界操作，计入在途。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return;
+        }
         runtime->KillActor(actor_id, no_restart);
     } catch (const std::exception &e) {
         set_last_error_exception(e);
@@ -2300,6 +2617,12 @@ ray_bytes_t ray_actor_handle_serialize(const char *actor_id_data, size_t actor_i
             set_last_error(
                 "actor handles cannot be serialized in local mode: local mode never "
                 "starts a core worker process");
+            return ray_bytes_t{nullptr, 0};
+        }
+        // 与 `submit_task_and_record` 同一理由：提交是短时操作，计入在途。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
             return ray_bytes_t{nullptr, 0};
         }
         std::string serialized =
@@ -2354,7 +2677,6 @@ static constexpr uint64_t kActorHandleCreationDescriptorField = 6;
 /// `actor_language` 的取值来自 `ray::Language`（src/ray/protobuf/common.proto:26-30）。
 /// proto3 省略等于默认值 0 的字段，所以载荷里没有字段 5 时读出来的也是 Python。
 static constexpr int kLanguagePython = 0;
-static constexpr int kLanguageJava = 1;
 static constexpr int kLanguageCpp = 2;
 
 /// 创建描述符的类型就是 `rpc.FunctionDescriptor` 那个 oneof 成员的字段号：java 1、
@@ -2493,6 +2815,8 @@ static const PayloadSchema kActorHandlePayloadSchema = payload_schema(kActorHand
 struct ActorHandlePayloadFields {
     bool has_actor_id = false;
     size_t actor_id_len = 0;
+    /// actor_id 字段的实际字节（`actor_id_len` 字节）。
+    std::string actor_id_bytes;
     bool has_creation_job_id = false;
     size_t creation_job_id_len = 0;
     /// 字段 5 缺席时是 proto3 的默认值 `PYTHON = 0`，与上游解析出来的语言一致。
@@ -2733,10 +3057,16 @@ static int check_payload_message(const std::string &payload, size_t &pos, size_t
             } else if (fields != nullptr) {
                 if (field_number == kActorHandleActorIdField) {
                     fields->has_actor_id = true;
-                    fields->actor_id_len = static_cast<size_t>(length);
+                    // protobuf 对非 repeated 的 `bytes` 字段遇到多次出现时是拼接语义，
+                    // 不是后者覆盖前者。只记最后一次长度会让「两次 16 字节」的载荷通过
+                    // 检查，而上游真的解出 32 字节，`ActorID::FromBinary` 的 RAY_CHECK
+                    // 就终止进程——正好是这套校验器要防的那种不可捕获终止。
+                    fields->actor_id_len += static_cast<size_t>(length);
+                    // 同一拼接语义：字节也要累积，后面要拿它预判 nil/全零 id。
+                    fields->actor_id_bytes.append(payload, pos, length);
                 } else if (field_number == kActorHandleCreationJobIdField) {
                     fields->has_creation_job_id = true;
-                    fields->creation_job_id_len = static_cast<size_t>(length);
+                    fields->creation_job_id_len += static_cast<size_t>(length);
                 }
             }
         }
@@ -2835,6 +3165,37 @@ ray_bytes_t ray_actor_handle_deserialize(const char *serialized_data,
                 "starts a core worker process");
             return ray_bytes_t{nullptr, 0};
         }
+        // nil/全零 actor id 的拒斥在登记之前做：`DeserializeAndRegisterActorHandle`
+        // 会把句柄登进 core worker 的 ActorManager，事后才发现 id 无效的话，这份登记
+        // 没有任何错误路径能清掉，反复传入坏载荷会永久累积孤儿登记。载荷里
+        // `actor_id` 字段的字节（拼接语义已在上游校验器里累积）与反序列化的结果
+        // 一致，在这里预判就不用先登记再回滚。
+        const std::string &id_bytes = fields.actor_id_bytes;
+        bool payload_all_ff = id_bytes.size() == kActorIdLength;
+        bool payload_all_zero = id_bytes.size() == kActorIdLength;
+        for (char byte : id_bytes) {
+            if (byte != static_cast<char>(0xff)) payload_all_ff = false;
+            if (byte != '\0') payload_all_zero = false;
+        }
+        if (payload_all_ff) {
+            set_last_error(
+                "the serialized actor handle registers an actor id of 16 bytes that is "
+                "all 0xff, the nil id: such a handle never answers a call");
+            return ray_bytes_t{nullptr, 0};
+        }
+        if (payload_all_zero) {
+            set_last_error(
+                "the serialized actor handle registers an actor id of 16 bytes that is "
+                "all 0x00: no actor has that id, and a handle for it never answers a "
+                "call");
+            return ray_bytes_t{nullptr, 0};
+        }
+        // 与 `submit_task_and_record` 同一理由：登记是短时有界操作，计入在途。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return ray_bytes_t{nullptr, 0};
+        }
         std::string actor_id = runtime->DeserializeAndRegisterActorHandle(
             std::string(serialized_data, serialized_len));
         if (actor_id.size() != kActorIdLength) {
@@ -2842,31 +3203,6 @@ ray_bytes_t ray_actor_handle_deserialize(const char *serialized_data,
                 ("the core worker returned a " + std::to_string(actor_id.size()) +
                  " byte actor id instead of " + std::to_string(kActorIdLength) + " bytes")
                     .c_str());
-            return ray_bytes_t{nullptr, 0};
-        }
-        // 载荷校验只保证长度：`actor_id` 的 16 个字节原样登记，内容为空时上游给出
-        // `ActorID::Nil()`（全 0xff），全 0x00 则是另一串没有 actor 会有的字节。合法
-        // actor id 是 `ActorID::Of(job_id, task_id, counter)` 算出来的散列，不会是这
-        // 两种。两种都拒掉，因为这种 handle 在调用方手里没有任何明确的失败：调用提交
-        // 成功但永远不就绪（`get` 到期才报超时），`serialize()` 把登记的那份 protobuf
-        // 再交出来（长度与登记时相同，protobuf 重新序列化可能改写长度前缀；重新序列化
-        // 结果为空时报错），坏 handle 因此会一路传播。
-        bool all_ff = true;
-        bool all_zero = true;
-        for (char byte : actor_id) {
-            if (byte != static_cast<char>(0xff)) all_ff = false;
-            if (byte != '\0') all_zero = false;
-        }
-        if (all_ff) {
-            set_last_error(
-                "the bytes register an actor id of 16 bytes that is all 0xff, the nil id: "
-                "such a handle never answers a call");
-            return ray_bytes_t{nullptr, 0};
-        }
-        if (all_zero) {
-            set_last_error(
-                "the bytes register an actor id of 16 bytes that is all 0x00: no actor has "
-                "that id, and a handle for it never answers a call");
             return ray_bytes_t{nullptr, 0};
         }
         out_meta->language = fields.actor_language;
@@ -2883,8 +3219,25 @@ ray_bytes_t ray_placement_group_create(const char *name,
                                         int strategy) {
     ray_clear_error();
     try {
+        // `strategy` 是 ABI 送进来的裸 int，越界值进 `static_cast` 会变成非法枚举值，
+        // 序列化进创建请求后只表现为一个莫名其妙的异步失败。校验排在取运行时之前，
+        // 与文件里其他参数检查的次序一致。
+        if (strategy < static_cast<int>(ray::PlacementStrategy::PACK) ||
+            strategy > static_cast<int>(ray::PlacementStrategy::STRICT_SPREAD)) {
+            set_last_error(
+                "placement group strategy must be one of PACK (0), SPREAD (1), "
+                "STRICT_PACK (2), STRICT_SPREAD (3)");
+            return ray_bytes_t{nullptr, 0};
+        }
         auto runtime = runtime_for_call();
         if (!runtime) return ray_bytes_t{nullptr, 0};
+
+        // 与 `submit_task_and_record` 同一理由：提交是短时操作，计入在途。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return ray_bytes_t{nullptr, 0};
+        }
 
         ray::PlacementGroupCreationOptions options;
         if (name) options.name = name;
@@ -2894,9 +3247,25 @@ ray_bytes_t ray_placement_group_create(const char *name,
         if (bundles_json && bundles_json[0] != '\0') {
             using json = nlohmann::json;
             auto j = json::parse(std::string(bundles_json));
+            if (!j.is_array()) {
+                throw std::runtime_error(
+                    "bundles_json must be a JSON array of bundle objects, got " +
+                    j.dump());
+            }
             for (auto &bundle : j) {
+                if (!bundle.is_object()) {
+                    throw std::runtime_error(
+                        "each bundle must be a JSON object of resource name to "
+                        "number, got " +
+                        bundle.dump());
+                }
                 std::unordered_map<std::string, double> resources;
                 for (auto it = bundle.begin(); it != bundle.end(); ++it) {
+                    if (!it.value().is_number()) {
+                        throw std::runtime_error("bundle resource " + it.key() +
+                                                 " must be a JSON number, got " +
+                                                 it.value().dump());
+                    }
                     resources[it.key()] = it.value().get<double>();
                 }
                 options.bundles.push_back(resources);
@@ -2917,6 +3286,12 @@ int ray_placement_group_remove(const char *group_id_data, size_t group_id_len) {
     try {
         auto runtime = runtime_for_call();
         if (!runtime) return -1;
+        // 与 `submit_task_and_record` 同一理由：提交是短时操作，计入在途。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return -1;
+        }
         // 本地模式不拒绝这一个：`LocalModeTaskSubmitter::CreatePlacementGroup` 把组插进
         // 自己的 map（cpp/src/ray/runtime/task/local_mode_task_submitter.cc:170-180，id 是
         // `PlacementGroupID::Of(job_id)`，18 字节），`RemovePlacementGroup` 就从那个 map 里
@@ -3122,12 +3497,24 @@ ray_bytes_t ray_get_actor(const char *name, const char *ray_namespace,
         auto runtime = runtime_for_call();
         if (!runtime) return ray_bytes_t{nullptr, 0};
 
+        // 与 `submit_task_and_record` 同一理由：`GetActorId` 背后的
+        // `GetNamedActorHandle`/`SerializeActorHandle` 是短时有界操作，计入在途
+        // （`ray_actor_handle_serialize` 对同一个调用也拿了凭证）。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return ray_bytes_t{nullptr, 0};
+        }
+
         // namespace 允许为空：`NativeTaskSubmitter::GetActor` 在 namespace 为空时用
         // job config 的 namespace 顶替（cpp/src/ray/runtime/task/native_task_submitter.cc:181-186），
         // 空指针按空串处理（现状就是 `ray_namespace ? ... : ""`）。
         std::string ns_str = ray_namespace ? std::string(ray_namespace) : "";
         std::string actor_id = runtime->GetActorId(std::string(name), ns_str);
-        if (actor_id.empty()) return ray_bytes_t{nullptr, 0};
+        // 「查不到」用非空零长缓冲表达，与 `ray_get_namespace` 的约定一致：
+        // 调用方不该靠「线程局部错误通道此刻没被写过」来区分成功与查不到——
+        // 那是 extern "C" 入口不该依赖的负向状态。
+        if (actor_id.empty()) return dup_bytes(std::string());
         if (runtime->IsLocalMode()) {
             // 本地模式只建得出 C++ actor（`ray_actor_create_python_with_options` 在
             // 本地模式拒绝），submitter 也只执行注册过的 Rust 函数
@@ -3206,6 +3593,12 @@ int ray_cancel(const char *id_data, size_t id_len, bool force_kill, bool recursi
         }
 
         ray::ObjectID object_id(id_data, id_len);
+        // `CoreWorker::CancelTask` 是短时有界操作，计入在途（与提交路径同一理由）。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            return -1;
+        }
         ray::Status status = cw_cancel(&cw_get(), object_id, force_kill, recursive);
         if (!status.ok()) {
             std::string detail = status.ToString();
@@ -3291,6 +3684,8 @@ static void fetch_single_element(ray::internal::RayRuntime &runtime,
 ///   `Wait` 不因批次里的异常对象提前返回，因此多元素批次会等到全部就绪或期限到期。
 ray_bytes_t *ray_get_many(const ray_bytes_t *ids, size_t count, int timeout_ms) {
     ray_clear_error();
+    // catch(...) 里要释放已分配的槽位，这个指针要在 try 外可见。
+    ray_bytes_t *out = nullptr;
     try {
         if (timeout_ms < -1) {
             set_last_error("timeout_ms must be -1 or non-negative");
@@ -3313,7 +3708,7 @@ ray_bytes_t *ray_get_many(const ray_bytes_t *ids, size_t count, int timeout_ms) 
         if (!runtime) return nullptr;
 
         if (count == 0) {
-            auto *out = static_cast<ray_bytes_t *>(std::malloc(sizeof(ray_bytes_t)));
+            out = static_cast<ray_bytes_t *>(std::malloc(sizeof(ray_bytes_t)));
             if (!out) {
                 set_last_error("out of memory allocating the result array");
                 return nullptr;
@@ -3344,11 +3739,16 @@ ray_bytes_t *ray_get_many(const ray_bytes_t *ids, size_t count, int timeout_ms) 
         auto ready = runtime->Wait(
             unique_ids, static_cast<int>(unique_ids.size()), timeout_ms);
 
-        auto *out = static_cast<ray_bytes_t *>(std::malloc(count * sizeof(ray_bytes_t)));
-        if (!out) {
+        // 零初始化：槽位由 `fetch_single_element` 懒填充，元素循环里任何一处抛出的
+        // 异常（非 std 异常，或内层 catch 自己抛 `bad_alloc`）会让后面的槽还停留在
+        // malloc 的未初始化垃圾上，清理路径的 `std::free(out[i].data)` 就会释放任意
+        // 指针。`calloc` 之后每个槽都是合法的 `{nullptr, 0}`。
+        auto *result = static_cast<ray_bytes_t *>(std::calloc(count, sizeof(ray_bytes_t)));
+        if (!result) {
             set_last_error("out of memory allocating the result array");
             return nullptr;
         }
+        out = result;
 
         bool failure_recorded = false;
         for (size_t i = 0; i < count; i++) {
@@ -3372,7 +3772,25 @@ ray_bytes_t *ray_get_many(const ray_bytes_t *ids, size_t count, int timeout_ms) 
         }
         return out;
     } catch (const std::exception &e) {
+        if (out) {
+            for (size_t i = 0; i < count; i++) {
+                std::free(const_cast<char *>(out[i].data));
+            }
+            std::free(out);
+        }
         set_last_error_exception(e);
+        return nullptr;
+    } catch (...) {
+        // SDK 内部抛出的非 std 异常不能穿出 extern "C"：那里没有异常表，
+        // std::terminate 之外还会漏掉整批已交付的缓冲区。这里把能释放的都释放掉
+        // 再报错，让调用方走统一的错误通道。
+        if (out) {
+            for (size_t i = 0; i < count; i++) {
+                std::free(const_cast<char *>(out[i].data));
+            }
+            std::free(out);
+        }
+        set_last_error("unknown exception while fetching a batch of objects");
         return nullptr;
     }
 }

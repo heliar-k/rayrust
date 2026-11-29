@@ -1,20 +1,17 @@
 fn main() {
     let sdk = rayrust_build::resolve_or_download();
-    println!("cargo:rerun-if-env-changed=RAY_CPP_DIR");
-    println!("cargo:rerun-if-env-changed=RAY_VERSION");
-    println!("cargo:rerun-if-env-changed=RAYRUST_CACHE_DIR");
-    println!("cargo:rerun-if-env-changed=RAYRUST_DOWNLOAD");
-    println!("cargo:rerun-if-env-changed=HOME");
-    println!("cargo:rerun-if-env-changed=PWD");
-    println!("cargo:rerun-if-env-changed=PATH");
-    println!("cargo:rerun-if-env-changed=PYTHONPATH");
+    rayrust_build::emit_rerun_directives();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
+        // 只用 RUNPATH（不加 `--disable-new-dtags`）：RUNPATH 会先查 LD_LIBRARY_PATH，
+        // 用户仍然能换掉 SDK；降级成 RPATH 会让烘焙进去的路径优先于用户环境变量。
         println!(
             "cargo:rustc-link-arg=-Wl,-rpath,{}",
             sdk.lib_dir().display()
         );
     } else {
-        println!("cargo:warning=No RPATH set on this target OS; set LD_LIBRARY_PATH at run time");
+        println!(
+            "cargo:warning=No RPATH set on this target OS; on macOS set DYLD_LIBRARY_PATH, \
+             on Windows add the SDK directory to PATH"
+        );
     }
 }

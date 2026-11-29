@@ -127,7 +127,10 @@ pub(crate) fn retract_live_epoch() {
 }
 
 /// Ray 2.51.1 的 ObjectID 二进制长度（`src/ray/common/id.h`）。
-const OBJECT_ID_LEN: usize = 28;
+///
+/// `task_args` 的长度校验与这里的引用计数共用同一个常量：两处都守着一条进程会
+/// 终止的前提，各维护一份时只要有一处忘了改就会错位。
+pub(crate) const OBJECT_ID_LEN: usize = 28;
 
 /// 只有属于当前活着的运行时、且 id 长度正确的引用才参与引用计数。
 ///
@@ -249,17 +252,19 @@ pub struct ObjectRef<T> {
 /// 持有 Ray 本地引用的引用复制之后再加一个，不持有的复制也不加。
 impl<T> Clone for ObjectRef<T> {
     fn clone(&self) -> Self {
-        let cloned = ObjectRef {
+        // 先加后建：`add_local_reference` 失败时会 panic，此时还没有 `cloned`，
+        // 不会有一个被当作「已持有」的值在 unwinding 里执行 Drop，把从未加上的
+        // 那一个减掉（那会让 Ray 提前释放仍在使用的对象）。
+        if self.counts_reference() {
+            add_local_reference(&self.id);
+        }
+        ObjectRef {
             id: self.id.clone(),
             is_xlang: self.is_xlang,
             epoch: self.epoch,
             holds_reference: self.holds_reference,
             _marker: PhantomData,
-        };
-        if cloned.counts_reference() {
-            add_local_reference(&cloned.id);
         }
-        cloned
     }
 }
 
@@ -638,7 +643,7 @@ mod tests {
         let broken = [0xc4u8]; // 截断的 bin8：解码失败且不满足 9 + N 错误帧
         assert!(matches!(
             decode_value::<i64>(&broken, false),
-            Err(RayError::Serialization(_))
+            Err(RayError::MsgpackDecode(_))
         ));
         assert!(matches!(
             decode_value_generic(&broken, false),

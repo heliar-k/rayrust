@@ -356,8 +356,10 @@ async fn main() {
     }
     times_python.sort();
 
-    let median = |v: &[Duration]| v[v.len() / 2];
-    let p99 = |v: &[Duration]| v[v.len() * 99 / 100];
+    // 最近秩法：rank = ceil(p * n)，索引 rank - 1。`n * 99 / 100` 在 n=100 时得到 99，
+    // 取到的是最大值，把 p99 报成了 p100。
+    let median = |v: &[Duration]| v[(v.len().div_ceil(2)).saturating_sub(1)];
+    let p99 = |v: &[Duration]| v[(v.len() * 99).div_ceil(100).saturating_sub(1)];
     println!(
         "  Rust sync:          median {:>6.2}ms  p99 {:>6.2}ms",
         ms(median(&times_rust_sync)),

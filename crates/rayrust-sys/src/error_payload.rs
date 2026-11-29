@@ -120,6 +120,8 @@ fn expected_wire_type(field_number: u64) -> Option<u8> {
         3 => Some(2), // RayException.formatted_exception_string / RayErrorInfo.runtime_env_setup_failed_error
         4 => Some(2), // RayErrorInfo.actor_unavailable_error
         5 => Some(2), // RayErrorInfo.error_message
+        6 => Some(2), // RayErrorInfo.error_metadata（map<string, bytes>，真实错误路径会填；
+        //               只跳过，不作为文本候选）
         11 => Some(0), // RayErrorInfo.error_type
         _ => None,
     }

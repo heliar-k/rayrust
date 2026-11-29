@@ -87,11 +87,31 @@ impl ActorLanguage {
     }
 }
 
-/// 这个 crate 自己建出来的 actor 的创建描述符类型，取值是 `rpc.FunctionDescriptor`
-/// 那个 oneof 成员的字段号（`src/ray/protobuf/common.proto:158-164`）。java（1）只可能
-/// 来自 [`crate::ActorHandle::from_serialized`] 的载荷，crate 自己建不出来。
-pub(crate) const CREATION_DESCRIPTOR_PYTHON: i32 = 2;
-pub(crate) const CREATION_DESCRIPTOR_CPP: i32 = 3;
+/// 创建描述符类型，取值是 `rpc.FunctionDescriptor` 那个 oneof 成员的字段号
+/// （`src/ray/protobuf/common.proto:158-164`）。`Absent` 表示 handle 里没有描述符
+/// （字段 6 缺席），java 只可能来自 [`crate::ActorHandle::from_serialized`] 的载荷。
+/// 保留完整映射是为了让字段号到含义的对应关系只有一份；非测试构建里只用得到
+/// `Python` 与 `Cpp`。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreationDescriptor {
+    Absent,
+    Java,
+    Python,
+    Cpp,
+}
+
+impl CreationDescriptor {
+    /// oneof 字段号。
+    pub(crate) fn code(self) -> i32 {
+        match self {
+            CreationDescriptor::Absent => 0,
+            CreationDescriptor::Java => 1,
+            CreationDescriptor::Python => 2,
+            CreationDescriptor::Cpp => 3,
+        }
+    }
+}
 
 /// 一个登记项：上游给出的语言码与创建描述符类型码。
 #[derive(Debug, Clone, Copy)]
@@ -109,9 +129,15 @@ static ACTOR_REGISTRATIONS: LazyLock<Mutex<HashMap<[u8; ACTOR_ID_LEN], Registrat
 
 /// 记下一个 crate 发出的 handle 的语言与创建描述符类型。
 ///
-/// 长度不是 [`ACTOR_ID_LEN`] 就什么也不做：调用方都已经检查过宽度。
-pub(crate) fn record(actor_id: &[u8], language: ActorLanguage, creation_descriptor: i32) {
-    record_codes(actor_id, language.code(), creation_descriptor)
+/// 长度不是 [`ACTOR_ID_LEN`] 会在 debug 构建里就地报错：调用方已经检查过宽度，
+/// 静默跳过会让这个 id 到真正使用时才在 `check_registered_actor` 里失败。
+#[cfg(test)]
+pub(crate) fn record(
+    actor_id: &[u8],
+    language: ActorLanguage,
+    creation_descriptor: CreationDescriptor,
+) {
+    record_codes(actor_id, language.code(), creation_descriptor.code())
 }
 
 /// 记下 C 侧从 `rpc.ActorHandle` 里读出的语言码与创建描述符类型，不认识的取值照样
@@ -120,17 +146,55 @@ pub(crate) fn record(actor_id: &[u8], language: ActorLanguage, creation_descript
 /// 长度不是 [`ACTOR_ID_LEN`] 就什么也不做。同一个 id 已经登记过时保留首次登记的那
 /// 一份：与上游 `ActorManager::AddActorHandle` 的 `actor_handles_.emplace(...)` 一致
 /// （`src/ray/core_worker/actor_manager.cc:179`）。
+#[cfg(test)]
 pub(crate) fn record_codes(actor_id: &[u8], language: i32, creation_descriptor: i32) {
+    record_codes_with_epoch(actor_id, language, creation_descriptor, None)
+}
+
+/// [`record_codes`] 带创建时代次的版本：创建型入口（`actor_create`、`deserialize`）
+/// 在调 FFI 之前就知道当前代次，传进来可以拒掉「旧代次的结果登记进新代次」这一段
+/// 窗口（代次在 FFI 调用期间被关闭并重连时，两个时刻读到的代次都是新的，但结果
+/// 本身属于旧运行时）。
+pub(crate) fn record_codes_with_epoch(
+    actor_id: &[u8],
+    language: i32,
+    creation_descriptor: i32,
+    creation_epoch: Option<u64>,
+) {
+    // 调用方声称宽度已查过；宽度不对时 debug 构建就地报错，release 构建静默跳过。
+    debug_assert_eq!(
+        actor_id.len(),
+        ACTOR_ID_LEN,
+        "actor id width must be checked at the call site before recording"
+    );
     if actor_id.len() != ACTOR_ID_LEN {
         return;
     }
     let key: [u8; ACTOR_ID_LEN] = actor_id
         .try_into()
         .expect("the length was checked to be ACTOR_ID_LEN");
-    ACTOR_REGISTRATIONS
+    // 代次校验：FFI 调用返回与本次登记之间的窗口里，`Drop for RayInner` 可能已经
+    // 跑完 `clear()`（登记表此刻为空）。没有这一步的话，晚到的插入会存活到下一个
+    // 运行时，`check_registered_actor` 放它过去，新 core worker 的
+    // `ActorManager::GetActorHandle` 的 RAY_CHECK 就终止进程。
+    // 0 是「没有活着的运行时」（`retract_live_epoch` 之后），此时拒掉。
+    // 调用方把创建时的代次一并传入：只靠登记时刻读到的代次，关闭后重连的场景
+    // （新代次已发布）会被误当成当前登记；拿着旧代次的 FFI 结果属于旧运行时。
+    let epoch = match creation_epoch {
+        Some(e) => e,
+        None => crate::object_ref::live_epoch(),
+    };
+    if epoch == 0 || epoch != crate::object_ref::live_epoch() {
+        return;
+    }
+    let mut map = ACTOR_REGISTRATIONS
         .lock()
-        .expect("actor registry poisoned")
-        .entry(key)
+        .expect("actor registry poisoned");
+    // 持锁之后代次又被撤回（关闭清空就在这把锁的持有者手里）时，也不能插入。
+    if crate::object_ref::live_epoch() != epoch {
+        return;
+    }
+    map.entry(key)
         .or_insert(Registration {
             language,
             creation_descriptor,
@@ -151,7 +215,14 @@ pub(crate) fn registration_of(actor_id: &[u8]) -> Option<Registration> {
 }
 
 /// 清空登记表。运行时的 `Drop` 调用它，旧运行时的 handle 因此在新运行时里查不到。
+///
+/// 只有整体清空：actor 自己结束或经 [`crate::Ray::kill_actor`] 结束都不会摘掉登记项，
+/// 大量短命 actor 会让这张表随运行时寿命无界增长。这是有意接受的取舍：提前摘掉会让
+/// 已发出去的 handle 报出「本进程没发出过这个 id」，而上游报的是 actor 已死的错误，
+/// 两种失败原因对调用方意义不同。
 pub(crate) fn clear() {
+    // 代次撤回发生在调用方（`Drop for RayInner`）拿这把锁之前；晚到的 `record_codes`
+    // 持锁后重读代次发现不一致，插入被拒。这里按原来的顺序清空即可。
     ACTOR_REGISTRATIONS
         .lock()
         .expect("actor registry poisoned")

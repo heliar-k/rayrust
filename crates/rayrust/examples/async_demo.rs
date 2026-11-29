@@ -11,14 +11,20 @@ fn add(a: i32, b: i32) -> i32 {
 
 #[rayrust::remote]
 fn greet(name: String) -> String {
-    format!("Hello, {} from async Rust!", name)
+    // 集群模式下实际执行的是 `librayrust_worker.so` 里的 `greet`（`RAY_WORKER_SO`），
+    // 它用 "from Rust worker!" 这个格式；下面断言验证的就是那一份。这里与本文件
+    // 里另一个 `greet` 保持一致，只影响本地模式下的返回结果。
+    format!("Hello, {} from Rust worker!", name)
 }
 
 #[tokio::main]
 async fn main() {
     let address =
-        std::env::var("RAY_ADDRESS").unwrap_or_else(|_| "192.168.42.141:6379".to_string());
-    let node_ip = std::env::var("RAY_NODE_IP").unwrap_or_else(|_| "192.168.42.106".to_string());
+        std::env::var("RAY_ADDRESS").expect(
+            "RAY_ADDRESS must be set to host:port of a reachable Ray cluster",
+        );
+    // 空串让 SDK 自己探测本节点地址；写死某个内网 IP 会让别的机器上的对象传输失败。
+    let node_ip = std::env::var("RAY_NODE_IP").unwrap_or_default();
     let worker_so = std::env::var("RAY_WORKER_SO").unwrap_or_else(|_| {
         eprintln!("ERROR: RAY_WORKER_SO not set.");
         std::process::exit(1);

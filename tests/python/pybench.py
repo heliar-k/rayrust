@@ -2,6 +2,7 @@
 # Run from the repository root against a running Ray cluster:
 #   RAY_ADDRESS=127.0.0.1:6379 python3 tests/python/pybench.py
 
+import math
 import os
 import sys
 import time
@@ -84,8 +85,10 @@ for _ in range(100):
     assert v == 3
     times.append(time.monotonic() - t0)
 times.sort()
-median = times[len(times) // 2]
-p99 = times[len(times) * 99 // 100]
+# 最近秩法：rank = ceil(p * n)，索引 rank - 1。`len * 99 // 100` 在 n=100 时得到 99，
+# 取到的是最大值，把 p99 报成了 p100。
+median = times[math.ceil(0.50 * len(times)) - 1]
+p99 = times[math.ceil(0.99 * len(times)) - 1]
 print(f"  Python -> Python:   median {median * 1000:6.2f}ms  p99 {p99 * 1000:6.2f}ms\n")
 
 # [4] Task-body language baseline: sum(range(1_000_000)) x 10 tasks

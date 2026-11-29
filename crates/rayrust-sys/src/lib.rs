@@ -337,14 +337,30 @@ impl ErrorKind {
 
 // ─── Safe wrapper helpers ─────────────────────────────────────
 
-/// RAII guard for a C-allocated byte buffer (ray_bytes_t).
-/// Frees the underlying memory on Drop.
+/// RAII guard for a C-allocated single-value byte buffer (`ray_bytes_t`).
+/// Frees the underlying memory on Drop through `ray_free_bytes`.
+///
+/// 只配对单值结果：`ray_put`、`ray_get`、`ray_get_namespace`、actor 与 placement group
+/// 的查询、`ray_metric_get_name` 等。`ray_get_many` 返回的数组与其中每个元素由
+/// `ray_free_bytes_array` 一起释放，`ray_wait` 的结果由 `ray_free_bools` —— 把一个
+/// 从数组里复制出来的元素包进这里，再用 `ray_free_bytes_array` 释放数组，每个被包过的
+/// 元素都会被释放两次。
+///
+/// `from` 依赖 C 侧的契约：空指针一定配上 `len == 0`。
 pub struct CBytesGuard {
     inner: RayBytes,
 }
 
 impl CBytesGuard {
-    pub fn from(inner: RayBytes) -> Option<Self> {
+    /// # Safety
+    ///
+    /// `inner` 必须是一个尚未释放的、由单个返回值的 `ray_*` 接口（`ray_put`、
+    /// `ray_get`、`ray_get_namespace` 等）交出的 C 分配缓冲区。`RayBytes` 的字段是
+    /// 公开的，安全代码可以伪造指向栈或 Rust 堆的指针，而 `Drop` 会无条件调用
+    /// `ray_free_bytes`（即 `std::free`）——那是对从未 malloc 过的指针的未定义行为。
+    /// 从 `ray_get_many` 返回的数组里复制出来的元素也不行：那批内存归
+    /// `ray_free_bytes_array` 管，包进这里再用数组接口释放会双重释放。
+    pub unsafe fn from_owned_ffi(inner: RayBytes) -> Option<Self> {
         if inner.data.is_null() {
             None
         } else {
@@ -395,7 +411,21 @@ pub fn last_error_kind() -> ErrorKind {
 }
 
 /// Build a `Vec<RayBytes>` from a slice of byte slices.
-/// The returned vector must be kept alive for the duration of the FFI call.
+///
+/// 返回的 `Vec<RayBytes>` 里存的是**指向调用方输入切片的裸指针**，`RayBytes` 本身不带
+/// 生命周期，所以这里的借用关系编译器看不到。
+///
+/// # 调用方契约
+///
+/// 每一个输入缓冲区都必须活到 FFI 调用结束。下面的代码能编译、能把悬垂指针交给 C：
+///
+/// ```ignore
+/// let args = build_args_array(&[&buf]);
+/// drop(buf);
+/// // 此时 args 里的指针已经失效
+/// ```
+///
+/// 除输入缓冲区外，返回的 vector 本身也要活到调用结束。
 pub fn build_args_array(args: &[&[u8]]) -> Vec<RayBytes> {
     args.iter()
         .map(|b| RayBytes {

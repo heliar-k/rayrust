@@ -38,11 +38,21 @@ fn ok_result(bytes: &[u8]) -> RayCallbackResult {
             data,
             len,
         },
-        Err(()) => RayCallbackResult {
-            status: rayrust_sys::RAY_CALLBACK_ERROR,
-            data: std::ptr::null(),
-            len: 0,
-        },
+        Err(()) => {
+            // 分配失败时回调本身已经成功，但 C 侧只能看到「Rust callback failed
+            // without an error message」，与「失败但消息为空」无法区分。先留一行
+            // 可区分的诊断，不静默地改变语义。
+            eprintln!(
+                "[rayrust] callback result allocation failed ({} byte(s)); the callback \
+                 itself succeeded, reporting RAY_CALLBACK_ERROR without a message",
+                bytes.len()
+            );
+            RayCallbackResult {
+                status: rayrust_sys::RAY_CALLBACK_ERROR,
+                data: std::ptr::null(),
+                len: 0,
+            }
+        }
     }
 }
 
@@ -55,11 +65,15 @@ fn error_result(message: &str) -> RayCallbackResult {
             data,
             len,
         },
-        Err(()) => RayCallbackResult {
-            status: rayrust_sys::RAY_CALLBACK_ERROR,
-            data: std::ptr::null(),
-            len: 0,
-        },
+        Err(()) => {
+            // 错误文本自己分配失败时，至少把原文写到 stderr，不在 OOM 路径上丢掉它。
+            eprintln!("[rayrust] {sanitized}");
+            RayCallbackResult {
+                status: rayrust_sys::RAY_CALLBACK_ERROR,
+                data: std::ptr::null(),
+                len: 0,
+            }
+        }
     }
 }
 
@@ -88,6 +102,15 @@ pub unsafe fn unpack_args<'a>(
     }
     if arg_count == 0 {
         return Ok(Vec::new());
+    }
+    // 从裸指针构造引用要求对齐：调用方传进来的如果不是 `std::vector<ray_bytes_t>`
+    // 的 data()（比如打包过的字节缓冲区），构造引用本身就是未定义行为。
+    let align = std::mem::align_of::<RayBytes>();
+    if (args as usize) % align != 0 {
+        return Err(format!(
+            "{context} received an argument array pointer {:#x} that is not aligned to {align} bytes",
+            args as usize
+        ));
     }
     let args_slice = std::slice::from_raw_parts(args, arg_count);
     let mut out = Vec::with_capacity(arg_count);
@@ -119,11 +142,126 @@ pub fn deserialize_arg<T: serde::de::DeserializeOwned>(
         .map_err(|e| format!("failed to deserialize argument {index} of {context}: {e}"))
 }
 
+/// actor 状态的类型无关析构函数。
+type ActorDropper = unsafe fn(u64);
+
+fn actor_droppers()
+    -> &'static std::sync::Mutex<std::collections::HashMap<u64, ActorDropper>> {
+    static DROPPERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, ActorDropper>>,
+    > = std::sync::OnceLock::new();
+    DROPPERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+unsafe fn drop_actor_box<T: Send + 'static>(actor_ptr: u64) {
+    drop(Box::from_raw(actor_ptr as *mut std::sync::Mutex<T>));
+}
+
 /// 将新构造的 actor 实例包装进 `Box<std::sync::Mutex<T>>` 并返回裸指针整数值。
 ///
 /// `T: Send + 'static` 在编译期阻止 `!Send` 类型跨线程共享。
+/// 指针与类型无关的析构函数一起登记，供 [`release_actor_ptr`] 与
+/// [`release_all_actor_ptrs`] 重建 `Box` 并执行 `T::drop`。
 pub fn into_actor_ptr<T: Send + 'static>(instance: T) -> u64 {
-    Box::into_raw(Box::new(std::sync::Mutex::new(instance))) as u64
+    let ptr = Box::into_raw(Box::new(std::sync::Mutex::new(instance))) as u64;
+    let mut map = actor_droppers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = map.insert(ptr, drop_actor_box::<T>);
+    ptr
+}
+
+/// 执行一个 actor 状态的析构。
+///
+/// `T::drop` 里 panic 不能向外拍：`release_all_actor_ptrs` 在一个循环里跑，一次 panic
+/// 会让剩下的 actor 状态永久泄漏（登记项已经被 drain 走了）。析构路径本身也不该
+/// 把 panic 传给调用方。
+fn run_actor_dropper(drop_fn: ActorDropper, ptr: u64) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        drop_fn(ptr)
+    }));
+    if result.is_err() {
+        // eprintln 在 stderr 写失败时自己 panic；诊断路径不能再引入一个能穿出
+        // 析构路径的 panic，包一层。
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eprintln!(
+                "[rayrust] panic while dropping actor state at {ptr:#x}; that actor's state may \
+                 be only partially dropped"
+            );
+        }));
+    }
+}
+
+/// 释放一个由 [`into_actor_ptr`] 产生的 actor 状态，返回是否确实释放过。
+///
+/// 重复调用安全：第一次拿走了登记项，后续调用找不到就什么也不做。
+///
+/// 先决条件：此时不再有该 actor 的在途回调。运行时关闭路径在 `shutdown()` 排空后才
+/// 调用本函数（见 `Drop for RayInner`），满足这个条件；绕过运行时直接调用的代码
+/// 自己保证同步——释放与 `with_actor_ref`/`with_actor_mut` 持锁并发进行的话，
+/// 析构会与还在运行的回调竞争同一块内存。
+pub fn release_actor_ptr(actor_ptr: u64) -> bool {
+    let dropper = {
+        let mut map = actor_droppers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&actor_ptr)
+    };
+    match dropper {
+        Some(drop_fn) => {
+            run_actor_dropper(drop_fn, actor_ptr);
+            true
+        }
+        None => false,
+    }
+}
+
+/// 释放本进程内所有仍登记的 actor 状态。
+///
+/// 由 `Ray` 运行时关闭时调用，是 actor 终止到不了这里时唯一能确定性运行 `T::drop` 的
+/// 位置（Ray 的 actor 句柄没有销毁回调可挂）。
+///
+/// 同 [`release_actor_ptr`] 的先决条件：所有 actor 回调已经排空，调用方（运行时
+/// 关闭流程）已经保证这一点。
+pub fn release_all_actor_ptrs() {
+    let entries: Vec<(u64, ActorDropper)> = {
+        let mut map = actor_droppers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.drain().collect()
+    };
+    for (ptr, drop_fn) in entries {
+        run_actor_dropper(drop_fn, ptr);
+    }
+}
+
+// 当前线程已持锁的 actor 指针集合，用于把同一线程上的重入锁变成可报告的 `Err`
+// 而不是永久死锁。
+thread_local! {
+    static HELD_ACTORS: std::cell::RefCell<std::collections::HashSet<u64>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+struct HeldActor(u64);
+
+impl Drop for HeldActor {
+    fn drop(&mut self) {
+        HELD_ACTORS.with(|held| {
+            held.borrow_mut().remove(&self.0);
+        });
+    }
+}
+
+fn hold_actor(actor_ptr: u64, context: &str) -> Result<HeldActor, String> {
+    let reentered = HELD_ACTORS.with(|held| !held.borrow_mut().insert(actor_ptr));
+    if reentered {
+        return Err(format!(
+            "actor {actor_ptr:#x} is already being called on this thread in {context}: \
+             actor methods are not reentrant (the state mutex is non-reentrant and would \
+             deadlock)"
+        ));
+    }
+    Ok(HeldActor(actor_ptr))
 }
 
 unsafe fn actor_mutex<'a, T: Send + 'static>(
@@ -145,41 +283,67 @@ unsafe fn actor_mutex<'a, T: Send + 'static>(
 
 /// 持互斥锁以共享引用借用 actor 实例并执行 `f`，锁在 `f` 返回后立即释放。
 ///
+/// 同一线程上重入同一 actor 返回 `Err`：`std::sync::Mutex` 不可重入，std 文档把同线程
+/// 二次 `lock()` 定义为未定义的（可能 panic，可能永久死锁），而本地模式的同步提交路径
+/// 能真实地走到这种调用。
+///
+/// 跨线程的循环调用（A 持有 actor X 等待 Y，B 持有 Y 等待 X）只能靠调用方避免：
+/// 记录是线程局部的，看不到别的线程持有什么。
+///
+/// 上一次调用在持锁期间 panic 时，锁中毒会被就地恢复（打一行诊断），不会让这个
+/// actor 的后续调用永久失败。
+///
 /// # Safety
 ///
 /// `actor_ptr` 若非空且满足对齐要求，必须是由 [`into_actor_ptr::<T>`] 产生且尚未释放的
-/// `Box<std::sync::Mutex<T>>` 指针。
+/// `Box<std::sync::Mutex<T>>` 指针，且 `T` 必须与产生它时用的是**同一个类型**：指针以
+/// `u64` 往返，类型信息不随指针传递，对不上的 `T` 会把同一块内存静默地错误解释。
 pub unsafe fn with_actor_ref<T: Send + 'static, R>(
     actor_ptr: u64,
     context: &str,
     f: impl FnOnce(&T) -> R,
 ) -> Result<R, String> {
+    let _held = hold_actor(actor_ptr, context)?;
     let mutex = actor_mutex::<T>(actor_ptr, context)?;
-    let guard = mutex.lock().map_err(|_| {
-        format!(
-            "actor state mutex is poisoned in {context} after a panic in a previous method call"
-        )
-    })?;
+    let guard = match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            // 上一次调用在持锁期间 panic。`T` 可能处于不一致状态，但永久拒掉这个
+            // actor 的每一次调用比恢复更糟：Ray 侧看到的是一个永远失败的 actor，
+            // 而重启策略依赖「失败」这个信号。恢复锁并把这件事写出来。
+            eprintln!(
+                "[rayrust] recovering actor state mutex poisoned by an earlier panic in {context}"
+            );
+            poisoned.into_inner()
+        }
+    };
     Ok(f(&*guard))
 }
 
 /// 持互斥锁以独占引用借用 actor 实例并执行 `f`，锁在 `f` 返回后立即释放。
 ///
+/// 同一线程上重入同一 actor 返回 `Err`，理由同 [`with_actor_ref`]。
+///
 /// # Safety
 ///
 /// `actor_ptr` 若非空且满足对齐要求，必须是由 [`into_actor_ptr::<T>`] 产生且尚未释放的
-/// `Box<std::sync::Mutex<T>>` 指针。
+/// `Box<std::sync::Mutex<T>>` 指针，且 `T` 必须与产生它时用的是**同一个类型**。
 pub unsafe fn with_actor_mut<T: Send + 'static, R>(
     actor_ptr: u64,
     context: &str,
     f: impl FnOnce(&mut T) -> R,
 ) -> Result<R, String> {
+    let _held = hold_actor(actor_ptr, context)?;
     let mutex = actor_mutex::<T>(actor_ptr, context)?;
-    let mut guard = mutex.lock().map_err(|_| {
-        format!(
-            "actor state mutex is poisoned in {context} after a panic in a previous method call"
-        )
-    })?;
+    let mut guard = match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!(
+                "[rayrust] recovering actor state mutex poisoned by an earlier panic in {context}"
+            );
+            poisoned.into_inner()
+        }
+    };
     Ok(f(&mut *guard))
 }
 
@@ -218,7 +382,22 @@ fn run_callback_with<T, R: serde::Serialize>(
             data: std::ptr::null(),
             len: 0,
         },
-        Ok(Ok(Some(bytes))) => ok_result(&bytes),
+        Ok(Ok(Some(bytes))) => {
+            // 与两个 Err 分支对称：`ok_result` 的分配失败分支会 eprintln，stderr 写
+            // 失败（fd 关闭、EPIPE、/dev/full）时 eprintln 自己 panic，这个 panic 不能
+            // 穿出 `extern "C" 边界（那里直接 abort），包一层 catch_unwind。
+            let safe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ok_result(&bytes)
+            }));
+            match safe {
+                Ok(res) => res,
+                Err(_) => RayCallbackResult {
+                    status: rayrust_sys::RAY_CALLBACK_ERROR,
+                    data: std::ptr::null(),
+                    len: 0,
+                },
+            }
+        }
         Ok(Err(msg)) => {
             let safe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::actor_exit::clear_exit_request();
@@ -237,15 +416,25 @@ fn run_callback_with<T, R: serde::Serialize>(
             }
         }
         Err(payload) => {
+            // 先把错误消息构造成结果，再释放 panic 载荷：载荷的 `Drop` 自己 panic 时
+            // （`t_drop_panic` 覆盖的情形），已构造的 `RayCallbackResult` 不会跟着丢，
+            // 原始 panic 文本得以送回 C 侧。载荷的释放单独包一层 `catch_unwind`，
+            // 双重 panic 只打一行诊断，不穿出 FFI 边界。
             let safe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::actor_exit::clear_exit_request();
-                let msg = format!("panic in {context}: {}", panic_payload_message(&*payload));
-                drop(payload);
+                let msg = format!(
+                    "panic in {context}: {}",
+                    panic_payload_message(&*payload)
+                );
                 error_result(&msg)
             }));
-            match safe {
+            let result = match safe {
                 Ok(res) => res,
                 Err(double_panic) => {
+                    eprintln!(
+                        "[rayrust] formatting a callback panic message itself panicked; \
+                         reporting without the original text"
+                    );
                     std::mem::forget(double_panic);
                     RayCallbackResult {
                         status: rayrust_sys::RAY_CALLBACK_ERROR,
@@ -253,7 +442,14 @@ fn run_callback_with<T, R: serde::Serialize>(
                         len: 0,
                     }
                 }
+            };
+            let drop_safe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(payload);
+            }));
+            if drop_safe.is_err() {
+                eprintln!("[rayrust] panic payload's Drop panicked; it may be partially dropped");
             }
+            result
         }
     }
 }
@@ -529,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn with_actor_ref_panic_also_poisons_mutex() {
+    fn with_actor_ref_panic_is_recovered_instead_of_bricking_the_actor() {
         let ptr = into_actor_ptr(42i64);
         let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             with_actor_ref::<i64, ()>(ptr, "read_boom", |_| {
@@ -538,12 +734,18 @@ mod tests {
         }));
         assert!(panic_res.is_err());
 
-        let err_ref = unsafe { with_actor_ref::<i64, i64>(ptr, "after_ref", |v| *v) }.unwrap_err();
-        assert!(err_ref.contains("poisoned"), "got: {err_ref}");
-        let err_mut = unsafe { with_actor_mut::<i64, i64>(ptr, "after_mut", |v| *v) }.unwrap_err();
-        assert!(err_mut.contains("poisoned"), "got: {err_mut}");
+        // 中毒的锁被就地恢复：后续调用照常成功，不会让这个 actor 永久失败。
+        assert_eq!(
+            unsafe { with_actor_ref::<i64, i64>(ptr, "after_ref", |v| *v) }.unwrap(),
+            42
+        );
+        assert_eq!(
+            unsafe { with_actor_mut::<i64, i64>(ptr, "after_mut", |v| *v) }.unwrap(),
+            42
+        );
 
-        unsafe { drop(Box::from_raw(ptr as *mut std::sync::Mutex<i64>)) };
+        // 用登记表释放，而不是 `Box::from_raw`：后者会把这个指针留在 DROPPERS 里。
+        assert!(release_actor_ptr(ptr));
     }
 
     #[test]
@@ -607,19 +809,21 @@ mod tests {
         }));
         assert!(panic_res.is_err());
 
-        let err_ref =
-            unsafe { with_actor_ref::<ProbeState, i64>(ptr, "after", |s| s.count) }.unwrap_err();
-        assert!(err_ref.contains("poisoned"), "got: {err_ref}");
-        let err_mut = unsafe {
+        // 中毒被就地恢复：后续读/写照常成功。
+        let count_after =
+            unsafe { with_actor_ref::<ProbeState, i64>(ptr, "after", |s| s.count) }.unwrap();
+        assert_eq!(count_after, 1200);
+        let mutated = unsafe {
             with_actor_mut::<ProbeState, i64>(ptr, "after_mut", |s| {
                 s.count += 1;
                 s.count
             })
         }
-        .unwrap_err();
-        assert!(err_mut.contains("poisoned"), "got: {err_mut}");
+        .unwrap();
+        assert_eq!(mutated, 1201);
 
-        unsafe { drop(Box::from_raw(ptr as *mut std::sync::Mutex<ProbeState>)) };
+        // 用登记表释放，而不是 `Box::from_raw`：后者会把指针留在 DROPPERS 里。
+        assert!(release_actor_ptr(ptr));
 
         // 空指针与未对齐指针返回错误。
         let null_err = unsafe { with_actor_ref::<i64, i64>(0, "null_ctx", |v| *v) }.unwrap_err();

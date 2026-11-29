@@ -152,7 +152,8 @@ typedef struct {
 ///   grow with the input.
 /// `log_dir` is the directory for Ray logs. Pass NULL for default.
 /// `actor_lifetime` is 0 = NON_DETACHED (default), 1 = DETACHED.
-///   Detached actors outlive the job that created them.
+///   Detached actors outlive the job that created them. Any other value is
+///   rejected with `RAY_ERROR_KIND_GENERIC` and -1 before the SDK is entered.
 /// `namespace` is the job-level namespace for named actors.
 ///   Pass NULL or empty string for default (no namespace).
 /// Returns 0 on success, -1 on failure.
@@ -279,12 +280,17 @@ void ray_shutdown(void);
 // ─── Object Store ─────────────────────────────────────────────
 
 /// Put a serialized object into the object store.
-/// `data` is msgpack-serialized bytes; `len` must be at least 1: a zero-length
-/// value is refused with `RAY_ERROR_KIND_GENERIC` before the runtime is looked
-/// up, because `msgpack::sbuffer(0)` hands the SDK a null data pointer and
-/// `LocalMemoryBuffer` RAY_CHECKs it (`src/ray/common/buffer.h:77`), terminating
-/// the process in both modes. Every value this crate serializes is at least one
-/// byte, so the refusal never rejects a value the crate itself produces.
+/// `data` is msgpack-serialized bytes; it must be non-NULL and `len` must be at
+/// least 1. A zero-length value is refused with `RAY_ERROR_KIND_GENERIC` before
+/// the runtime is looked up, because `msgpack::sbuffer(0)` hands the SDK a null
+/// data pointer and `LocalMemoryBuffer` RAY_CHECKs it
+/// (`src/ray/common/buffer.h:77`), terminating the process in both modes. A
+/// null `data` with `len > 0` is refused the same way and at the same point,
+/// because the bytes go through `msgpack::sbuffer::write`, whose `memcpy` from
+/// a null source is undefined behavior; raw C drivers call this ABI directly and
+/// can produce that argument. Every value this crate serializes is at least one
+/// byte and has storage, so neither refusal rejects a value the crate itself
+/// produces.
 /// Returns a ray_bytes_t containing the binary object ID.
 /// 关闭期间同样拒绝（data=NULL），类别是 `RAY_ERROR_KIND_RUNTIME`。
 /// Caller must free with ray_free_bytes.
@@ -386,7 +392,10 @@ int ray_remove_local_reference(const char *id_data, size_t id_len);
 /// `timeout_ms` is -1 for infinite wait; any value below -1 is rejected before
 /// Ray is entered (`src/ray/core_worker/store_provider/memory_store/memory_store.cc:97`
 /// RAY_CHECKs it and ends the process).
-/// Returns a heap-allocated bool array (one per input ID).
+/// Returns a heap-allocated bool array with exactly `count` entries, one per
+/// input ID. Entries the SDK's `Wait` result does not cover stay `false` ("not
+/// ready") instead of holding uninitialized heap memory. Returns NULL with
+/// `RAY_ERROR_KIND_GENERIC` when the array cannot be allocated.
 /// 关闭期间同样拒绝（返回 NULL），类别是 `RAY_ERROR_KIND_RUNTIME`。
 /// Caller must free with ray_free_bools.
 bool *ray_wait(const ray_bytes_t *ids, size_t count, size_t num_objects, int timeout_ms);
@@ -969,8 +978,14 @@ ray_bytes_t ray_actor_handle_deserialize(const char *serialized_data,
 
 /// Create a placement group.
 /// `name` is a null-terminated string (can be NULL).
-/// `bundles_json` is a JSON array of bundle objects.
-/// `strategy` is 0=PACK, 1=SPREAD, 2=STRICT_PACK, 3=STRICT_SPREAD.
+/// `bundles_json` is a JSON array of bundle objects; a non-array document, an
+/// array element that is not an object, or a resource value that is not a
+/// number is rejected with `RAY_ERROR_KIND_GENERIC` before the runtime is looked
+/// up, instead of silently producing zero bundles or bundles with empty
+/// resource maps.
+/// `strategy` is 0=PACK, 1=SPREAD, 2=STRICT_PACK, 3=STRICT_SPREAD. Any other
+/// value is rejected with `RAY_ERROR_KIND_GENERIC` before the runtime is looked
+/// up.
 /// Returns a ray_bytes_t containing the group ID.
 /// 关闭期间同样拒绝（返回 data=NULL），类别是 `RAY_ERROR_KIND_RUNTIME`。
 ray_bytes_t ray_placement_group_create(const char *name,
@@ -1157,8 +1172,11 @@ ray_bytes_t ray_get_namespace(void);
 /// (`cpp/src/ray/runtime/task/local_mode_task_submitter.cc:39-40`), building every
 /// task as a C++ descriptor and writing `CPP` as the task language
 /// (same file, `:52-56`).
-/// Returns a ray_bytes_t containing the binary actor ID, or data=NULL if not found.
-/// 关闭期间同样拒绝（返回 data=NULL），类别是 `RAY_ERROR_KIND_RUNTIME`。
+/// Returns a ray_bytes_t containing the binary actor ID. A name that resolves
+/// to nothing returns a non-NULL buffer of length 0 with nothing recorded in
+/// the error channel (`RAY_ERROR_KIND_NONE`), the same convention as
+/// `ray_get_namespace`; `data=NULL` is reserved for genuine failures.
+/// 关闭期间拒绝（返回 data=NULL），类别是 `RAY_ERROR_KIND_RUNTIME`。
 ray_bytes_t ray_get_actor(const char *name, const char *ray_namespace,
                           ray_actor_handle_meta_t *out_meta);
 
@@ -1353,8 +1371,20 @@ typedef ray_callback_result_t (*ray_func_callback_t)(const ray_bytes_t *args, si
 
 /// Register a Rust function as a Ray remote task.
 /// Must be called before ray_init (or at least before the first task call).
-/// `func_name` is the name used with ray_task_call_with_options.
-/// `callback` is the C callback that will be invoked when the task executes.
+///
+/// 线程安全：注册写入 `get_rust_functions()` 的 Rust 回调表由 `rust_functions_mutex()`
+/// 保护。FunctionManager 的 `RemoteFunctionMap_t` 写入没有锁——SDK 的
+/// `GetRemoteFunctions()` 直接交出引用，无法从外部加锁——并发注册、或与 worker
+/// 线程对同一张表的并发读写是数据竞争。注册必须在任何任务提交之前、由同一个
+/// 线程做完；`#[ctor]` 的启动阶段注册满足这一条。
+///
+/// `func_name` is the name used with ray_task_call_with_options; it must be a
+/// non-empty string. `callback` must be non-NULL. A NULL or empty name and a
+/// NULL callback both record a registration error through the same deferred
+/// channel `ray_init` reports (`get_registration_error` in ray_private_abi.h),
+/// and nothing is registered. Without that check a NULL callback would be
+/// stored as-is and the first task submitted under the name would call a null
+/// function pointer on a worker thread.
 void ray_register_function(const char *func_name, ray_func_callback_t callback);
 
 // ─── Actor Member Function Registration ───────────────────────
@@ -1370,8 +1400,10 @@ typedef ray_callback_result_t (*ray_member_callback_t)(uint64_t actor_ptr,
                                                         size_t arg_count);
 
 /// Register a Rust actor member function.
-/// `func_name` is the name used with ray_actor_call.
-/// `callback` is the C callback invoked when the actor method executes.
+/// `func_name` is the name used with ray_actor_call; it must be a non-empty
+/// string. `callback` must be non-NULL. Both requirements are enforced the same
+/// way as in `ray_register_function`: a violation records a registration error
+/// through the deferred channel and registers nothing.
 void ray_register_member_function(const char *func_name, ray_member_callback_t callback);
 
 // ─── Memory Management ────────────────────────────────────────

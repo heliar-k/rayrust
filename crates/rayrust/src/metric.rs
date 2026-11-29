@@ -88,6 +88,24 @@ fn build_raw_tags(tags: &[(&str, &str)]) -> Vec<RayMetricTag> {
         .collect()
 }
 
+/// 把标签编组后调用 `f`，保证 `raw_tags` 活到调用结束。
+///
+/// `RayMetricTag` 里的 `RayBytes` 指回借用的 `&str`，所以这个 vector 必须与 unsafe
+/// 调用同寿。四处（`record`、`Gauge::set`、`Counter::inc`、`Histogram::observe`）复制
+/// 同一段逻辑时，任何一处漂移都是与内存安全有关的错误。
+fn with_raw_tags<T>(
+    tags: &[(&str, &str)],
+    f: impl FnOnce(*const RayMetricTag, usize) -> T,
+) -> T {
+    let raw_tags = build_raw_tags(tags);
+    let tags_ptr = if raw_tags.is_empty() {
+        std::ptr::null()
+    } else {
+        raw_tags.as_ptr()
+    };
+    f(tags_ptr, raw_tags.len())
+}
+
 struct MetricInner {
     ptr: NonNull<RayMetric>,
     name: String,
@@ -98,6 +116,14 @@ struct MetricInner {
 // 在 OpenTelemetry 路径经 `OpenTelemetryMetricRecorder::SetMetricValue`
 // （`src/ray/observability/open_telemetry_metric_recorder.cc:227-237`）全程持有 `mutex_`，
 // `TagKey::Register` 内部持有独立互斥锁；`name` 在构造后只读不变，析构仅在唯一所有者释放时执行一次。
+//
+// 记录路径不只 `Metric::Record` 一条：`Gauge::set`、`Counter::inc`、`Histogram::observe`
+// 分别走 `ray::Gauge::Set`、`ray::Counter::Inc`、`ray::Histogram::Observe`
+// （`cpp/src/ray/runtime/metric/metric.cc:22-91`），都取 `&self`，而模块文档明确承诺
+// 「可以从远程任务与 actor 状态并发记录」。三条路径同样在
+// `OpenTelemetryMetricRecorder::SetMetricValue` 的 `mutex_` 下写入，并且
+// `TagKey::Register` 用自己的互斥锁保护标签注册；因此同一个 `ptr` 的所有并发入口都在
+// 上游锁的保护下，没有一条是只读裸指针。
 unsafe impl Send for MetricInner {}
 unsafe impl Sync for MetricInner {}
 
@@ -124,14 +150,10 @@ impl MetricInner {
     }
 
     fn record(&self, value: f64, tags: &[(&str, &str)], context: &str) -> Result<(), RayError> {
-        let raw_tags = build_raw_tags(tags);
-        let tags_ptr = if raw_tags.is_empty() {
-            std::ptr::null()
-        } else {
-            raw_tags.as_ptr()
-        };
         let rc = unsafe {
-            rayrust_sys::ray_metric_record(self.ptr.as_ptr(), value, tags_ptr, raw_tags.len())
+            with_raw_tags(tags, |tags_ptr, tags_len| {
+                rayrust_sys::ray_metric_record(self.ptr.as_ptr(), value, tags_ptr, tags_len)
+            })
         };
         if rc == 0 {
             Ok(())
@@ -191,14 +213,10 @@ impl Gauge {
 
     /// 将当前 `Gauge` 设为 `value`（须为有限 `f64`）。
     pub fn set(&self, value: f64, tags: &[(&str, &str)]) -> Result<(), RayError> {
-        let raw_tags = build_raw_tags(tags);
-        let tags_ptr = if raw_tags.is_empty() {
-            std::ptr::null()
-        } else {
-            raw_tags.as_ptr()
-        };
         let rc = unsafe {
-            rayrust_sys::ray_gauge_set(self.inner.ptr.as_ptr(), value, tags_ptr, raw_tags.len())
+            with_raw_tags(tags, |tags_ptr, tags_len| {
+                rayrust_sys::ray_gauge_set(self.inner.ptr.as_ptr(), value, tags_ptr, tags_len)
+            })
         };
         if rc == 0 {
             Ok(())
@@ -266,14 +284,10 @@ impl Counter {
 
     /// 递增计数器，`value` 须为有限且非负（`>= 0.0`）的 `f64`。
     pub fn inc(&self, value: f64, tags: &[(&str, &str)]) -> Result<(), RayError> {
-        let raw_tags = build_raw_tags(tags);
-        let tags_ptr = if raw_tags.is_empty() {
-            std::ptr::null()
-        } else {
-            raw_tags.as_ptr()
-        };
         let rc = unsafe {
-            rayrust_sys::ray_counter_inc(self.inner.ptr.as_ptr(), value, tags_ptr, raw_tags.len())
+            with_raw_tags(tags, |tags_ptr, tags_len| {
+                rayrust_sys::ray_counter_inc(self.inner.ptr.as_ptr(), value, tags_ptr, tags_len)
+            })
         };
         if rc == 0 {
             Ok(())
@@ -347,19 +361,15 @@ impl Histogram {
 
     /// 记录一次直方图观测值 `value`（须为有限 `f64`）。
     pub fn observe(&self, value: f64, tags: &[(&str, &str)]) -> Result<(), RayError> {
-        let raw_tags = build_raw_tags(tags);
-        let tags_ptr = if raw_tags.is_empty() {
-            std::ptr::null()
-        } else {
-            raw_tags.as_ptr()
-        };
         let rc = unsafe {
-            rayrust_sys::ray_histogram_observe(
-                self.inner.ptr.as_ptr(),
-                value,
-                tags_ptr,
-                raw_tags.len(),
-            )
+            with_raw_tags(tags, |tags_ptr, tags_len| {
+                rayrust_sys::ray_histogram_observe(
+                    self.inner.ptr.as_ptr(),
+                    value,
+                    tags_ptr,
+                    tags_len,
+                )
+            })
         };
         if rc == 0 {
             Ok(())

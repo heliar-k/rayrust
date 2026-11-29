@@ -54,6 +54,26 @@ fn check_no_nul(context: &str, field: &str, value: &str) -> Result<(), RayError>
     cstring_field(context, field, value).map(|_| ())
 }
 
+/// 资源值必须是有限非负数。
+///
+/// `NaN` 会拼出 `{"CPU":NaN}` 这种非法 JSON，只在 C 入口里变成一条没有字段名的
+/// nlohmann 解析错误；无穷大与超大值会让调度器要求一个永远满足不了的资源量。
+fn check_resource_value(context: &str, name: &str, value: f64) -> Result<(), RayError> {
+    if !value.is_finite() {
+        return Err(RayError::Ffi(format!(
+            "{}: resource {:?} must be a finite number, got {}",
+            context, name, value
+        )));
+    }
+    if value < 0.0 {
+        return Err(RayError::Ffi(format!(
+            "{}: resource {:?} must be non-negative, got {}",
+            context, name, value
+        )));
+    }
+    Ok(())
+}
+
 fn cstring_field(context: &str, field: &str, value: &str) -> Result<std::ffi::CString, RayError> {
     to_cstring(value).map_err(|err| {
         RayError::Ffi(format!(
@@ -301,7 +321,7 @@ impl Drop for RayInner {
         SHUTTING_DOWN.store(true, Ordering::SeqCst);
         {
             let mut live = LIVE.lock().expect("live runtime registry poisoned");
-            *live = None;
+            *live = LiveRuntime::Empty;
             // 早一点唤醒：正在等旧运行时消失的 `connect` 立即拿到「正在关闭」的错误，
             // 不再等待一个可能正在等它自己的排空。
             LIVE_CHANGED.notify_all();
@@ -326,11 +346,15 @@ impl Drop for RayInner {
         // 本次运行时提交的所有任务就绪。排空可能在等一个任务，而本地模式的任务体在
         // 驱动进程里执行、任务体里可能调用 `Ray::local()`，所以这里不能持有 `LIVE`。
         shutdown();
+        // Ray 的 actor 句柄没有销毁回调可挂，actor 自然终止到不了 Rust 侧；关闭之后
+        // 不会再有任何回调进来，此时释放登记过的 actor 状态是唯一能确定性执行 `T::drop`
+        // 的位置。
+        crate::callback::release_all_actor_ptrs();
         // 关闭完成之后重新拿锁：只清掉已经失效的登记，别把之后建出来的运行时抹掉。
         let mut live = LIVE.lock().expect("live runtime registry poisoned");
-        if let Some(handle) = live.as_ref() {
+        if let LiveRuntime::Ready(handle) = &*live {
             if handle.upgrade().is_none() {
-                *live = None;
+                *live = LiveRuntime::Empty;
             }
         }
         SHUTTING_DOWN.store(false, Ordering::SeqCst);
@@ -338,8 +362,21 @@ impl Drop for RayInner {
     }
 }
 
-/// 进程里活着的运行时。`Weak` 让登记表不延长运行时的存活期。
-static LIVE: Mutex<Option<Weak<RayInner>>> = Mutex::new(None);
+/// `LIVE` 的状态。`Ready` 里存 `Weak`，登记表因此不延长运行时的存活期。
+///
+/// 分开记录「正在初始化」与「没有运行时」两种状态，才能把 `init_with_config` 放到锁外：
+/// 初始化可能要几十秒（不响应的 GCS 地址、版本握手、无超时的 python3 探测），持着
+/// 进程级的 `LIVE` 跑它会让同时发起的每一个 `connect` 一起卡住，且拿不到任何错误。
+enum LiveRuntime {
+    /// 没有运行时。
+    Empty,
+    /// 正在初始化：初始化线程已经放开 `LIVE`，其余 `connect` 在 `LIVE_CHANGED` 上等。
+    Initializing,
+    /// 已经初始化好的运行时。
+    Ready(Weak<RayInner>),
+}
+
+static LIVE: Mutex<LiveRuntime> = Mutex::new(LiveRuntime::Empty);
 
 /// 登记表清空时唤醒正在等它的 `connect`。
 static LIVE_CHANGED: Condvar = Condvar::new();
@@ -430,16 +467,22 @@ impl Ray {
             return Err(shutting_down_error());
         }
         let existing = loop {
-            match live.as_ref() {
+            match &*live {
                 // 没有登记运行时，下面初始化。
-                None => {
+                LiveRuntime::Empty => {
                     // 等到唤醒之后关闭可能已经开始（`Drop` 先置位、再清登记、再唤醒）。
                     if shutting_down() {
                         return Err(shutting_down_error());
                     }
                     break None;
                 }
-                Some(handle) => match handle.upgrade() {
+                // 另一个线程正在初始化：等它的结果，不重复初始化。
+                LiveRuntime::Initializing => {
+                    live = LIVE_CHANGED
+                        .wait(live)
+                        .expect("live runtime registry poisoned")
+                }
+                LiveRuntime::Ready(handle) => match handle.upgrade() {
                     Some(inner) => break Some(inner),
                     // 强引用计数归零时就升级不到，而那时 `Drop for RayInner`
                     // 可能还没拿到锁：等它把 C++ 侧关掉、清空登记表再初始化，
@@ -465,12 +508,36 @@ impl Ray {
                 config,
             )));
         }
-        init_with_config(config)?;
-        let inner = Arc::new(RayInner {
-            config: config.clone(),
-        });
-        *live = Some(Arc::downgrade(&inner));
-        Ok(Ray { inner })
+        // 标记自己正在初始化并放开锁：`init_with_config` 里的 `ray_init` 与
+        // `check_cpp_sdk` 的 python3 子进程都可能长时间不返回，不能让它们挡住其他
+        // `connect`（那样连关闭标志都看不到）。
+        *live = LiveRuntime::Initializing;
+        drop(live);
+        // panic 也要把 `LIVE` 从 `Initializing` 里拉出来：否则整个进程的运行时登记
+        // 表永久卡在这个状态，后面每一个 `connect` 都在 `LIVE_CHANGED` 上无限等待。
+        let init_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            init_with_config(config)
+        }));
+        let inner = match &init_result {
+            Ok(Ok(())) => Some(Arc::new(RayInner {
+                config: config.clone(),
+            })),
+            _ => None,
+        };
+        let mut live = LIVE.lock().expect("live runtime registry poisoned");
+        *live = match &inner {
+            Some(inner) => LiveRuntime::Ready(Arc::downgrade(inner)),
+            None => LiveRuntime::Empty,
+        };
+        LIVE_CHANGED.notify_all();
+        drop(live);
+        match init_result {
+            Ok(Ok(())) => Ok(Ray {
+                inner: inner.expect("built together with a successful init"),
+            }),
+            Ok(Err(err)) => Err(err),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// Connect in local mode (no cluster, single process).
@@ -488,7 +555,7 @@ impl Ray {
     pub fn loaded_sdk_version() -> Result<String, RayError> {
         rayrust_sys::clear_error();
         let raw = unsafe { rayrust_sys::ray_loaded_sdk_version() };
-        let guard = CBytesGuard::from(raw).ok_or_else(|| ffi_error("ray_loaded_sdk_version"))?;
+        let guard = unsafe { CBytesGuard::from_owned_ffi(raw) }.ok_or_else(|| ffi_error("ray_loaded_sdk_version"))?;
         std::str::from_utf8(guard.as_slice())
             .map(str::to_string)
             .map_err(|e| {
@@ -752,6 +819,12 @@ impl Ray {
     /// `GetOwnerAddressOrDie` terminate the driver process, and local mode waits
     /// for it forever. Its length must be exactly 28 bytes; any other length
     /// returns [`RayError::Ffi`] before submission, with the process still alive.
+    ///
+    /// 这个入口绕过 [`TaskArg::push_arg`] 的引用校验（所有权、XLANG 头检查都不跑）：
+    /// 调用方自己保证每个标记为引用的 id 来自本进程持有的句柄、且不是 XLANG 引用，
+    /// 并在 future 首次 poll 之前保活这些对象——参数表里没有保活集合，对象在提交前
+    /// 被释放时，就绪等待会失败并报对象丢失。需要这些校验时用
+    /// [`Ray::task_call_async_with_args`] 配 [`TaskArgs`] 与 [`TaskArg::push_arg`]。
     pub fn task_call_async(
         &self,
         func_name: &str,
@@ -1545,46 +1618,109 @@ pub(crate) fn init_with_config(config: &RayConfig) -> Result<(), RayError> {
 
 /// 检查本机候选 Ray C++ SDK 目录下是否存在 `default_worker`。
 /// 找到或无法确定候选目录时静默返回；候选目录存在却缺少 `default_worker` 时打印一次警告。
+/// 探测 `python3 -c "import ray"` 给出的 `ray/cpp` 目录，最多等 5 秒。
+///
+/// 子进程没有内置超时：`import ray` 在坏的安装、NFS 卡住时会一直不返回，而这条
+/// 路径在 `Ray::connect` 里。超时就杀掉子进程当作探测失败。
+fn ray_cpp_dir_from_python() -> Option<std::path::PathBuf> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    let mut child = Command::new("python3")
+        .args(["-c", "import ray, os; print(os.path.dirname(ray.__file__))"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // 先起一个线程把 stdout 读空：等子进程退出之后才读，输出一多就会在管道上互等。
+    // 不 join：孙进程（usercustomize / .pth 钩子起的子进程）可能继承 stdout 的写端，
+    // 子进程死后写端仍开着，`read_to_string` 永不返回，join 会把 `check_cpp_sdk`
+    // 连同 `Ray::connect` 永久挂住，5 秒探测超时形同虚设。用 channel 收结果并按
+    // 期限等待；期限后读线程就地丢弃，JoinHandle 的 drop 即 detach。
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let _reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout.read_to_string(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    // 读结果按同一期限等待：孙进程持有写端时 EOF 不会到来，期限一到就放弃，
+    // 探测按超时处理。
+    let output = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?;
+    if !success {
+        return None;
+    }
+    let dir = output.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(dir).join("cpp"))
+}
+
 fn check_cpp_sdk() {
-    let candidates: Vec<std::path::PathBuf> =
-        match std::env::var("RAY_CPP_DIR").ok().filter(|s| !s.is_empty()) {
+    // 探测要起 `python3`（`import ray` 通常 0.5–3 秒），警告也只该出现一次：
+    // 整个检查按进程缓存。`Drop` 之后重新 `connect` 不会再付一次这个代价，也不会
+    // 再刷一遍同样的警告。
+    static PROBED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    PROBED.get_or_init(|| {
+        let candidates: Vec<std::path::PathBuf> = match std::env::var("RAY_CPP_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+        {
             Some(dir) => vec![std::path::PathBuf::from(dir)],
-            None => std::process::Command::new("python3")
-                .args(["-c", "import ray, os; print(os.path.dirname(ray.__file__))"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(|ray_dir| vec![std::path::PathBuf::from(ray_dir).join("cpp")])
-                .unwrap_or_default(),
+            None => ray_cpp_dir_from_python().into_iter().collect(),
         };
 
-    if candidates.is_empty() {
-        return;
-    }
+        if candidates.is_empty() {
+            return;
+        }
 
-    if candidates
-        .iter()
-        .any(|dir| dir.join("default_worker").exists())
-    {
-        return;
-    }
+        if candidates
+            .iter()
+            .any(|dir| dir.join("default_worker").exists())
+        {
+            return;
+        }
 
-    let checked: Vec<String> = candidates
-        .iter()
-        .map(|dir| dir.join("default_worker").display().to_string())
-        .collect();
-    eprintln!(
-        "WARNING: Ray C++ SDK worker binary not found on this node (checked: {}).",
-        checked.join(", ")
-    );
-    eprintln!("  Install it on this node with 'pip install ray[cpp]'.");
-    eprintln!(
-        "  Without default_worker, actor_create() succeeds but actor_call() hangs (NODE_DIED)."
-    );
-    eprintln!("  Use local mode (RayConfig::local()) to run without ray[cpp].");
+        let checked: Vec<String> = candidates
+            .iter()
+            .map(|dir| dir.join("default_worker").display().to_string())
+            .collect();
+        eprintln!(
+            "WARNING: Ray C++ SDK worker binary not found on this node (checked: {}).",
+            checked.join(", ")
+        );
+        eprintln!("  Install it on this node with 'pip install ray[cpp]'.");
+        eprintln!(
+            "  Without default_worker, actor_create() succeeds but actor_call() hangs (NODE_DIED)."
+        );
+        eprintln!("  Use local mode (RayConfig::local()) to run without ray[cpp].");
+    });
 }
 
 /// Check if Ray is initialized.
@@ -1724,7 +1860,7 @@ pub(crate) fn wait<T>(
 pub(crate) fn put_raw(data: &[u8]) -> Result<Vec<u8>, RayError> {
     let bytes =
         unsafe { rayrust_sys::ray_put(data.as_ptr() as *const std::os::raw::c_char, data.len()) };
-    let guard = CBytesGuard::from(bytes).ok_or_else(|| ffi_error("ray_put"))?;
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| ffi_error("ray_put"))?;
     Ok(guard.as_slice().to_vec())
 }
 
@@ -1734,7 +1870,7 @@ pub(crate) fn put_xlang_raw(data: &[u8]) -> Result<Vec<u8>, RayError> {
     let bytes = unsafe {
         rayrust_sys::ray_put_xlang(data.as_ptr() as *const std::os::raw::c_char, data.len())
     };
-    let guard = CBytesGuard::from(bytes).ok_or_else(|| ffi_error("ray_put_xlang"))?;
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| ffi_error("ray_put_xlang"))?;
     Ok(guard.as_slice().to_vec())
 }
 
@@ -1762,7 +1898,7 @@ pub(crate) fn get_raw_timeout(id: &[u8], timeout_ms: i32) -> Result<CBytesGuard,
             timeout_ms as c_int,
         )
     };
-    let guard = CBytesGuard::from(bytes).ok_or_else(|| {
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| {
         if rayrust_sys::last_error_kind() == ErrorKind::None {
             RayError::Ffi(format!(
                 "ray_get returned no data and recorded no error for a {} byte id",
@@ -1862,7 +1998,7 @@ pub(crate) fn task_call_json_inner(
         )
     };
 
-    let guard = CBytesGuard::from(bytes)
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }
         .ok_or_else(|| ffi_error_detail("ray_task_call_with_options", func_name))?;
     Ok(ObjectRef::from_call_id(guard.as_slice().to_vec()))
 }
@@ -1928,7 +2064,7 @@ pub(crate) fn task_call_python_json_inner(
         )
     };
 
-    let guard = CBytesGuard::from(bytes).ok_or_else(|| {
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| {
         ffi_error_detail("ray_task_call_python", format!("{}.{}", module, function))
     })?;
     Ok(guard.as_slice().to_vec())
@@ -2090,20 +2226,17 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// Build a resources JSON string from (name, value) pairs.
+///
+/// 值由 [`check_resource_value`] 在进入这里之前校验过（有限、非负）。不再把整数值
+/// 单独转成 `i64`：`*v as i64` 对 `1e300` 是饱和转换，会静默变成 `i64::MAX`；
+/// `f64` 的 `Display` 本来就按 `2` 输出整数，不需要那个分支。
 fn resources_to_json(resources: &[(String, f64)]) -> String {
     if resources.is_empty() {
         return String::new();
     }
     let parts: Vec<String> = resources
         .iter()
-        .map(|(n, v)| {
-            let val = if *v == v.trunc() {
-                format!("{}", *v as i64)
-            } else {
-                format!("{}", v)
-            };
-            format!("\"{}\":{}", json_escape(n), val)
-        })
+        .map(|(n, v)| format!("\"{}\":{}", json_escape(n), v))
         .collect();
     format!("{{{}}}", parts.join(","))
 }
@@ -2297,9 +2430,23 @@ fn check_task_options(opts: &TaskOptions) -> Result<(), RayError> {
             opts.bundle_index
         )));
     }
+    if opts.bundle_index < -1 {
+        return Err(RayError::Ffi(format!(
+            "bundle_index {} is below -1; the value must be -1 (any bundle) or a non-negative bundle index",
+            opts.bundle_index
+        )));
+    }
+    if !opts.placement_group_id.is_empty() && opts.placement_group_id.len() != PLACEMENT_GROUP_ID_LEN {
+        return Err(RayError::Ffi(format!(
+            "placement_group_id must be {} bytes when non-empty, got {} bytes",
+            PLACEMENT_GROUP_ID_LEN,
+            opts.placement_group_id.len()
+        )));
+    }
     check_no_nul("TaskOptions", "name", &opts.name)?;
-    for (idx, (res_name, _)) in opts.resources.iter().enumerate() {
+    for (idx, (res_name, res_value)) in opts.resources.iter().enumerate() {
         check_no_nul("TaskOptions", &format!("resources[{}].0", idx), res_name)?;
+        check_resource_value("TaskOptions", res_name, *res_value)?;
     }
     check_no_nul("TaskOptions", "runtime_env", &opts.runtime_env)?;
     Ok(())
@@ -2563,10 +2710,24 @@ fn check_actor_options(opts: &ActorOptions) -> Result<(), RayError> {
             opts.bundle_index
         )));
     }
+    if opts.bundle_index < -1 {
+        return Err(RayError::Ffi(format!(
+            "bundle_index {} is below -1; the value must be -1 (any bundle) or a non-negative bundle index",
+            opts.bundle_index
+        )));
+    }
+    if !opts.placement_group_id.is_empty() && opts.placement_group_id.len() != PLACEMENT_GROUP_ID_LEN {
+        return Err(RayError::Ffi(format!(
+            "placement_group_id must be {} bytes when non-empty, got {} bytes",
+            PLACEMENT_GROUP_ID_LEN,
+            opts.placement_group_id.len()
+        )));
+    }
     check_no_nul("ActorOptions", "name", &opts.name)?;
     check_no_nul("ActorOptions", "ray_namespace", &opts.ray_namespace)?;
-    for (idx, (res_name, _)) in opts.resources.iter().enumerate() {
+    for (idx, (res_name, res_value)) in opts.resources.iter().enumerate() {
         check_no_nul("ActorOptions", &format!("resources[{}].0", idx), res_name)?;
+        check_resource_value("ActorOptions", res_name, *res_value)?;
     }
     check_no_nul("ActorOptions", "runtime_env", &opts.runtime_env)?;
     Ok(())
@@ -2588,6 +2749,9 @@ pub(crate) fn actor_create_with_options_inner(
         &options.to_json(),
     )?;
 
+    // 代次在 FFI 之前取：登记时校验「创建时的代次 == 当前代次」，关闭后重连的窗口里
+    // 旧代次的结果会被拒，不会污染新运行时的登记表。
+    let epoch = crate::object_ref::live_epoch();
     let bytes = unsafe {
         rayrust_sys::ray_actor_create_with_options(
             func_c.as_ptr(),
@@ -2601,13 +2765,13 @@ pub(crate) fn actor_create_with_options_inner(
         )
     };
 
-    let guard = CBytesGuard::from(bytes)
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }
         .ok_or_else(|| ffi_error_detail("ray_actor_create_with_options", func_name))?;
-    // 这个入口建的永远是 C++ actor（holder 的语言固定为 CPP，见 ray_c.cc）。
-    actor_registry::record(
+    actor_registry::record_codes_with_epoch(
         guard.as_slice(),
-        ActorLanguage::Cpp,
-        actor_registry::CREATION_DESCRIPTOR_CPP,
+        ActorLanguage::Cpp.code(),
+        actor_registry::CreationDescriptor::Cpp.code(),
+        Some(epoch),
     );
     Ok(ActorHandle {
         id: guard.as_slice().to_vec(),
@@ -2632,6 +2796,8 @@ pub(crate) fn actor_create_python_with_options_inner(
         &options.to_json(),
     )?;
 
+    // 代次在 FFI 之前取：同 `actor_create_with_options_inner`。
+    let epoch = crate::object_ref::live_epoch();
     let bytes = unsafe {
         rayrust_sys::ray_actor_create_python_with_options(
             module_c.as_ptr(),
@@ -2646,16 +2812,17 @@ pub(crate) fn actor_create_python_with_options_inner(
         )
     };
 
-    let guard = CBytesGuard::from(bytes).ok_or_else(|| {
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| {
         ffi_error_detail(
             "ray_actor_create_python_with_options",
             format!("{}.{}", module, class),
         )
     })?;
-    actor_registry::record(
+    actor_registry::record_codes_with_epoch(
         guard.as_slice(),
-        ActorLanguage::Python,
-        actor_registry::CREATION_DESCRIPTOR_PYTHON,
+        ActorLanguage::Python.code(),
+        actor_registry::CreationDescriptor::Python.code(),
+        Some(epoch),
     );
     Ok(ActorHandle {
         id: guard.as_slice().to_vec(),
@@ -2758,7 +2925,9 @@ fn check_python_actor_language(
             // 语言对还不够：SDK 的 Python 分支把 handle 的创建描述符按
             // `PythonFunctionDescriptor` 读（cpp/src/ray/runtime/abstract_ray_runtime.cc:202-211，
             // `As` 是 reinterpret_cast），描述符缺席或是另一种类型时读越过对象末尾。
-            if registration.creation_descriptor != actor_registry::CREATION_DESCRIPTOR_PYTHON {
+            if registration.creation_descriptor
+                != actor_registry::CreationDescriptor::Python.code()
+            {
                 return Err(RayError::Ffi(format!(
                     "{}: actor {} is a Python actor whose handle carries no Python creation \
                      descriptor; the Python call path reads that descriptor from the handle \
@@ -2824,7 +2993,7 @@ pub(crate) fn actor_call_inner(
     };
 
     let guard =
-        CBytesGuard::from(bytes).ok_or_else(|| ffi_error_detail("ray_actor_call", func_name))?;
+        unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| ffi_error_detail("ray_actor_call", func_name))?;
     Ok(ObjectRef::from_call_id(guard.as_slice().to_vec()))
 }
 
@@ -2903,7 +3072,7 @@ pub(crate) fn actor_call_python_inner(
         )
     };
 
-    let guard = CBytesGuard::from(bytes)
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }
         .ok_or_else(|| ffi_error_detail("ray_actor_call_python", method_name))?;
     Ok(guard.as_slice().to_vec())
 }
@@ -2932,7 +3101,7 @@ pub(crate) fn actor_handle_serialize_inner(actor_id: &[u8]) -> Result<Vec<u8>, R
             actor_id.len(),
         )
     };
-    let guard = CBytesGuard::from(bytes)
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }
         .ok_or_else(|| ffi_error_detail("ray_actor_handle_serialize", hex_encode(actor_id)))?;
     Ok(guard.as_slice().to_vec())
 }
@@ -2943,6 +3112,7 @@ pub(crate) fn actor_handle_from_serialized_inner(bytes: &[u8]) -> Result<ActorHa
         language: 0,
         creation_descriptor: 0,
     };
+    let epoch = crate::object_ref::live_epoch();
     let out = unsafe {
         rayrust_sys::ray_actor_handle_deserialize(
             bytes.as_ptr() as *const std::os::raw::c_char,
@@ -2950,8 +3120,13 @@ pub(crate) fn actor_handle_from_serialized_inner(bytes: &[u8]) -> Result<ActorHa
             &mut meta,
         )
     };
-    let guard = CBytesGuard::from(out).ok_or_else(|| ffi_error("ray_actor_handle_deserialize"))?;
-    actor_registry::record_codes(guard.as_slice(), meta.language, meta.creation_descriptor);
+    let guard = unsafe { CBytesGuard::from_owned_ffi(out) }.ok_or_else(|| ffi_error("ray_actor_handle_deserialize"))?;
+    actor_registry::record_codes_with_epoch(
+        guard.as_slice(),
+        meta.language,
+        meta.creation_descriptor,
+        Some(epoch),
+    );
     Ok(ActorHandle {
         id: guard.as_slice().to_vec(),
     })
@@ -3081,12 +3256,20 @@ pub(crate) fn placement_group_create_inner(
     bundles_json: &str,
     strategy: i32,
 ) -> Result<Vec<u8>, RayError> {
+    if !(0..=3).contains(&strategy) {
+        return Err(RayError::Ffi(format!(
+            "ray_placement_group_create: strategy must be 0 (PACK), 1 (SPREAD), 2 \
+             (STRICT_PACK) or 3 (STRICT_SPREAD), got {}; other values would become an \
+             invalid ray::PlacementStrategy enum value in the SDK",
+            strategy
+        )));
+    }
     let name_c = cstring_field("ray_placement_group_create", "name", name)?;
     let json_c = cstring_field("ray_placement_group_create", "bundles_json", bundles_json)?;
     let bytes = unsafe {
         rayrust_sys::ray_placement_group_create(name_c.as_ptr(), json_c.as_ptr(), strategy)
     };
-    let guard = CBytesGuard::from(bytes).ok_or_else(|| ffi_error("ray_placement_group_create"))?;
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| ffi_error("ray_placement_group_create"))?;
     Ok(guard.as_slice().to_vec())
 }
 
@@ -3134,7 +3317,7 @@ pub(crate) fn placement_group_wait_ready_inner(
 /// 列出集群里的全部 placement group。
 pub(crate) fn placement_groups_inner() -> Result<Vec<PlacementGroupInfo>, RayError> {
     let bytes = unsafe { rayrust_sys::ray_placement_group_get_all() };
-    let guard = CBytesGuard::from(bytes).ok_or_else(|| ffi_error("ray_placement_group_get_all"))?;
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| ffi_error("ray_placement_group_get_all"))?;
     decode_placement_groups(guard.as_slice())
 }
 
@@ -3147,7 +3330,7 @@ pub(crate) fn placement_group_by_id_inner(group_id: &[u8]) -> Result<PlacementGr
             group_id.len(),
         )
     };
-    let guard = CBytesGuard::from(bytes)
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }
         .ok_or_else(|| ffi_error_detail("ray_placement_group_get_by_id", hex_encode(group_id)))?;
     unwrap_single_group(decode_placement_groups(guard.as_slice())?, || {
         format!("placement group not found for id {}", hex_encode(group_id))
@@ -3158,7 +3341,7 @@ pub(crate) fn placement_group_by_id_inner(group_id: &[u8]) -> Result<PlacementGr
 pub(crate) fn placement_group_by_name_inner(name: &str) -> Result<PlacementGroupInfo, RayError> {
     let name_c = cstring_field("ray_placement_group_get_by_name", "name", name)?;
     let bytes = unsafe { rayrust_sys::ray_placement_group_get_by_name(name_c.as_ptr()) };
-    let guard = CBytesGuard::from(bytes)
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }
         .ok_or_else(|| ffi_error_detail("ray_placement_group_get_by_name", name))?;
     unwrap_single_group(decode_placement_groups(guard.as_slice())?, || {
         format!("placement group not found for name {:?}", name)
@@ -3199,7 +3382,7 @@ pub(crate) fn get_namespace() -> Result<String, RayError> {
         return Ok(String::new());
     }
     let bytes = unsafe { rayrust_sys::ray_get_namespace() };
-    let guard = CBytesGuard::from(bytes).ok_or_else(|| ffi_error("ray_get_namespace"))?;
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| ffi_error("ray_get_namespace"))?;
     String::from_utf8(guard.as_slice().to_vec())
         .map_err(|e| RayError::Ffi(format!("namespace not valid UTF-8: {}", e)))
 }
@@ -3215,8 +3398,9 @@ pub(crate) fn get_actor(name: &str, namespace: &str) -> Result<Option<ActorHandl
         language: 0,
         creation_descriptor: 0,
     };
+    let epoch = crate::object_ref::live_epoch();
     let bytes = unsafe { rayrust_sys::ray_get_actor(name_c.as_ptr(), ns_c.as_ptr(), &mut meta) };
-    let guard = CBytesGuard::from(bytes);
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) };
     match guard {
         Some(g) => {
             let id = g.as_slice().to_vec();
@@ -3225,18 +3409,19 @@ pub(crate) fn get_actor(name: &str, namespace: &str) -> Result<Option<ActorHandl
             } else {
                 // 语言与创建描述符类型由 C 侧从 handle 的序列化字节里读出来
                 // （本地模式是 C++ / cpp）。
-                actor_registry::record_codes(&id, meta.language, meta.creation_descriptor);
+                actor_registry::record_codes_with_epoch(
+                    &id,
+                    meta.language,
+                    meta.creation_descriptor,
+                    Some(epoch),
+                );
                 Ok(Some(ActorHandle { id }))
             }
         }
         None => {
-            // C 侧对「查不到」与「出错」都返回空指针；这里用 `last_error().is_some()`
-            // 区分两者，依赖「出错一定记录消息，且二进制或非 UTF-8 载荷仍经
-            // `ray_last_error_bytes` 返回 `Some`，只有未记录错误时才是 `None`」。
-            if rayrust_sys::last_error().is_some() {
-                return Err(ffi_error("ray_get_actor"));
-            }
-            Ok(None)
+            // 到这里只剩真正的失败（查不到时 C 侧现在返回非空零长缓冲，
+            // 上面的 `id.is_empty()` 分支已处理为 `Ok(None)`）：空指针必配错误记录。
+            return Err(ffi_error("ray_get_actor"));
         }
     }
 }
@@ -3369,6 +3554,17 @@ pub(crate) fn get_many<T: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+/// 这些测试直接往 actor 登记表里写：`record_codes` 现在要求活着的运行时代次，
+/// 测试里发布一个并在结束时撤回，锁防止并发测试互相看到对方的代次。
+fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = crate::object_ref::EPOCH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _epoch = crate::object_ref::publish_live_epoch();
+    let out = f();
+    crate::object_ref::retract_live_epoch();
+    out
+}
     use super::*;
 
     /// `is_ref` 长度与参数个数对不上时必须拒绝，不进入 FFI。
@@ -3501,6 +3697,7 @@ mod tests {
     /// 错误应该先于「运行时没有初始化」报出来。
     #[test]
     fn python_actor_call_entry_rejects_a_short_reference_arg_before_the_runtime_check() {
+            with_registry_epoch(|| {
         assert!(
             !unsafe { rayrust_sys::ray_is_initialized() },
             "这个测试要求进程里没有 Ray runtime"
@@ -3509,7 +3706,7 @@ mod tests {
         actor_registry::record(
             &python_actor,
             ActorLanguage::Python,
-            actor_registry::CREATION_DESCRIPTOR_PYTHON,
+            actor_registry::CreationDescriptor::Python,
         );
         let arg = [0u8; 8];
         let args: [&[u8]; 1] = [&arg];
@@ -3521,10 +3718,12 @@ mod tests {
             ),
             other => panic!("8 字节引用参数返回了 {:?}", other),
         }
+                })
     }
 
     #[test]
     fn every_entry_point_rejects_a_mismatched_is_ref() {
+            with_registry_epoch(|| {
         let arg = [0u8; 4];
         let args: [&[u8]; 2] = [&arg, &arg];
         let flags = [true];
@@ -3536,12 +3735,12 @@ mod tests {
         actor_registry::record(
             &cpp_actor,
             ActorLanguage::Cpp,
-            actor_registry::CREATION_DESCRIPTOR_CPP,
+            actor_registry::CreationDescriptor::Cpp,
         );
         actor_registry::record(
             &python_actor,
             ActorLanguage::Python,
-            actor_registry::CREATION_DESCRIPTOR_PYTHON,
+            actor_registry::CreationDescriptor::Python,
         );
 
         assert_len_rejected(
@@ -3560,13 +3759,19 @@ mod tests {
             "actor_call_python_inner",
             actor_call_python_inner(&python_actor, "increment", &args, &flags),
         );
+                })
     }
 
     /// 登记表里的语言码不是这个 crate 认识的三个时，两个入口都报出实际取值。
     #[test]
     fn an_unknown_language_code_is_reported_by_both_entries() {
+            with_registry_epoch(|| {
         let actor = [0x23u8; 16];
-        actor_registry::record_codes(&actor, 7, actor_registry::CREATION_DESCRIPTOR_PYTHON);
+        actor_registry::record_codes(
+            &actor,
+            7,
+            actor_registry::CreationDescriptor::Python.code(),
+        );
         let registration = actor_registry::registration_of(&actor).expect("the id was registered");
         for (entry, result) in [
             (
@@ -3589,37 +3794,45 @@ mod tests {
                 Ok(()) => panic!("{} 收下了语言码 7", entry),
             }
         }
+                })
     }
 
     /// 同一个 id 重复登记时保留首次记录：一个语言字段说谎的载荷改变不了已经发出去的
     /// handle 被哪些入口接受（上游 `ActorManager::AddActorHandle` 的 `emplace` 同样如此）。
     #[test]
     fn a_second_registration_keeps_the_first_record() {
+            with_registry_epoch(|| {
         let actor = [0x24u8; 16];
         actor_registry::record(
             &actor,
             ActorLanguage::Cpp,
-            actor_registry::CREATION_DESCRIPTOR_CPP,
+            actor_registry::CreationDescriptor::Cpp,
         );
         actor_registry::record(
             &actor,
             ActorLanguage::Python,
-            actor_registry::CREATION_DESCRIPTOR_PYTHON,
+            actor_registry::CreationDescriptor::Python,
         );
         let registration = actor_registry::registration_of(&actor).expect("the id was registered");
         assert_eq!(registration.language, ActorLanguage::Cpp.code());
         assert_eq!(
             registration.creation_descriptor,
-            actor_registry::CREATION_DESCRIPTOR_CPP
+            actor_registry::CreationDescriptor::Cpp.code()
         );
+                })
     }
 
     /// Python 入口要求 handle 带 Python 创建描述符：字段 6 缺席的载荷按 PYTHON 登记，
     /// 那条路径会读越过描述符对象，所以在调用门前拒掉。
     #[test]
     fn actor_call_python_requires_a_python_creation_descriptor() {
+            with_registry_epoch(|| {
         let actor = [0x25u8; 16];
-        actor_registry::record(&actor, ActorLanguage::Python, 0);
+        actor_registry::record(
+            &actor,
+            ActorLanguage::Python,
+            actor_registry::CreationDescriptor::Absent,
+        );
         let registration = actor_registry::registration_of(&actor).expect("the id was registered");
         match check_python_actor_language("ray_actor_call_python", &actor, registration) {
             Err(RayError::Ffi(msg)) => assert!(
@@ -3630,6 +3843,7 @@ mod tests {
             Err(other) => panic!("返回了别的错误变体: {}", other),
             Ok(()) => panic!("缺少 Python 创建描述符的 handle 被接受了"),
         }
+                })
     }
 
     /// Java handle：两个入口都拒，消息里点名 Java。语言码 1 只可能来自 handle 的
@@ -3637,6 +3851,7 @@ mod tests {
     /// crate 自己建不出 Java actor。
     #[test]
     fn a_java_handle_is_refused_by_both_entries() {
+            with_registry_epoch(|| {
         let actor = [0x26u8; 16];
         actor_registry::record_codes(&actor, 1, 1);
         let registration = actor_registry::registration_of(&actor).expect("the id was registered");
@@ -3669,6 +3884,7 @@ mod tests {
                 Ok(()) => panic!("{} 收下了一个 Java handle", entry),
             }
         }
+                })
     }
 
     #[test]
@@ -4563,6 +4779,7 @@ mod tests {
     /// Rust FFI 边界被拒绝并点名 `method_name` 与字节下标。
     #[test]
     fn actor_call_python_rejects_an_empty_method_name() {
+            with_registry_epoch(|| {
         assert!(
             !unsafe { rayrust_sys::ray_is_initialized() },
             "这个测试要求进程里没有 Ray runtime"
@@ -4610,7 +4827,7 @@ mod tests {
         actor_registry::record(
             &full_id,
             ActorLanguage::Python,
-            actor_registry::CREATION_DESCRIPTOR_PYTHON,
+            actor_registry::CreationDescriptor::Python,
         );
         match actor_call_python_inner(&full_id, "in\0crement", &[], &[]) {
             Err(RayError::Ffi(msg)) => assert!(
@@ -4626,6 +4843,7 @@ mod tests {
             !unsafe { rayrust_sys::ray_is_initialized() },
             "被拒绝之后创建了运行时"
         );
+                })
     }
 
     /// 非空方法名不被这两条检查拦住：守卫排在取运行时之前，所以这里停在「运行时没有
@@ -5020,10 +5238,13 @@ mod tests {
         assert!(matches!(Ray::connect(&bad_shape), Err(RayError::Ffi(_))));
 
         assert!(!shutting_down(), "被拒绝的初始化遗留了关闭标志");
+        // 并发跑的其他单元测试也在调 `connect`，`Initializing` 是它们正在初始化时的
+        // 合法瞬时状态；这里要断言的是「没有就绪的运行时被登记」。
         assert!(
-            LIVE.lock()
-                .expect("live runtime registry poisoned")
-                .is_none(),
+            !matches!(
+                *LIVE.lock().expect("live runtime registry poisoned"),
+                LiveRuntime::Ready(_)
+            ),
             "被拒绝的初始化写入了 LIVE 登记表"
         );
         assert!(
@@ -5392,9 +5613,10 @@ mod tests {
             assert_nul_rejected(label, Ray::connect(&cfg), "ray_init", field, pos);
             assert!(!shutting_down(), "{} 被拒绝后遗留了关闭标志", label);
             assert!(
-                LIVE.lock()
-                    .expect("live runtime registry poisoned")
-                    .is_none(),
+                !matches!(
+                    *LIVE.lock().expect("live runtime registry poisoned"),
+                    LiveRuntime::Ready(_)
+                ),
                 "{} 被拒绝后写入了 LIVE 登记表",
                 label
             );
@@ -5523,6 +5745,7 @@ mod tests {
     /// Rust FFI 边界拒绝并点名字段与字节下标。
     #[test]
     fn entry_points_reject_interior_nul_parameters_with_field_names() {
+            with_registry_epoch(|| {
         assert!(
             !unsafe { rayrust_sys::ray_is_initialized() },
             "这个测试要求进程里没有 Ray runtime"
@@ -5574,7 +5797,7 @@ mod tests {
         actor_registry::record(
             &cpp_actor,
             ActorLanguage::Cpp,
-            actor_registry::CREATION_DESCRIPTOR_CPP,
+            actor_registry::CreationDescriptor::Cpp,
         );
         assert_nul_rejected(
             "actor_call_inner func_name",
@@ -5624,5 +5847,6 @@ mod tests {
             !unsafe { rayrust_sys::ray_is_initialized() },
             "入口校验测试激活了 C++ 运行时"
         );
+                })
     }
 }

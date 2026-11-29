@@ -138,7 +138,7 @@ pub fn put_in_worker(value: i64) -> Result<(Vec<u8>, i64), String> {
     rayrust::sys::clear_error();
     let raw =
         unsafe { rayrust::sys::ray_put(data.as_ptr() as *const std::os::raw::c_char, data.len()) };
-    let guard = rayrust::sys::CBytesGuard::from(raw).ok_or_else(|| {
+    let guard = unsafe { rayrust::sys::CBytesGuard::from_owned_ffi(raw) }.ok_or_else(|| {
         let msg = rayrust::sys::last_error().unwrap_or_else(|| "unknown FFI error".to_string());
         format!("ray_put: {}", msg)
     })?;
@@ -158,7 +158,7 @@ pub fn put_xlang_in_worker(value: i64) -> Result<(Vec<u8>, i64), String> {
     let raw = unsafe {
         rayrust::sys::ray_put_xlang(data.as_ptr() as *const std::os::raw::c_char, data.len())
     };
-    let id_guard = rayrust::sys::CBytesGuard::from(raw).ok_or_else(|| {
+    let id_guard = unsafe { rayrust::sys::CBytesGuard::from_owned_ffi(raw) }.ok_or_else(|| {
         let msg = rayrust::sys::last_error().unwrap_or_else(|| "unknown FFI error".to_string());
         format!("ray_put_xlang: {}", msg)
     })?;
@@ -167,7 +167,7 @@ pub fn put_xlang_in_worker(value: i64) -> Result<(Vec<u8>, i64), String> {
     let got = unsafe {
         rayrust::sys::ray_get(id.as_ptr() as *const std::os::raw::c_char, id.len(), 10_000)
     };
-    let val_guard = rayrust::sys::CBytesGuard::from(got).ok_or_else(|| {
+    let val_guard = unsafe { rayrust::sys::CBytesGuard::from_owned_ffi(got) }.ok_or_else(|| {
         let msg = rayrust::sys::last_error().unwrap_or_else(|| "unknown FFI error".to_string());
         format!("ray_get: {}", msg)
     })?;
@@ -195,7 +195,7 @@ pub fn submit_nested(value: i64) -> Result<(Vec<u8>, i64), String> {
             std::ptr::null(),
         )
     };
-    let guard = rayrust::sys::CBytesGuard::from(raw).ok_or_else(|| {
+    let guard = unsafe { rayrust::sys::CBytesGuard::from_owned_ffi(raw) }.ok_or_else(|| {
         let msg = rayrust::sys::last_error().unwrap_or_else(|| "unknown FFI error".to_string());
         format!("ray_task_call_with_options: {}", msg)
     })?;
@@ -228,7 +228,7 @@ pub fn call_actor_in_worker(serialized_handle: Vec<u8>, n: i64) -> Result<(Vec<u
             0,
         )
     };
-    let guard = rayrust::sys::CBytesGuard::from(raw).ok_or_else(|| {
+    let guard = unsafe { rayrust::sys::CBytesGuard::from_owned_ffi(raw) }.ok_or_else(|| {
         let msg = rayrust::sys::last_error().unwrap_or_else(|| "unknown FFI error".to_string());
         format!("ray_actor_call: {}", msg)
     })?;

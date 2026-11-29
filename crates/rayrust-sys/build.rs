@@ -11,6 +11,17 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn main() {
+    // 这套私有 ABI 探测直接读 ELF64 的字符串表（`so_bytes.split(0)`），库名也是
+    // `libray_api.so`，链接选项按 GNU ld 写。其他平台没有对应实现；在这里报清楚，
+    // 而不是让失败推迟到链接期。
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "linux" {
+        panic!(
+            "rayrust-sys 目前只支持 Linux 目标：私有 ABI 探测读取 ELF64 的 libray_api.so，\
+             C 包装层与链接选项也按 GNU ld 编写（当前目标 OS：{target_os}）。\
+             rayrust-build 能下载 macOS/Windows 的 SDK，但包装层尚未适配。"
+        );
+    }
     let sdk = rayrust_build::resolve_or_download();
     let lib_so = sdk.lib_dir().join("libray_api.so");
 
@@ -27,13 +38,17 @@ fn main() {
             probed
         }
         None => {
-            if env_ray_cpp_dir_set {
-                println!(
-                    "cargo:warning=Could not extract kRayVersion from {}; recording RAY_VERSION={} as RAYRUST_BUILD_RAY_VERSION",
-                    lib_so.display(),
-                    sdk.version
-                );
-            }
+            // 读不到 `kRayVersion` 时，`sdk.version` 是**请求的**版本号，不是库里的
+            // 实际值；它会被当成 `RAYRUST_BUILD_RAY_VERSION`，而运行时的版本核验拿
+            // 这个值去比对。必须如实说明这一点。
+            println!(
+                "cargo:warning=rayrust-sys: could not extract kRayVersion from {}; using the \
+                 requested RAY_VERSION={} as the build-time version, so the runtime SDK \
+                 version check compares against this requested value rather than the value \
+                 embedded in the library",
+                lib_so.display(),
+                sdk.version
+            );
             sdk.version.clone()
         }
     };

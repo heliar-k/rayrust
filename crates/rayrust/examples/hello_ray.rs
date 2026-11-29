@@ -32,23 +32,27 @@ fn main() {
     let obj = ray.put(&42i32).unwrap();
     println!("Put 42i32 → ObjectRef(id_len={})", obj.id().len());
     match obj.get() {
-        Ok(val) => println!("Get → {} ✓", val),
-        Err(e) => println!("Get failed: {}", e),
+        Ok(val) => {
+            println!("Get → {} ✓", val);
+            assert_eq!(val, 42);
+        }
+        Err(e) => panic!("Get failed: {e}"),
     }
 
     let obj2 = ray.put(&"hello ray from rust!".to_string()).unwrap();
     match obj2.get() {
-        Ok(val) => println!("Get String → {} ✓", val),
-        Err(e) => println!("Get String failed: {}", e),
+        Ok(val) => {
+            println!("Get String → {} ✓", val);
+            assert_eq!(val, "hello ray from rust!");
+        }
+        Err(e) => panic!("Get String failed: {e}"),
     }
 
     // ── Remote Task (local mode) ───────────────────────────
     println!("\n--- Remote Task (local mode) ---");
 
-    // Register the function with FunctionManager
-    add_register();
-    greet_register();
-    println!("✓ Functions registered");
+    // `#[rayrust::remote]` 生成 `#[ctor]` 注册，启动时已经自动跑过；不需要手动调用
+    // `add_register()` / `greet_register()`。
 
     // Call add(1, 2)
     let obj_ref = add_remote(&ray, 1, 2).expect("submit add(1, 2)");
@@ -57,16 +61,22 @@ fn main() {
         obj_ref.id().len()
     );
     match obj_ref.get() {
-        Ok(val) => println!("Task result: {} ✓", val),
-        Err(e) => println!("Task result get failed: {}", e),
+        Ok(val) => {
+            println!("Task result: {} ✓", val);
+            assert_eq!(val, 3);
+        }
+        Err(e) => panic!("Task result get failed: {e}"),
     }
 
     // Call greet("Ray")
     let obj_ref2 = greet_remote(&ray, "Ray".to_string()).expect("submit greet(\"Ray\")");
     println!("Task 'greet(\"Ray\")' submitted");
     match obj_ref2.get() {
-        Ok(val) => println!("Greet result: {} ✓", val),
-        Err(e) => println!("Greet result get failed: {}", e),
+        Ok(val) => {
+            println!("Greet result: {} ✓", val);
+            assert_eq!(val, "Hello, Ray!");
+        }
+        Err(e) => panic!("Greet result get failed: {e}"),
     }
 
     // ── Namespace ─────────────────────────────────────────

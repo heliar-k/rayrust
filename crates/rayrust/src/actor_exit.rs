@@ -58,6 +58,16 @@ thread_local! {
 /// 返回 `()`：集群模式下调用之后这段代码仍然会跑完，结果被丢弃（退出路径不序列化
 /// 返回值）。
 ///
+/// ## 线程限制
+///
+/// 标志是线程局部的，只有调用发生在宏生成回调所在的那个线程上才生效。以下两类调用
+/// 会被静默忽略——既不报错，也不生效，调用方拿不到任何信号：
+///
+/// - 在 `#[remote]` 的 `async fn` 里用 `tokio::spawn` 或 `spawn_blocking` 派生的闭包
+///   中调用。`block_on_async` 只保证 future 主体在回调线程上 poll，派生出去的任务跑在
+///   tokio 的工作线程上，`take_exit_request()` 在回调线程上读到的是 `false`；
+/// - actor 方法里自建线程（`std::thread::spawn`）中调用。
+///
 /// # Example
 /// ```ignore
 /// #[rayrust::actor]
@@ -76,15 +86,16 @@ pub fn exit_actor() {
 
 /// 清掉上一次回调留下的标志。宏生成的回调在调用用户代码之前调用它。
 ///
+/// 这是回调机制的内部协议，不是公开 API：唯一调用方是 [`crate::callback::run_callback_with`]。
 /// 标志只在回调结束时被读走，正常路径上本来就是 false；这里清一次是为了让「用户
 /// 代码 panic 导致标志没被读走」这种情形不会把退出语义带进同一个线程上的下一次
 /// 调用。
-pub fn clear_exit_request() {
+pub(crate) fn clear_exit_request() {
     EXIT_REQUESTED.with(|flag| flag.set(false));
 }
 
 /// 读走标志：返回 true 表示本次回调里调用过 [`exit_actor`]，同时把它清掉。
-/// 宏生成的回调在用户代码返回之后调用它。
-pub fn take_exit_request() -> bool {
+/// 宏生成的回调在用户代码返回之后调用它。内部协议，同 [`clear_exit_request`]。
+pub(crate) fn take_exit_request() -> bool {
     EXIT_REQUESTED.with(|flag| flag.replace(false))
 }

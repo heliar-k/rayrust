@@ -36,6 +36,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
@@ -122,7 +123,12 @@ public:
     constexpr ObjectID() noexcept : hash_(0), id_{} {}
 
     ObjectID(const char *data, size_t len) noexcept : hash_(0), id_{} {
-        std::memcpy(id_, data, len);
+        // `id_` 是 packed（align 1）的 ABI 关键布局里的固定 28 字节数组；`len` 超出
+        // 会写穿到对象之外，且仍然满足下面每一条只检查类型的 static_assert。
+        // 当前调用点都先经 `check_object_id` 的 `len == kLength`，这里是最后一道防线。
+        if (data != nullptr && len <= kLength) {
+            std::memcpy(id_, data, len);
+        }
     }
 
     std::string Binary() const {
@@ -149,11 +155,17 @@ static_assert(sizeof(ray::ObjectID) == ray::ObjectID::kLength + sizeof(size_t),
 static_assert(ray::ObjectID::verify_field_offsets(),
               "ray::ObjectID stand-in field offsets must place hash_ at 0 and id_ at sizeof(size_t)");
 
-/// Stand-in for `ray::Status` (`src/ray/common/status.h:285-524`).
-/// Keeping a user-declared non-trivial destructor preserves the Itanium C++ ABI
-/// hidden return-slot convention (`sret` in `%rdi`) expected by `CoreWorker::Put`
-/// and `CoreWorker::CancelTask`, while `~Status()` releases `state_` through
-/// `dlsym`-resolved `_ZN3ray6StatusD1Ev` without emitting an undefined symbol.
+/// Stand-in for `ray::Status` (`src/ray/common/status.h:285-524`)。
+///
+/// 布局已对实际的 `libray_api.so` 验证（反汇编 `_ZN3ray6StatusC1ENS_10StatusCodeERKSsNS_14SourceLocationEi`
+/// 与 `_ZN3ray6StatusD1Ev`，Ray 2.56.1 manylinux2014）：`Status` 只含指向堆上 `State` 的
+/// 一个裸指针；`State` 是 0x30 字节的 `{code, std::string msg, SourceLocation, int}`，
+/// 生命周期由 `CopyFrom`/`D1` 全局函数独占管理。Arrow 风格的 `std::shared_ptr<State>`
+/// 成员在这里不成立。
+///
+/// 保留用户声明的非平凡析构函数维持 Itanium C++ ABI 的隐藏返回槽约定（`sret` 在
+/// `%rdi`），`CoreWorker::Put` 与 `CoreWorker::CancelTask` 都需要它；`~Status()` 通过
+/// dlsym 解析的 `_ZN3ray6StatusD1Ev` 释放 `state_`，不会产生未定义符号。
 class __attribute__((visibility("hidden"))) Status {
 public:
     Status() noexcept : state_(nullptr) {}
@@ -186,6 +198,26 @@ public:
 
     ~RayObject() = default;
 
+    /// 成员偏移必须与上游一致：`ray_c.cc` 构造这个替身后按引用传给真正的
+    /// `CoreWorker::Put`，后者按上游的偏移读字段。只断言总字节数不够——
+    /// 同样凑出相同字节数的成员排列有多种，上游重排成员时总字节数不变、编译照样通过，
+    /// 运行时却把每个 `put_xlang` 的字段读错位。
+    ///
+    /// 最后两个偏移依赖 `_GLIBCXX_USE_CXX11_ABI`：`std::optional<std::string>` 在旧
+    /// ABI 下是 16 字节、cxx11 ABI 下是 40 字节，`sizeof` 分别是 136 与 184（实测）。
+    static constexpr bool verify_field_offsets() noexcept {
+        return offsetof(RayObject, data_) == 0 &&
+               offsetof(RayObject, data_factory_) == 16 &&
+               offsetof(RayObject, metadata_) == 48 &&
+               offsetof(RayObject, nested_refs_) == 64 &&
+               offsetof(RayObject, has_data_copy_) == 88 &&
+               offsetof(RayObject, accessed_) == 89 &&
+               offsetof(RayObject, creation_time_nanos_) == 96 &&
+               offsetof(RayObject, tensor_transport_) == 104 &&
+               offsetof(RayObject, direct_transport_metadata_) ==
+                   (RAYRUST_GLIBCXX_CXX11_ABI ? 144 : 120);
+    }
+
 private:
     std::shared_ptr<Buffer> data_;
     std::function<const std::shared_ptr<Buffer>()> data_factory_ = nullptr;
@@ -198,8 +230,12 @@ private:
     std::optional<std::string> direct_transport_metadata_;
 };
 
-static_assert(sizeof(ray::RayObject) == 136,
-              "ray::RayObject stand-in size must be 136 bytes (Ray >= 2.56.1)");
+static_assert(sizeof(ray::RayObject) == (RAYRUST_GLIBCXX_CXX11_ABI ? 184 : 136),
+              "ray::RayObject stand-in size must match the SDK layout for this "
+              "_GLIBCXX_USE_CXX11_ABI (136 with the legacy ABI, 184 with the cxx11 ABI)");
+static_assert(ray::RayObject::verify_field_offsets(),
+              "ray::RayObject stand-in field order must match the upstream layout "
+              "(src/ray/common/ray_object.h)");
 
 }  // namespace ray
 
@@ -503,11 +539,20 @@ inline StatusToStringFn resolve_status_to_string(std::string &err_out) {
 /// `std::unique_ptr<ray::gcs::GlobalStateAccessor>` while keeping
 /// `GlobalStateAccessor` an incomplete type in this translation unit.
 struct __attribute__((visibility("hidden"))) GlobalStateAccessorDeleter {
+    /// 析构不能抛，解析失败时把原因写到 stderr：静默跳过 `~GlobalStateAccessor`
+    /// 会让它持有的 GCS 客户端/连接状态泄漏，而上游诊断（`err`）无人接收。
+    /// 与 dlsym 得到的 `D1` 配对的无尺寸全局 `::operator delete` 只在「SDK 用普通
+    /// `new` 从同一个进程级堆上分配」时成立，这是本替身负载着但未写在上游契约里的前提。
     void operator()(ray::gcs::GlobalStateAccessor *p) const noexcept {
         if (p != nullptr) {
             std::string err;
             if (auto dtor = resolve_gsa_dtor(err)) {
                 dtor(p);
+            } else {
+                std::fprintf(stderr,
+                             "rayrust: warning: %s; ~GlobalStateAccessor was skipped, "
+                             "its GCS client state leaks\n",
+                             err.c_str());
             }
             ::operator delete(static_cast<void *>(p));
         }
@@ -524,6 +569,16 @@ static_assert(alignof(OwnedGlobalStateAccessor) == alignof(void *),
 static_assert(!std::is_trivially_destructible_v<OwnedGlobalStateAccessor>,
               "OwnedGlobalStateAccessor must use Itanium sret return convention");
 
+/// `ray::internal::ProcessHelper::CreateGlobalStateAccessor(const std::string &, int)`
+/// 的**非静态成员函数**签名（`cpp/src/ray/util/process_helper.cc`，声明在
+/// `process_helper.h`）。
+///
+/// 注意：mangled name 区分不了静态成员与非静态成员——两者同名同修饰。这个指针类型
+/// 写死了非静态形式（隐式 `this` 在 rdi），而 `create_temp_global_state_accessor` 用
+/// 一个空 `ProcessHelper{}` 当 `this`。上游哪天把它改成 `static`，参数寄存器整体平移
+/// 一位，被调方把 1 字节的替身当成 `const std::string &`（垃圾 host）、把字符串地址
+/// 当 int port——解析、链接和 `ray_check_private_symbol` 全部照常通过。集群模式连接
+/// 路径（ray_c.cc 的 branch A）会真正执行这次调用，上游改声明时在那里暴露。
 using ProcessHelperCreateGsaFn = OwnedGlobalStateAccessor (*)(
     ray::internal::ProcessHelper *, const std::string &, int);
 
@@ -770,7 +825,15 @@ inline const LoadedSdkVersionState &loaded_sdk_version_state() {
     return state;
 }
 
-inline constexpr const char *kMinSupportedRayVersion = "2.56.1";
+/// 支持的最低 Ray 版本。字符串由 `min_supported_ray_version()` 从下面这组数字生成，
+/// 避免版本下限与错误信息里的声明各自漂移。
+inline constexpr uint32_t kMinRayVersion[3] = {2, 56, 1};
+
+inline std::string min_supported_ray_version() {
+    return std::to_string(kMinRayVersion[0]) + "." +
+           std::to_string(kMinRayVersion[1]) + "." +
+           std::to_string(kMinRayVersion[2]);
+}
 
 inline bool parse_ray_version_tuple(const std::string &raw,
                                     uint32_t &major_out,
@@ -843,27 +906,49 @@ inline bool is_below_minimum_ray_version(const std::string &ver) {
     if (!parse_ray_version_tuple(ver, major, minor, patch)) {
         return false;
     }
-    if (major != 2) {
-        return major < 2;
+    if (major != kMinRayVersion[0]) {
+        return major < kMinRayVersion[0];
     }
-    if (minor != 56) {
-        return minor < 56;
+    if (minor != kMinRayVersion[1]) {
+        return minor < kMinRayVersion[1];
     }
-    return patch < 1;
+    return patch < kMinRayVersion[2];
 }
+
+/// 核验已加载的 libray_api.so 版本。
+///
+/// 策略是**精确钉住**（`== RAYRUST_BUILD_RAY_VERSION`）：RayObject/ObjectID 的
+/// stand-in 偏移是按构建时探测的这一个版本写死的，跨小版本不保证布局不变，
+/// 低于下限与高于本版本都会拒绝。`min_supported_ray_version` 只用在错误文本里
+/// 说明下限，不参与判定。
+///
+/// 读不到版本号时（release wheel 剔掉了 `.symtab`、`dladdr` 拿不到路径、
+/// 非 Linux 平台）这项检查失败开放：`loaded_version` 为空就不比对，返回 true。
+/// 这种情形如实写进 `err_out` 作为诊断（含 `parse_error` 的原因），由调用方决定
+/// 是否可见，不再静默地当成核验通过。读得到与读不到在同名 SDK 上的判定差异是
+/// 这个取舍的一部分，与集群侧版本（只查下限，见 `ray_c.cc` 的
+/// `verify_cluster_version_from_gsa`）语义不同：集群只影响运行时行为，
+/// 进程内布局出错会直接内存越界。
 
 inline bool verify_loaded_sdk_version(std::string &err_out) {
     const auto &state = loaded_sdk_version_state();
-    if (!state.loaded_version.empty() &&
-        (state.loaded_version != RAYRUST_BUILD_RAY_VERSION ||
-         is_below_minimum_ray_version(state.loaded_version))) {
+    if (state.loaded_version.empty()) {
+        err_out = "loaded libray_api.so version could not be determined; the version "
+                  "check was skipped";
+        if (!state.parse_error.empty()) {
+            err_out += ": " + state.parse_error;
+        }
+        return true;
+    }
+    if (state.loaded_version != RAYRUST_BUILD_RAY_VERSION ||
+        is_below_minimum_ray_version(state.loaded_version)) {
         err_out = "Ray SDK shared library version mismatch: loaded libray_api.so (" +
                   state.loaded_path + ") is Ray " + state.loaded_version +
                   ", built against Ray C++ SDK " RAYRUST_BUILD_RAY_VERSION;
         if (is_below_minimum_ray_version(state.loaded_version)) {
             err_out += std::string("; Ray ") + state.loaded_version +
                        " is unsupported; rayrust requires Ray >= " +
-                       kMinSupportedRayVersion;
+                       min_supported_ray_version();
         }
         return false;
     }
@@ -879,6 +964,12 @@ inline Status::~Status() {
         std::string err;
         if (auto fn = rayrust_abi::resolve_status_dtor(err)) {
             fn(this);
+        } else {
+            // 析构隐式 noexcept，抛不出去；写 stderr 才不会让引用计数的 state_ 泄漏得
+            // 毫无痕迹。put/cancel 的调用点已预先解析过这个符号，这条路径几乎走不到。
+            std::fprintf(stderr,
+                         "rayrust: warning: %s; ~Status was skipped, its state leaks\n",
+                         err.c_str());
         }
         state_ = nullptr;
     }

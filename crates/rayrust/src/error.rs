@@ -38,24 +38,37 @@ pub enum RayError {
     #[error("Unclassified error: {0}")]
     Unclassified(String),
 
+    /// Ray 把值存在 pickle5 段里（Python 的 `_serialize_to_msgpack` 对 msgpack
+    /// 表达不了的对象这样做）。这段字节 Rust 解不了，但原始字节仍然可读：用
+    /// `ObjectRef::get_raw_bytes` 取回后自行反序列化。
+    ///
+    /// 单独一个变体，因为这是唯一可恢复的解码失败：调用方可以据此分支，而不必
+    /// 去匹配错误文本。
+    #[error(
+        "Ray stored the value in a pickle5 section: {msgpack_len} msgpack bytes followed by \
+         {pickle_len} bytes of pickle5; Rust cannot decode pickle5, read the raw bytes with \
+         ObjectRef::get_raw_bytes"
+    )]
+    Pickle5Section {
+        msgpack_len: usize,
+        pickle_len: usize,
+    },
+
     #[error("Timed out: {0}")]
     Timeout(String),
 
-    #[error("Null byte in string")]
+    #[error("Null byte in string: {0}")]
     NullByte(#[from] NulError),
 
-    #[error("UTF-8 conversion error")]
+    #[error("UTF-8 conversion error: {0}")]
     Utf8(#[from] Utf8Error),
-}
 
-impl From<rmp_serde::encode::Error> for RayError {
-    fn from(e: rmp_serde::encode::Error) -> Self {
-        RayError::Serialization(e.to_string())
-    }
-}
+    /// msgpack 编码失败。单独变体是为了保留底层错误的 `source()` 链：调用方可以
+    /// `downcast` 到底层的 `std::io::Error`，而不是只拿到一段字符串。
+    #[error("msgpack encode error: {0}")]
+    MsgpackEncode(#[from] rmp_serde::encode::Error),
 
-impl From<rmp_serde::decode::Error> for RayError {
-    fn from(e: rmp_serde::decode::Error) -> Self {
-        RayError::Serialization(e.to_string())
-    }
+    /// msgpack 解码失败，同上。
+    #[error("msgpack decode error: {0}")]
+    MsgpackDecode(#[from] rmp_serde::decode::Error),
 }

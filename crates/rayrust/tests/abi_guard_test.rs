@@ -53,7 +53,7 @@ fn sdk_version_and_cxx11_abi_constants_match_loaded_library() {
     sys::clear_error();
     let raw_build = unsafe { sys::ray_build_sdk_version() };
     let build_guard =
-        CBytesGuard::from(raw_build).expect("ray_build_sdk_version returned null data");
+        unsafe { CBytesGuard::from_owned_ffi(raw_build) }.expect("ray_build_sdk_version returned null data");
     assert_eq!(build_guard.as_slice(), sdk_ver.as_bytes());
     assert_eq!(sys::last_error(), None);
 

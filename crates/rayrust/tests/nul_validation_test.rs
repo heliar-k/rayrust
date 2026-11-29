@@ -177,8 +177,7 @@ fn rejected_config_cases() -> Vec<(&'static str, RayConfig, &'static str, usize)
 }
 
 #[test]
-#[should_panic(expected = "interior NUL byte")]
-fn register_member_function_panics_on_interior_nul() {
+fn register_member_function_rejects_interior_nul() {
     extern "C" fn dummy_cb(
         _actor_ptr: u64,
         _args: *const rayrust::sys::RayBytes,
@@ -191,7 +190,10 @@ fn register_member_function_panics_on_interior_nul() {
         }
     }
 
-    rayrust::register_member_function("bad\0fn", dummy_cb);
+    match rayrust::register_member_function("bad\0fn", dummy_cb) {
+        Err(rayrust::RayError::NullByte(err)) => assert_eq!(err.nul_position(), 3),
+        other => panic!("expected RayError::NullByte, got {other:?}"),
+    }
 }
 
 #[test]

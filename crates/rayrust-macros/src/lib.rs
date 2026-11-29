@@ -38,6 +38,16 @@
 //! 通过 `RAY_CALLBACK_ERROR` 传回，同时该实例的互斥锁进入 poisoned 状态，后续
 //! 访问该实例状态的调用会返回包含 `"poisoned"` 的错误。
 //!
+//! ## 命名要求
+//!
+//! 宏生成的 `#[no_mangle]` 符号、FunctionManager 注册键与调用器名都来自未限定名：
+//! `#[remote]` 用函数本身的标识符（`util::hash` 与 `crypto::hash` 都生成
+//! `__rayrust_callback_hash`），`#[actor]` 用 self 类型的最后一段并转小写
+//! （`a::Counter` 与 `b::Counter` 相撞）。两个不同项推导出同一个名字时，报错是链接期的
+//! 「duplicate symbol」，不带源位置。**远程函数名与 actor 类型名必须在整个程序内
+//! 唯一**（仅大小写不同的名字也算相撞），在同一个模块里用不同名字，或者给重名的
+//! 项放在同名模块之外。
+//!
 //! 方法调用器的参数与 `#[remote]` 相同：值或 `ObjectRef<T>`/`&ObjectRef<T>`，错误
 //! 都在 `Result` 里。构造参数只接受值。
 
@@ -58,6 +68,50 @@ fn generic_arg_ident(index: usize) -> syn::Ident {
 #[proc_macro_attribute]
 pub fn remote(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let input_fn = parse_macro_input!(item as ItemFn);
+
+    // 与 `#[actor]` 同一套输入校验：生成的回调与调用器都是自由函数，泛型参数、`self`
+    // 接收者与 `Self` 类型在那里都不存在，不拦就会把错误抬到展开处。
+    if !input_fn.sig.generics.params.is_empty() {
+        return syn::Error::new_spanned(
+            &input_fn.sig.generics,
+            "#[rayrust::remote] functions cannot have type parameters: the generated free \
+             callback and caller cannot carry them",
+        )
+        .to_compile_error()
+        .into();
+    }
+    for arg in input_fn.sig.inputs.iter() {
+        if matches!(arg, FnArg::Receiver(_)) {
+            return syn::Error::new_spanned(
+                arg,
+                "#[rayrust::remote] must be applied to a free function, not a method",
+            )
+            .to_compile_error()
+            .into();
+        }
+        if let FnArg::Typed(pat_type) = arg {
+            if mentions_self(&pat_type.ty) {
+                return syn::Error::new_spanned(
+                    &pat_type.ty,
+                    "#[rayrust::remote] functions cannot mention `Self` in argument types: the \
+                     generated free callback has no impl context",
+                )
+                .to_compile_error()
+                .into();
+            }
+        }
+    }
+    if let ReturnType::Type(_, ty) = &input_fn.sig.output {
+        if mentions_self(ty) {
+            return syn::Error::new_spanned(
+                ty,
+                "#[rayrust::remote] functions cannot mention `Self` in the return type: the \
+                 generated free callback has no impl context",
+            )
+            .to_compile_error()
+            .into();
+        }
+    }
 
     let fn_name = &input_fn.sig.ident;
     let fn_name_str = fn_name.to_string();
@@ -312,6 +366,18 @@ fn factory_name(type_name: &str) -> String {
 pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemImpl);
 
+    // 泛型 impl 块不支持的：生成的 `run_factory_callback::<Counter>` 与
+    // `with_actor_mut::<Counter, _>` 丢掉类型参数，报 E0107「missing generics」。
+    if !input.generics.params.is_empty() {
+        return syn::Error::new_spanned(
+            &input.generics,
+            "#[rayrust::actor] does not support generic impl blocks: the generated free \
+             callbacks reference the self type without its type arguments",
+        )
+        .to_compile_error()
+        .into();
+    }
+
     // Extract the type name from the impl block
     let type_name = match *input.self_ty {
         Type::Path(ref p) => match p.path.segments.last() {
@@ -358,6 +424,67 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
     for item in &input.items {
         if let ImplItem::Fn(method) = item {
             let method_name = method.sig.ident.to_string();
+            // `async` 方法在宏展开后会被直接调用，`R` 被推断成返回的 `Future`，
+            // 在 `R: Serialize` 上才报错，离原因很远。`#[remote]` 路径用
+            // `block_on_async` 包一层，actor 方法不支持这个写法。
+            if let Some(asyncness) = method.sig.asyncness {
+                return syn::Error::new_spanned(
+                    asyncness,
+                    "#[rayrust::actor] methods cannot be `async`: the generated member callback \
+                     calls the method directly and its return value must be serializable; use a \
+                     sync method or a #[rayrust::remote] task",
+                )
+                .to_compile_error()
+                .into();
+            }
+            // 泛型方法：生成的回调是自由函数，方法自己的类型参数在那里不存在。
+            if !method.sig.generics.params.is_empty() {
+                return syn::Error::new_spanned(
+                    &method.sig.generics,
+                    "#[rayrust::actor] methods cannot have type parameters: the generated free \
+                     callbacks cannot carry them",
+                )
+                .to_compile_error()
+                .into();
+            }
+            // 参数与返回类型里的 `Self`：生成的回调与调用函数是自由函数，`Self` 在那里
+            // 没有定义，报错会指向展开处而不是出错的方法。
+            for arg in method.sig.inputs.iter() {
+                if let FnArg::Typed(pat_type) = arg {
+                    if mentions_self(&pat_type.ty) {
+                        return syn::Error::new_spanned(
+                            &pat_type.ty,
+                            "#[rayrust::actor] methods cannot mention `Self` in argument types: \
+                             the generated free callbacks have no impl context",
+                        )
+                        .to_compile_error()
+                        .into();
+                    }
+                }
+            }
+            if let ReturnType::Type(_, ty) = &method.sig.output {
+                // `new` 的 `-> Self` 是正常的写法，宏不重发它的签名；其他方法返回
+                // `Self` 则不能展开成自由函数。
+                if method_name != "new" && mentions_self(ty) {
+                    return syn::Error::new_spanned(
+                        ty,
+                        "#[rayrust::actor] methods cannot mention `Self` in the return type: \
+                         the generated free callbacks have no impl context",
+                    )
+                    .to_compile_error()
+                    .into();
+                }
+                // 引用返回值满足不了 `with_actor_ref` 的 `FnOnce(&T) -> R`（`R` 是固定类型）。
+                if method_name != "new" && matches!(**ty, Type::Reference(_)) {
+                    return syn::Error::new_spanned(
+                        ty,
+                        "#[rayrust::actor] methods cannot return a reference: the generated \
+                         callback serializes the return value, so it must be an owned type",
+                    )
+                    .to_compile_error()
+                    .into();
+                }
+            }
             if method_name == "new" {
                 if let Some(receiver) = method.sig.receiver() {
                     return syn::Error::new_spanned(
@@ -724,6 +851,38 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     expanded.into()
+}
+
+/// 类型里是否出现 `Self`。
+///
+/// 宏把方法参数与返回类型原样重发到自由的 `#[no_mangle]` 回调与调用函数里，那里没有
+/// impl 上下文，`Self` 无法解析。递归覆盖常见的位置；没命中的写法仍会由编译器报错，
+/// 只是错误位置在展开处。
+fn mentions_self(ty: &Type) -> bool {
+    match ty {
+        Type::Path(path) => path.path.segments.iter().any(|seg| {
+            if seg.ident == "Self" {
+                return true;
+            }
+            match &seg.arguments {
+                syn::PathArguments::AngleBracketed(args) => {
+                    args.args.iter().any(|arg| match arg {
+                        syn::GenericArgument::Type(inner) => mentions_self(inner),
+                        _ => false,
+                    })
+                }
+                _ => false,
+            }
+        }),
+        Type::Reference(r) => mentions_self(&r.elem),
+        Type::Slice(s) => mentions_self(&s.elem),
+        Type::Array(a) => mentions_self(&a.elem),
+        Type::Tuple(t) => t.elems.iter().any(mentions_self),
+        Type::Ptr(p) => mentions_self(&p.elem),
+        Type::Paren(p) => mentions_self(&p.elem),
+        Type::Group(g) => mentions_self(&g.elem),
+        _ => false,
+    }
 }
 
 fn type_name_upper(s: &str) -> String {

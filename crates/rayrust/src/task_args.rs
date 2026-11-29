@@ -91,11 +91,8 @@
 use serde::Serialize;
 
 use crate::error::RayError;
-use crate::object_ref::ObjectRef;
+use crate::object_ref::{ObjectRef, OBJECT_ID_LEN};
 use crate::serialize::serialize;
-
-/// Ray 2.51.1 的 ObjectID 二进制长度（`src/ray/common/id.h`）。
-const OBJECT_ID_LEN: usize = 28;
 
 /// 一次调用里已经准备好的参数。
 ///
@@ -142,7 +139,10 @@ impl TaskArgs {
 
     /// 已经有 `data`/`is_ref` 两段的入口用：把现成的参数包成 `TaskArgs`。
     ///
-    /// 这样的参数表没有保活集合；两段长度对不上时记下错误，`into_parts` 返回它。
+    /// 这样的参数表没有保活集合，也不经过 `reference_arg_error` 的校验：调用方自己
+    /// 保证每个标记为引用的 id 是本进程持有的句柄（不是来路不明的 28 字节）、不是
+    /// XLANG 引用，并在提交的 FFI 调用返回前保活这些对象。两段长度对不上时记下
+    /// 错误，`into_parts` 返回它。
     #[doc(hidden)]
     pub fn from_raw(data: Vec<Vec<u8>>, is_ref: Vec<bool>) -> Self {
         let mut args = TaskArgs {
@@ -163,7 +163,13 @@ impl TaskArgs {
     }
 
     /// `data` 与 `is_ref` 必须一一对应；对不上就是调用方拼错了参数表。
+    /// 空的 `is_ref` 是例外：与同步入口 `check_is_ref_len` 的约定一致，它表示
+    /// 「每个参数都按值传递」，FFI 层把空标志表映射成 (NULL, 0)。
     fn check_layout(&mut self) {
+        if self.is_ref.is_empty() {
+            self.is_ref.resize(self.data.len(), false);
+            return;
+        }
         if self.data.len() != self.is_ref.len() {
             self.record(RayError::Ffi(format!(
                 "task args are inconsistent: {} value buffers but {} pass-by-reference flags",
@@ -326,7 +332,7 @@ mod tests {
         TaskArg::<std::path::PathBuf>::push_arg(unserializable_path(), &mut args);
         assert!(args.is_empty(), "序列化失败时不该留下半个参数");
         match args.into_parts() {
-            Err(RayError::Serialization(_)) => {}
+            Err(RayError::MsgpackEncode(_)) => {}
             Err(other) => panic!("返回了别的错误变体: {}", other),
             Ok(_) => panic!("序列化失败却拿到了参数"),
         }
