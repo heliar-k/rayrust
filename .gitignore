@@ -13,9 +13,30 @@ target/
 .DS_Store
 Thumbs.db
 
+# Crash dumps
+core
+core.*
+
 # Python
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+*.egg-info/
+/dist/
+/build/
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
 
 # Ray
 ray_session/

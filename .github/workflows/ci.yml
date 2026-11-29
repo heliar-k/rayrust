@@ -12,7 +12,9 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # 只取消 PR 上的旧运行：推送到 main 的构建是发布前的最后一道门槛，不能因为下一次
+  # 推送就被掐掉。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -30,6 +32,12 @@ jobs:
       RAY_VERSION: ${{ matrix.ray }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          # 每个 Ray 版本一个缓存，避免不同 SDK 的构建产物互相覆盖。
+          key: ray-${{ matrix.ray }}
 
       - uses: actions/setup-python@v7
         with:
@@ -64,15 +72,20 @@ jobs:
         run: |
           set -o pipefail
           cargo clean -p rayrust-sys
-          first="$(env -u RAY_CPP_DIR cargo build -p rayrust-sys -v 2>&1)"
+          # `set -e` 下赋值语句里的命令失败会直接终止脚本，输出全部丢失；用 `|| true`
+          # 让后面的 grep 来判定成败并打印错误。
+          first="$(env -u RAY_CPP_DIR cargo build -p rayrust-sys -v 2>&1)" || true
           printf '%s\n' "$first"
           grep -q '(from download, Ray 2.60.1, sha256 ' <<< "$first"
           cargo clean -p rayrust-sys
-          second="$(env -u RAY_CPP_DIR cargo build -p rayrust-sys -v 2>&1)"
+          second="$(env -u RAY_CPP_DIR cargo build -p rayrust-sys -v 2>&1)" || true
           printf '%s\n' "$second"
           grep -q '(from cache, Ray 2.60.1, sha256 ' <<< "$second"
 
   cluster:
+    # 集群 E2E 只跑 2.56.1：它需要真实 Ray 集群与 ray[cpp]，拓扑与耗时都比构建矩阵
+    # 大得多。`build` 作业已经在 2.58.2 / 2.60.1 上编译了全部目标，所以那两个版本是
+    # 编译验证，运行期行为只有 2.56.1 覆盖。
     name: Cluster E2E (Ray 2.56.1)
     runs-on: ubuntu-24.04
     needs: build
