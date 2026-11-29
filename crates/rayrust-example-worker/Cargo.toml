@@ -1,17 +1,21 @@
 [package]
 name = "rayrust-example-worker"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# 这是一个示例工人库（只产出 cdylib），不发布到 crates.io；显式写死，避免误发。
+publish = false
 
 [lib]
 crate-type = ["cdylib"]
 name = "rayrust_worker"
 
 [dependencies]
-rayrust = { path = "../rayrust" }
-rayrust-sys = { path = "../rayrust-sys" }
-ctor = "0.2"
-serde = { version = "1.0", features = ["derive"] }
+rayrust = { path = "../rayrust", version = "0.2.1" }
+# `ctor` 不需要直接依赖：宏生成的是 `#[::rayrust::ctor::ctor]`，走 `rayrust` 的重导出。
+# `serde` 也不需要：反序列化走 `::rayrust::callback::deserialize_arg` 与 `::rayrust::serialize`。
 tokio = { version = "1", features = ["rt", "time"] }
 
 [build-dependencies]

@@ -1,10 +1,11 @@
 [package]
 name = "rayrust-macros"
-version = "0.2.1"
-edition = "2021"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Proc macros for rayrust: #[remote] and #[actor] code generation"
-repository = "https://github.com/NolanHo/rayrust"
 keywords = ["ray", "distributed", "macro", "proc-macro"]
 categories = ["api-bindings", "development-tools::procedural-macro-helpers"]
 

@@ -7,3 +7,12 @@ members = [
     "crates/rayrust",
     "crates/rayrust-example-worker",
 ]
+
+# 共享元数据集中在这里：成员 manifest 用 `.workspace = true` 继承，版本号只写一处。
+# `rust-version` 跟随实际下限：`std::sync::LazyLock` 需要 1.80，`Option::is_some_and` 需要 1.70。
+[workspace.package]
+version = "0.2.1"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+repository = "https://github.com/NolanHo/rayrust"

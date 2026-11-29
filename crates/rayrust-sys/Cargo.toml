@@ -1,10 +1,11 @@
 [package]
 name = "rayrust-sys"
-version = "0.2.1"
-edition = "2021"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "FFI bindings to the Ray C++ SDK via a C ABI wrapper"
-repository = "https://github.com/NolanHo/rayrust"
 keywords = ["ray", "distributed", "ffi", "cpp"]
 categories = ["api-bindings", "external-ffi-bindings"]
 links = "ray_c"
@@ -13,6 +14,7 @@ include = [
     "wrapper/",
     "build.rs",
     "Cargo.toml",
+    "LICENSE",
 ]
 
 [build-dependencies]
