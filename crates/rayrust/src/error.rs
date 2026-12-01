@@ -5,30 +5,46 @@ use std::str::Utf8Error;
 
 use thiserror::Error;
 
+/// Error type returned by `rayrust` operations.
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum RayError {
+    /// Ray runtime lifecycle or state error (for example uninitialized runtime,
+    /// conflicting `RayConfig`, shutdown in progress, or calling `Ray::connect`
+    /// inside a worker process).
     #[error("Ray runtime error: {0}")]
     Runtime(String),
 
+    /// Payload or argument serialization/deserialization error (for example
+    /// trailing bytes, invalid XLANG header, or passing an XLANG `ObjectRef`
+    /// to a Rust task/actor).
     #[error("Serialization error: {0}")]
     Serialization(String),
 
+    /// C ABI wrapper or input validation error (for example invalid ID length,
+    /// malformed JSON options, out-of-range `ActorOptions`, or unsupported
+    /// local-mode operation).
     #[error("FFI error: {0}")]
     Ffi(String),
 
+    /// Requested object could not be found in the object store.
     #[error("Object not found: {0}")]
     ObjectNotFound(String),
 
+    /// Ray actor error (for example actor died, exited, or failed initialization).
     #[error("Actor error: {0}")]
     Actor(String),
 
+    /// Remote task execution failed (carries the extracted exception message or
+    /// Python traceback when available).
     #[error("Task error: {0}")]
     Task(String),
 
+    /// Ray worker process failed or crashed while running a task.
     #[error("Worker error: {0}")]
     Worker(String),
 
+    /// Object was evicted or lost and cannot be reconstructed by Ray.
     #[error("Unreconstructable object: {0}")]
     Unreconstructable(String),
 
@@ -50,16 +66,21 @@ pub enum RayError {
          ObjectRef::get_raw_bytes"
     )]
     Pickle5Section {
+        /// Length in bytes of the leading msgpack section.
         msgpack_len: usize,
+        /// Length in bytes of the trailing pickle5 section that Rust cannot decode.
         pickle_len: usize,
     },
 
+    /// Operation timed out waiting for objects or placement groups to become ready.
     #[error("Timed out: {0}")]
     Timeout(String),
 
+    /// A string argument passed across the C ABI contained an interior NUL byte.
     #[error("Null byte in string: {0}")]
     NullByte(#[from] NulError),
 
+    /// Byte data returned from Ray or FFI was not valid UTF-8.
     #[error("UTF-8 conversion error: {0}")]
     Utf8(#[from] Utf8Error),
 

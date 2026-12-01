@@ -35,10 +35,14 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Default Ray version used when `RAY_VERSION` is unset.
 pub const DEFAULT_RAY_VERSION: &str = "2.56.1";
+/// Minimum Ray version supported by `rayrust`.
 pub const MIN_SUPPORTED_RAY_VERSION: &str = "2.56.1";
+/// Numeric `(major, minor, patch)` form of [`MIN_SUPPORTED_RAY_VERSION`].
 pub const MIN_SUPPORTED_RAY_VERSION_TUPLE: (u32, u32, u32) = (2, 56, 1);
 
+/// Parse a Ray version string (`<major>.<minor>.<patch>[...]`) into numeric components.
 pub fn parse_ray_version(raw: &str) -> Result<(u32, u32, u32), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
@@ -98,6 +102,7 @@ pub fn is_prerelease(raw: &str) -> bool {
     !patch[digits..].is_empty()
 }
 
+/// Validate that `version` is a released Ray version `>= MIN_SUPPORTED_RAY_VERSION`.
 pub fn check_minimum_ray_version(version: &str) -> Result<(), String> {
     let parsed = parse_ray_version(version)?;
     // 预发布版本的 ABI 与正式版不保证一致，不能因为 `2.56.1rc0` 解析出 (2, 56, 1)
@@ -124,28 +129,39 @@ or set RAYRUST_DOWNLOAD=1 to download the ray-cpp wheel from PyPI \
 const FIX_HINT_NO_DOWNLOAD: &str =
     "Set RAY_CPP_DIR=/path/to/ray/cpp or install via `pip install ray[cpp]`.";
 
+/// Located Ray C++ SDK directory and metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sdk {
+    /// Canonical path to the `ray/cpp` directory.
     pub cpp_dir: PathBuf,
+    /// Ray version associated with this SDK.
     pub version: String,
+    /// SHA-256 hex digest of the downloaded wheel when verified from download or cache pin file.
     pub sha256: Option<String>,
 }
 
 impl Sdk {
+    /// Path to the SDK shared library directory (`<cpp_dir>/lib`).
     pub fn lib_dir(&self) -> PathBuf {
         self.cpp_dir.join("lib")
     }
 
+    /// Path to the SDK C++ headers directory (`<cpp_dir>/include`).
     pub fn include_dir(&self) -> PathBuf {
         self.cpp_dir.join("include")
     }
 }
 
+/// Origin from which a Ray C++ SDK was located.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
+    /// Explicitly supplied via `RAY_CPP_DIR`.
     Env,
+    /// Reused from the shared local cache directory.
     Cache,
+    /// Discovered via `python3` (`ray[cpp]` on `sys.path`).
     Python,
+    /// Downloaded from PyPI with `RAYRUST_DOWNLOAD=1`.
     Download,
 }
 
@@ -160,6 +176,7 @@ impl fmt::Display for Source {
     }
 }
 
+/// Format the `cargo:warning=...` line describing the resolved SDK path, source, and version.
 pub fn format_warning(sdk: &Sdk, source: Source) -> String {
     let dir = sdk.cpp_dir.display();
     let detail = match (source, sdk.sha256.as_deref()) {
@@ -177,17 +194,23 @@ pub fn format_warning(sdk: &Sdk, source: Source) -> String {
     format!("cargo:warning=Using Ray C++ SDK at {dir} ({detail})")
 }
 
+/// Configuration inputs controlling Ray C++ SDK lookup and optional download.
 #[derive(Debug, Clone)]
 pub struct Args {
+    /// Explicit SDK directory from `RAY_CPP_DIR`, if set.
     pub ray_cpp_dir: Option<PathBuf>,
+    /// Target Ray version (from `RAY_VERSION`, defaulting to [`DEFAULT_RAY_VERSION`]).
     pub ray_version: String,
     /// 缓存根目录。`RAYRUST_CACHE_DIR`/`HOME`/`USERPROFILE` 都没有时为 `None`：
     /// 只用 `RAY_CPP_DIR` 或 pip 安装的构建不需要它，用到时再向用户要。
     pub cache_root: Option<PathBuf>,
+    /// `python3` executable path used to probe an installed `ray[cpp]` package.
     pub python3: Option<PathBuf>,
+    /// Whether opt-in PyPI wheel download (`RAYRUST_DOWNLOAD`) is enabled.
     pub download: bool,
 }
 
+/// Parse `RAYRUST_DOWNLOAD` (`1`/`true`/`yes` vs `0`/`false`/`no`/empty).
 pub fn parse_download_flag(raw: Option<&str>) -> Result<bool, String> {
     let Some(raw) = raw else {
         return Ok(false);
@@ -237,6 +260,7 @@ fn resolve_env_path(raw: &str) -> PathBuf {
     resolve_relative(Path::new(raw), env_base_dir().as_deref())
 }
 
+/// Construct [`Args`] from the current build-script environment variables.
 pub fn from_env() -> Result<Args, String> {
     let ray_cpp_dir = env::var("RAY_CPP_DIR")
         .ok()
@@ -277,6 +301,7 @@ pub fn from_env() -> Result<Args, String> {
     })
 }
 
+/// Map a Rust `(os, arch)` pair to the corresponding PyPI `ray-cpp` wheel platform tag.
 pub fn platform_tag(os: &str, arch: &str) -> Result<&'static str, String> {
     match (os, arch) {
         ("linux", "x86_64") => Ok("manylinux2014_x86_64"),
@@ -291,10 +316,12 @@ pub fn platform_tag(os: &str, arch: &str) -> Result<&'static str, String> {
     }
 }
 
+/// Return the extracted SDK cache directory for `(version, platform)` under `cache_root`.
 pub fn cache_dir(cache_root: &Path, version: &str, platform: &str) -> PathBuf {
     cache_root.join(format!("ray-cpp-{version}-{platform}"))
 }
 
+/// Return the `.sha256` pin file path paired with [`cache_dir`].
 pub fn pin_file_path(cache_root: &Path, version: &str, platform: &str) -> PathBuf {
     cache_root.join(format!("ray-cpp-{version}-{platform}.sha256"))
 }
@@ -311,6 +338,7 @@ fn format_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Verify that the file at `path` matches `expected_hex` (case-insensitive SHA-256).
 pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
     let mut file = fs::File::open(path).map_err(|e| {
         format!(
@@ -421,6 +449,7 @@ fn check_sdk_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Check that `dir` contains the required Ray C++ SDK headers and shared library.
 pub fn validate(dir: &Path) -> Result<(), String> {
     check_sdk_dir(dir).map_err(|reason| {
         format!(
@@ -445,6 +474,7 @@ fn build_sdk(dir: &Path, version: String, sha256: Option<String>) -> Result<Sdk,
     })
 }
 
+/// Return `true` when `installed` and `requested` are non-empty and match after trimming.
 pub fn version_matches(installed: &str, requested: &str) -> bool {
     let inst = installed.trim();
     let req = requested.trim();
@@ -950,6 +980,7 @@ fn resolve_inner(
     Err(ResolveFailure::NotFound(not_found_error(&checked)))
 }
 
+/// Locate an existing Ray C++ SDK using `args` (`RAY_CPP_DIR` -> cache -> `python3`), without downloading.
 pub fn resolve(args: &Args) -> Result<(Sdk, Source), String> {
     resolve_inner(args, true).map_err(ResolveFailure::into_message)
 }
@@ -965,6 +996,7 @@ fn unsupported_platform_panic(resolve_err: &str) -> String {
     format!("{resolve_err}\nAuto-download needs a supported platform.\n{FIX_HINT}")
 }
 
+/// Download, SHA-256 verify, and extract the `ray-cpp` wheel for `(args.ray_version, platform)` into the cache.
 pub fn download(args: &Args, platform: &str) -> Result<Sdk, String> {
     check_minimum_ray_version(&args.ray_version)?;
     let cache_root = args.cache_root.as_ref().ok_or_else(|| {
@@ -1170,15 +1202,20 @@ struct Digests {
     sha256: Option<String>,
 }
 
+/// Selected `ray-cpp` wheel entry from PyPI JSON metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wheel {
+    /// Wheel file name (e.g. `ray_cpp-2.56.1-py3-none-manylinux2014_x86_64.whl`).
     pub filename: String,
+    /// Direct download URL for the wheel file.
     pub url: String,
+    /// Lowercase 64-character SHA-256 hex digest from PyPI `digests.sha256`.
     pub sha256: String,
 }
 
 const WHEEL_TAGS: &[&str] = &["py3-none", "cp312-cp312", "cp311-cp311", "cp310-cp310"];
 
+/// Select the matching `ray-cpp` wheel and SHA-256 digest from raw PyPI JSON metadata.
 pub fn select_wheel(json: &str, version: &str, platform: &str) -> Result<Wheel, String> {
     check_minimum_ray_version(version)?;
     let index: PypiIndex = serde_json::from_str(json)
@@ -1228,6 +1265,9 @@ pub fn emit_rerun_directives() {
     }
 }
 
+/// Resolve the Ray C++ SDK from the environment, falling back to PyPI download when `RAYRUST_DOWNLOAD=1`.
+///
+/// Prints a `cargo:warning=...` describing the resolved SDK and panics with remediation hints on failure.
 pub fn resolve_or_download() -> Sdk {
     let args = from_env().unwrap_or_else(|e| panic!("Failed to configure Ray C++ SDK lookup: {e}"));
     match resolve_inner(&args, true) {
@@ -1270,6 +1310,9 @@ fn format_require_failure(failure: ResolveFailure) -> String {
     }
 }
 
+/// Resolve an already-available Ray C++ SDK from `RAY_CPP_DIR`, cache, or `python3` without downloading.
+///
+/// Prints a `cargo:warning=...` describing the resolved SDK and panics on failure.
 pub fn require() -> Sdk {
     let args = from_env().unwrap_or_else(|e| panic!("Failed to configure Ray C++ SDK lookup: {e}"));
     match resolve_inner(&args, false) {

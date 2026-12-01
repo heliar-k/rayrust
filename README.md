@@ -25,7 +25,7 @@ rayrust wraps the Ray C++ SDK (`libray_api.so`) via a C ABI layer, providing idi
 | `ActorOptions`: name, namespace, max_restarts, max_concurrency, runtime_env, placement_group | ✅ | ✅ |
 | `ActorLifetime::Detached` (detached actors) | ✅ | ✅ |
 | `RayConfig.namespace` (job-level namespace) | ✅ | ✅ |
-| PlacementGroup | ✅ | ✅ |
+| PlacementGroup (`create` / `remove` work in both modes; `wait_ready`, `placement_groups`, `by_id`, `by_name`, and `TaskOptions`/`ActorOptions` binding require cluster mode) | ✅ | ✅ |
 | `get_actor` (named actor, cross-namespace) | ✅ | ✅ |
 | `cancel` (task cancellation; local mode has no cancellation path and returns an error, see #58) | ❌ | ✅ |
 | `kill_actor` (local mode returns an error and the actor ends with the process, see #53) | ❌ | ✅ |
@@ -44,7 +44,7 @@ rayrust wraps the Ray C++ SDK (`libray_api.so`) via a C ABI layer, providing idi
 Provide the Ray C++ SDK through an installed `ray[cpp]` package, `RAY_CPP_DIR`, or an opt-in download from PyPI (`RAYRUST_DOWNLOAD=1`):
 
 ```bash
-git clone https://github.com/NolanHo/rayrust.git
+git clone https://github.com/heliar-k/rayrust.git
 cd rayrust
 RAYRUST_DOWNLOAD=1 cargo build --release -p rayrust-example-worker
 ```
@@ -66,6 +66,7 @@ cargo run --example hello_ray
 ### Run against a Ray cluster
 
 ```bash
+export PYTHONPATH="$(pwd)/tests/python"  # required before `ray start` for Python xlang examples
 export RAY_ADDRESS='<head-node-ip>:6379'
 export RAY_NODE_IP='<this-node-ip>'
 export RAY_WORKER_SO="$(pwd)/target/release/librayrust_worker.so"
@@ -151,21 +152,14 @@ impl Counter {
 async fn main() -> Result<(), RayError> {
     let ray = Ray::connect(&RayConfig::new("127.0.0.1:6379"))?;
 
-    // Create actor via macro-generated factory
-    let arg = serialize(&100i64)?;
-    let handle = ray.actor_create(
-        "__rayrust_actor_factory_counter", &[&arg], &ActorOptions::new()
-    )?;
+    // Create actor and call methods via macro-generated typed callers
+    let handle = counter_actor_create(&ray, &ActorOptions::new(), 100)?;
+    let r = counter_increment(&ray, &handle, 5).await?;
+    let v: i64 = r.get_async().await?; // 105
 
-    // Call methods asynchronously
-    let arg = serialize(&5i64)?;
-    let r = ray.actor_call_async(
-        handle.id(),
-        "__rayrust_actor_factory_counter::increment",
-        vec![arg],
-        vec![],
-    ).await?.cast::<i64>();
-    let v = r.get_async().await?; // 105
+    // Sync caller is also generated (`counter_get_sync`)
+    let r = counter_get_sync(&ray, &handle)?;
+    let v: i64 = r.get_async().await?; // 105
 
     ray.kill_actor(&handle, true)?;
     drop(ray);
@@ -175,7 +169,7 @@ async fn main() -> Result<(), RayError> {
 
 ### Cross-language (Python)
 
-Rust ↔ Python with automatic XLANG header handling and complex type support:
+Rust ↔ Python with automatic XLANG header handling and complex type support (ensure target Python modules are importable on workers via `PYTHONPATH` or `runtime_env`, e.g. `tests/python/rayrust_test.py`):
 
 ```rust
 // Python → Rust: list, dict, nested, None, mixed types
@@ -186,9 +180,20 @@ let val: Vec<i64> = obj.cast().get_async().await?; // [1, 2, 3, 4, 5]
 let obj = ray.task_call_python("my_module", "complex_func", &[], &[])?;
 let val = obj.get_value_async().await?; // rmpv::Value
 
-// Rust → Python: send complex args
+// Rust → Python: send complex args or pass options / XLANG ObjectRef
 let arg = serialize(&vec![1i64, 2, 3])?;
-let obj = ray.task_call_python("my_module", "echo_list", &[&arg], &[])?;
+let obj = ray.task_call_python_with_options(
+    "my_module", "echo_list", &[&arg], &[], &TaskOptions::new().resource("CPU", 0.0),
+)?;
+let xlang_ref = ray.put_xlang(&42i32)?;
+let obj = ray.task_call_python("my_module", "echo", &[xlang_ref.id()], &[true])?;
+
+// Python actors (cluster mode)
+let init_arg = serialize(&10i64)?;
+let py_actor = ray.actor_create_python("my_module", "Counter", &[&init_arg], &ActorOptions::new())?;
+let step = serialize(&5i64)?;
+let res = ray.actor_call_python(py_actor.id(), "increment", &[&step], &[])?;
+let count: i64 = res.cast().get_async().await?; // 15
 ```
 
 ### Resource Scheduling
@@ -226,21 +231,41 @@ method calls here request no CPU. Naming any resource other than `memory` and
 Python's rule for an actor that names resources; `.resource("CPU", 0.0)` opts out,
 and an actor that names only the memory keys stays at zero.
 
+### Placement Groups
+
+Reserve resource bundles across nodes and bind tasks or actors to specific bundle indices (`strategy`: `0=PACK`, `1=SPREAD`, `2=STRICT_PACK`, `3=STRICT_SPREAD`):
+
+```rust
+let pg_id = ray.placement_group_create("my_pg", r#"[{"CPU":1},{"CPU":1}]"#, 0)?;
+let ready = ray.placement_group_wait_ready(&pg_id, 30)?;
+
+let task_opts = TaskOptions::new().placement_group(pg_id.clone(), 0);
+let actor_opts = ActorOptions::new().placement_group(pg_id.clone(), 1);
+
+let info = ray.placement_group_by_name("my_pg")?;
+let all = ray.placement_groups()?;
+ray.placement_group_remove(&pg_id)?;
+```
+
 ### Object Store
 
 ```rust
 let obj = ray.put(&42i32)?;
 let val: i32 = ray.get(&obj)?;
 
-// Async put/get
+// Async put/get (with optional timeout)
 let obj = ray.put_async(42i32).await?;
 let val: i32 = obj.get_async().await?;
+let val: i32 = obj.get_timeout_async(std::time::Duration::from_secs(5)).await?;
 
 // Batch get
 let vals = ray.get_many(&[obj1, obj2, obj3])?;
 
 // Wait for readiness
 let (ready, unready) = ray.wait(&[obj1, obj2], 2, 5000)?;
+
+// Raw bytes (useful when Python returns a pickle5 payload -> RayError::Pickle5Section)
+let raw: Vec<u8> = obj.get_raw_bytes()?;
 ```
 
 `get_many*` deduplicates IDs for a single `Wait` and then runs one single-object
@@ -333,7 +358,7 @@ Build warnings print the resolved SDK directory, source, and Ray version:
 - `cargo:warning=Using Ray C++ SDK at <dir> (from python3, Ray <ver>)`
 - `cargo:warning=Using Ray C++ SDK at <dir> (from download, Ray <ver>, sha256 <64-hex>)`
 
-At build time, `rayrust-sys/build.rs` extracts `_ZL11kRayVersion` from `libray_api.so` ELF64 `SHT_SYMTAB` (or reads `../_version.py` when symbol tables are absent), verifies `>= 2.56.1`, records it as `RAYRUST_BUILD_RAY_VERSION`, probes `ray::RuntimeEnv::Deserialize` for `_GLIBCXX_USE_CXX11_ABI`, and checks the 136-byte `ray::RayObject` layout. At runtime, `Ray::connect` and worker callback entry points verify `kRayVersion` in the loaded `libray_api.so` against `RAYRUST_BUILD_RAY_VERSION`; in cluster mode, `Ray::connect` also queries GCS internal KV `("cluster", "CLUSTER_METADATA")` via `dlsym`-resolved `ray::gcs::GlobalStateAccessor::GetInternalKV` to verify that the cluster `ray_version` matches the build version (reporting `rayrust requires Ray >= 2.56.1` alongside the mismatch when the loaded library or cluster version is earlier than `2.56.1`).
+At build time, `rayrust-sys/build.rs` extracts `_ZL11kRayVersion` from `libray_api.so` ELF64 `SHT_SYMTAB` (or reads `../_version.py` when symbol tables are absent), verifies `>= 2.56.1`, records it as `RAYRUST_BUILD_RAY_VERSION`, probes `ray::RuntimeEnv::Deserialize` for `_GLIBCXX_USE_CXX11_ABI`, and checks the 136-byte `ray::RayObject` layout. At runtime, `Ray::connect` and worker callback entry points verify `kRayVersion` in the loaded `libray_api.so` against `RAYRUST_BUILD_RAY_VERSION`; in cluster mode, `Ray::connect` also queries GCS internal KV `("cluster", "CLUSTER_METADATA")` via `dlsym`-resolved `ray::gcs::GlobalStateAccessor::GetInternalKV` to verify that the cluster `ray_version` matches the build version (reporting `rayrust requires Ray >= 2.56.1` alongside the mismatch when the loaded library or cluster version is earlier than `2.56.1`). Callers can inspect both versions via `Ray::sdk_version()` and `Ray::loaded_sdk_version()`.
 
 ## Key Design Decisions
 
@@ -372,7 +397,7 @@ All configuration uses chainable builder methods returning `Self`:
 let config = RayConfig::new("127.0.0.1:6379")
     .node_ip("192.168.1.5")
     .namespace("production")
-    .detached_actors();
+    .default_actor_lifetime(ActorLifetime::Detached);
 
 let opts = ActorOptions::new()
     .name("counter")
@@ -433,7 +458,7 @@ Task-body execution speed (compiled Rust `--release` vs interpreted CPython 3.12
 
 ```bash
 cargo build --release --all-targets
-ray start --head --port=6379 --num-cpus=16 --include-dashboard=false
+PYTHONPATH="$(pwd)/tests/python" ray start --head --port=6379 --num-cpus=16 --include-dashboard=false
 
 RAY_ADDRESS=127.0.0.1:6379 RAY_NODE_IP=127.0.0.1 cargo run --release --example raybench
 RAY_ADDRESS=127.0.0.1:6379 RAY_NODE_IP=127.0.0.1 python3 tests/python/pybench.py
@@ -533,6 +558,8 @@ fn main() {
 | `xlang_complex` | Cross-language complex types (11 tests) |
 | `actor_e2e` | Rust actor e2e with `#[actor]` macro |
 | `raybench` | SDK dispatch overhead & task-body benchmark (paired with `tests/python/pybench.py`) |
+
+Additional `*_test` binaries under `crates/rayrust/examples/` are standalone integration and regression test drivers (several take a mode argument such as `local` or `cluster`; see each file's header comment and `.github/workflows/ci.yml`), alongside unit and integration tests under `crates/rayrust/tests/` (`cargo test` / `cargo test --doc`). Cross-language examples and tests load helper functions and actors from `tests/python/rayrust_test.py` (`PYTHONPATH="$(pwd)/tests/python"`).
 
 ## Continuous Integration
 

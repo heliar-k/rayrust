@@ -66,6 +66,17 @@ fn generic_arg_ident(index: usize) -> syn::Ident {
     )
 }
 
+/// Marks a free sync or `async` function as a Ray remote task.
+///
+/// Generates a `#[ctor]`-registered C ABI callback (catching deserialization
+/// errors and panics as `RAY_CALLBACK_ERROR`) and four typed callers:
+/// `{name}_remote`, `{name}_remote_with_options`, `{name}_remote_async`, and
+/// `{name}_remote_async_with_options`. Each argument accepts either a value
+/// (`Serialize`) or an `ObjectRef<T>` / `&ObjectRef<T>`.
+///
+/// Rejects `unsafe fn`, generic functions, methods with a `self` receiver, and
+/// `Self` in argument or return types. Unqualified function names must be unique
+/// across the program because they determine the exported callback symbol.
 #[proc_macro_attribute]
 pub fn remote(attr: TokenStream, item: TokenStream) -> TokenStream {
     if !attr.is_empty() {
@@ -390,6 +401,17 @@ fn factory_name(type_name: &str) -> String {
     format!("__rayrust_actor_factory_{}", type_name.to_lowercase())
 }
 
+/// Marks a non-generic inherent `impl` block with a `new(...) -> Self`
+/// constructor as a Ray actor.
+///
+/// Generates `#[ctor]`-registered factory and member callbacks storing the
+/// instance in `Box<std::sync::Mutex<T>>` (enforcing `T: Send + 'static`), plus
+/// typed convenience callers `{type}_actor_create`, `{type}_{method}` (async),
+/// and `{type}_{method}_sync` (sync) where `{type}` is the lowercased type name.
+///
+/// Rejects generic `impl` blocks and methods taking `self` by value. Unqualified
+/// lowercased type names must be unique across the program because they
+/// determine the exported factory and member callback symbols.
 #[proc_macro_attribute]
 pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     if !attr.is_empty() {

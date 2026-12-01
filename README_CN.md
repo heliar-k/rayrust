@@ -23,7 +23,7 @@ Ray 的 Rust SDK —— 通过 FFI 封装 Ray C++ SDK，提供地道的 Rust API
 | `ActorOptions`：name、namespace、max_restarts、max_concurrency、runtime_env、placement_group | ✅ | ✅ |
 | `ActorLifetime::Detached`（detached actor） | ✅ | ✅ |
 | `RayConfig.namespace`（job 级命名空间） | ✅ | ✅ |
-| PlacementGroup | ✅ | ✅ |
+| PlacementGroup（`create` / `remove` 在两种模式下可用；`wait_ready`、`placement_groups`、`by_id`、`by_name` 以及 `TaskOptions`/`ActorOptions` 绑定需集群模式） | ✅ | ✅ |
 | `get_actor`（命名 actor，跨 namespace） | ✅ | ✅ |
 | `cancel`（任务取消；本地模式没有取消路径，返回错误，见 #58） | ❌ | ✅ |
 | `kill_actor`（本地模式返回错误，actor 随进程结束，见 #53） | ❌ | ✅ |
@@ -42,7 +42,7 @@ Ray 的 Rust SDK —— 通过 FFI 封装 Ray C++ SDK，提供地道的 Rust API
 通过预先安装的 `ray[cpp]`、`RAY_CPP_DIR` 环境变量或显式开启 PyPI 下载（`RAYRUST_DOWNLOAD=1`）提供 Ray C++ SDK：
 
 ```bash
-git clone https://github.com/NolanHo/rayrust.git
+git clone https://github.com/heliar-k/rayrust.git
 cd rayrust
 RAYRUST_DOWNLOAD=1 cargo build --release -p rayrust-example-worker
 ```
@@ -64,6 +64,7 @@ cargo run --example hello_ray
 ### 集群模式运行
 
 ```bash
+export PYTHONPATH="$(pwd)/tests/python"  # 跨语言 Python 示例需在 ray start 前设置
 export RAY_ADDRESS='<head节点IP>:6379'
 export RAY_NODE_IP='<本机IP>'
 export RAY_WORKER_SO="$(pwd)/target/release/librayrust_worker.so"
@@ -149,21 +150,14 @@ impl Counter {
 async fn main() -> Result<(), RayError> {
     let ray = Ray::connect(&RayConfig::new("127.0.0.1:6379"))?;
 
-    // 通过宏生成的 factory 创建 Actor
-    let arg = serialize(&100i64)?;
-    let handle = ray.actor_create(
-        "__rayrust_actor_factory_counter", &[&arg], &ActorOptions::new()
-    )?;
+    // 通过宏生成的带类型调用函数创建 Actor 并异步调用方法
+    let handle = counter_actor_create(&ray, &ActorOptions::new(), 100)?;
+    let r = counter_increment(&ray, &handle, 5).await?;
+    let v: i64 = r.get_async().await?; // 105
 
-    // 异步调用方法
-    let arg = serialize(&5i64)?;
-    let r = ray.actor_call_async(
-        handle.id(),
-        "__rayrust_actor_factory_counter::increment",
-        vec![arg],
-        vec![],
-    ).await?.cast::<i64>();
-    let v = r.get_async().await?; // 105
+    // 同时生成同步调用函数（`counter_get_sync`）
+    let r = counter_get_sync(&ray, &handle)?;
+    let v: i64 = r.get_async().await?; // 105
 
     ray.kill_actor(&handle, true)?;
     drop(ray);
@@ -173,7 +167,7 @@ async fn main() -> Result<(), RayError> {
 
 ### 跨语言调用（Python）
 
-Rust ↔ Python，自动处理 XLANG header，支持复杂类型：
+Rust ↔ Python，自动处理 XLANG header，支持复杂类型（需通过 `PYTHONPATH` 或 `runtime_env` 确保 worker 能导入目标 Python 模块，例如 `tests/python/rayrust_test.py`）：
 
 ```rust
 // Python → Rust: list、dict、nested、None、混合类型
@@ -184,9 +178,20 @@ let val: Vec<i64> = obj.cast().get_async().await?; // [1, 2, 3, 4, 5]
 let obj = ray.task_call_python("my_module", "complex_func", &[], &[])?;
 let val = obj.get_value_async().await?; // rmpv::Value
 
-// Rust → Python: 发送复杂参数
+// Rust → Python: 发送复杂参数、带选项调用或传递 XLANG ObjectRef
 let arg = serialize(&vec![1i64, 2, 3])?;
-let obj = ray.task_call_python("my_module", "echo_list", &[&arg], &[])?;
+let obj = ray.task_call_python_with_options(
+    "my_module", "echo_list", &[&arg], &[], &TaskOptions::new().resource("CPU", 0.0),
+)?;
+let xlang_ref = ray.put_xlang(&42i32)?;
+let obj = ray.task_call_python("my_module", "echo", &[xlang_ref.id()], &[true])?;
+
+// Python Actor（集群模式）
+let init_arg = serialize(&10i64)?;
+let py_actor = ray.actor_create_python("my_module", "Counter", &[&init_arg], &ActorOptions::new())?;
+let step = serialize(&5i64)?;
+let res = ray.actor_call_python(py_actor.id(), "increment", &[&step], &[])?;
+let count: i64 = res.cast().get_async().await?; // 15
 ```
 
 ### 资源调度
@@ -209,21 +214,41 @@ let handle = ray.actor_create(
 
 Actor 在 C++ SDK 支持范围内遵循 Ray 的两套默认预设：未指定 `resources` 时，Actor 在整个生命周期内不预留 CPU（与 Python 无选项 Actor 一致；由于 `ActorCreationOptions` 不提供方法级 CPU 字段，方法调用本身也不占用 CPU）。一旦指定了除 `memory` 和 `object_store_memory` 之外的任何资源，就会默认同时为 Actor 的生命周期预留 1 个 CPU；调用 `.resource("CPU", 0.0)` 可显式取消该默认预留，仅指定 `memory` 或 `object_store_memory` 时同样保持为 0 CPU。
 
+### Placement Group
+
+跨节点预留资源 bundle，并将任务或 Actor 绑定到指定 bundle 下标（`strategy`：`0=PACK`、`1=SPREAD`、`2=STRICT_PACK`、`3=STRICT_SPREAD`）：
+
+```rust
+let pg_id = ray.placement_group_create("my_pg", r#"[{"CPU":1},{"CPU":1}]"#, 0)?;
+let ready = ray.placement_group_wait_ready(&pg_id, 30)?;
+
+let task_opts = TaskOptions::new().placement_group(pg_id.clone(), 0);
+let actor_opts = ActorOptions::new().placement_group(pg_id.clone(), 1);
+
+let info = ray.placement_group_by_name("my_pg")?;
+let all = ray.placement_groups()?;
+ray.placement_group_remove(&pg_id)?;
+```
+
 ### 对象存储
 
 ```rust
 let obj = ray.put(&42i32)?;
 let val: i32 = ray.get(&obj)?;
 
-// 异步 put/get
+// 异步 put/get（支持超时）
 let obj = ray.put_async(42i32).await?;
 let val: i32 = obj.get_async().await?;
+let val: i32 = obj.get_timeout_async(std::time::Duration::from_secs(5)).await?;
 
 // 批量获取
 let vals = ray.get_many(&[obj1, obj2, obj3])?;
 
 // 等待就绪
 let (ready, unready) = ray.wait(&[obj1, obj2], 2, 5000)?;
+
+// 读取原始字节（Python 返回 pickle5 载荷触发 RayError::Pickle5Section 时使用）
+let raw: Vec<u8> = obj.get_raw_bytes()?;
 ```
 
 `get_many*` 先按去重后的 ID 调用一次 `Wait`，再对每个就绪元素执行一次单对象 `Get`
@@ -312,7 +337,7 @@ libray_api.so（Ray C++ SDK）  ->  Ray Core (raylet / GCS / object store)
 - `cargo:warning=Using Ray C++ SDK at <dir> (from python3, Ray <ver>)`
 - `cargo:warning=Using Ray C++ SDK at <dir> (from download, Ray <ver>, sha256 <64 个十六进制字符的摘要>)`
 
-构建期 `rayrust-sys/build.rs` 从 `libray_api.so` 的 ELF64 `SHT_SYMTAB` 提取 `_ZL11kRayVersion`（无符号表时读取 `../_version.py`），校验版本 `>= 2.56.1` 并记录为 `RAYRUST_BUILD_RAY_VERSION`，同时通过 `ray::RuntimeEnv::Deserialize` 导出符号探测 `_GLIBCXX_USE_CXX11_ABI` 并校验 136 字节 `ray::RayObject` 布局。运行期 `Ray::connect` 与工人回调核对已加载 `libray_api.so` 的 `kRayVersion` 与构建版本一致；集群模式下连接时通过 `dlsym` 解析的 `ray::gcs::GlobalStateAccessor::GetInternalKV` 自动读取 GCS 内部 KV `("cluster", "CLUSTER_METADATA")`，校验集群 `ray_version` 与构建版本一致（低于 `2.56.1` 时同时指明最低版本要求 `Ray >= 2.56.1`）。
+构建期 `rayrust-sys/build.rs` 从 `libray_api.so` 的 ELF64 `SHT_SYMTAB` 提取 `_ZL11kRayVersion`（无符号表时读取 `../_version.py`），校验版本 `>= 2.56.1` 并记录为 `RAYRUST_BUILD_RAY_VERSION`，同时通过 `ray::RuntimeEnv::Deserialize` 导出符号探测 `_GLIBCXX_USE_CXX11_ABI` 并校验 136 字节 `ray::RayObject` 布局。运行期 `Ray::connect` 与工人回调核对已加载 `libray_api.so` 的 `kRayVersion` 与构建版本一致；集群模式下连接时通过 `dlsym` 解析的 `ray::gcs::GlobalStateAccessor::GetInternalKV` 自动读取 GCS 内部 KV `("cluster", "CLUSTER_METADATA")`，校验集群 `ray_version` 与构建版本一致（低于 `2.56.1` 时同时指明最低版本要求 `Ray >= 2.56.1`）。调用方也可通过 `Ray::sdk_version()` 与 `Ray::loaded_sdk_version()` 查询构建期与运行期加载的 SDK 版本。
 
 ## 关键设计决策
 
@@ -351,7 +376,7 @@ let obj = ray.put(&42i32)?;         // 方法调用
 let config = RayConfig::new("127.0.0.1:6379")
     .node_ip("192.168.1.5")
     .namespace("production")
-    .detached_actors();
+    .default_actor_lifetime(ActorLifetime::Detached);
 
 let opts = ActorOptions::new()
     .name("counter")
@@ -412,7 +437,7 @@ let futs = (0..10).map(|i| add_remote_async(&ray, i, 1));
 
 ```bash
 cargo build --release --all-targets
-ray start --head --port=6379 --num-cpus=16 --include-dashboard=false
+PYTHONPATH="$(pwd)/tests/python" ray start --head --port=6379 --num-cpus=16 --include-dashboard=false
 
 RAY_ADDRESS=127.0.0.1:6379 RAY_NODE_IP=127.0.0.1 cargo run --release --example raybench
 RAY_ADDRESS=127.0.0.1:6379 RAY_NODE_IP=127.0.0.1 python3 tests/python/pybench.py
@@ -512,6 +537,8 @@ fn main() {
 | `xlang_complex` | 跨语言复杂类型（11 项测试） |
 | `actor_e2e` | Rust actor 端到端测试（`#[actor]` 宏） |
 | `raybench` | SDK 调度开销与任务函数体基准测试（配对 `tests/python/pybench.py`） |
+
+`crates/rayrust/examples/` 下其余 `*_test` 二进制为独立的集成与回归测试驱动（其中多项接受 `local` 或 `cluster` 等模式参数，详见各文件头注释及 `.github/workflows/ci.yml`），与 `crates/rayrust/tests/` 下的集成测试及单元测试共同组成测试集（通过 `cargo test` 与 `cargo test --doc` 运行）。跨语言示例与测试从 `tests/python/rayrust_test.py` 加载 Python 辅助函数与 Actor（需配置 `PYTHONPATH="$(pwd)/tests/python"`）。
 
 ## 持续集成
 
