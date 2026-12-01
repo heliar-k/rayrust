@@ -170,11 +170,18 @@ typedef struct {
 /// A local-mode shutdown that is still running reports -1 with
 /// `a ray_shutdown is still in progress` in ray_last_error_bytes(), and
 /// leaves the runtime and the bookkeeping of the running shutdown untouched.
-/// A call while Ray is already initialized is a no-op that keeps the pending
-/// local-mode task list: the runtime does not change, so the tasks still have to
-/// be waited for on shutdown. The address checks still run first, so a malformed
-/// address returns -1 there even though `ray::Init` itself does nothing at that
-/// point (cpp/src/ray/api.cc:25-31).
+/// Inside a Ray worker process (`ray_runtime_is_borrowed() != 0`), `ray_init`
+/// refuses initialization and returns -1 with `RAY_ERROR_KIND_RUNTIME`, because
+/// the runtime is owned by `default_worker`.
+/// A call while Ray is already initialized is a no-op returning 0 that keeps
+/// the pending local-mode task list: the runtime does not change, so the tasks
+/// still have to be waited for on shutdown — except when a previous
+/// `ray_shutdown` failed to complete `ray::Shutdown()` cleanly and left
+/// `ray_is_initialized()` true while the shutdown flag is still set, in which
+/// case `ray_init` returns -1 with `RAY_ERROR_KIND_RUNTIME` instead of
+/// reopening access to a partially torn-down runtime. The address checks still
+/// run first, so a malformed address returns -1 there even though `ray::Init`
+/// itself does nothing at that point (cpp/src/ray/api.cc:25-31).
 /// Version handshake: after parameter validation and before any SDK call,
 /// `ray_init` checks that the loaded `libray_api.so` `kRayVersion` matches the
 /// build-time `RAYRUST_BUILD_RAY_VERSION` (in both local and cluster modes). In
@@ -598,8 +605,8 @@ ray_bytes_t ray_task_call_python_with_options(const char *module_name,
 ///     "name": "my_actor",              // named actor
 ///     "ray_namespace": "my_ns",        // namespace for named actor lookup
 ///     "resources": {"CPU":1,"GPU":1},  // resource requirements
-///     "max_restarts": 3,               // restart on failure (default 0)
-///     "max_concurrency": 10,           // max concurrent method calls (default 1)
+///     "max_restarts": 3,               // restart on failure (default 0; >= -1, -1 = unlimited)
+///     "max_concurrency": 10,           // max concurrent method calls (default 1; >= 1)
 ///     "runtime_env": "{\"env_vars\":{\"FOO\":\"bar\"}}",  // runtime env document
 ///     "placement_group_id": "a1b2c3...", // hex-encoded binary placement group ID
 ///     "bundle_index": 0                // bundle index within the placement group
@@ -640,6 +647,9 @@ ray_bytes_t ray_task_call_python_with_options(const char *module_name,
 /// (`src/ray/core_worker/core_worker.cc:1792-1796`), which terminates the driver.
 /// An absent key means no runtime env, and so does a `NULL` or empty
 /// `options_json`.
+/// `max_restarts` must be >= -1 (-1 means unlimited restarts) and
+/// `max_concurrency` must be >= 1; values outside those ranges return an error
+/// with `RAY_ERROR_KIND_GENERIC` before entering the SDK.
 /// The placement group fields are validated before they reach the SDK: a
 /// `placement_group_id` that is empty, not hex, or not exactly 18 bytes, a
 /// `bundle_index` outside -1 .. 2147483647 (including values that do not fit in
@@ -1404,6 +1414,10 @@ typedef ray_callback_result_t (*ray_member_callback_t)(uint64_t actor_ptr,
 /// string. `callback` must be non-NULL. Both requirements are enforced the same
 /// way as in `ray_register_function`: a violation records a registration error
 /// through the deferred channel and registers nothing.
+/// Writes to the SDK `FunctionManager` member map are serialized by an internal
+/// mutex; re-registering the same `func_name` updates the Rust callback table
+/// and keeps the existing `FunctionManager` entry (which looks up the Rust
+/// callback table by name on each invocation).
 void ray_register_member_function(const char *func_name, ray_member_callback_t callback);
 
 // ─── Memory Management ────────────────────────────────────────
