@@ -387,6 +387,39 @@ static LIVE: Mutex<LiveRuntime> = Mutex::new(LiveRuntime::Empty);
 /// 登记表清空时唤醒正在等它的 `connect`。
 static LIVE_CHANGED: Condvar = Condvar::new();
 
+/// 在持有 `LIVE` 锁的情况下检查运行时未初始化并向 C++ FunctionManager 注册成员函数。
+///
+/// 持有 `LIVE` 锁消除与 `Ray::connect` / `Ray::local` 处于 `Initializing` 状态时的
+/// TOCTOU 窗口；C 侧 `ray_register_member_function` 只操作内部注册表互斥锁，不会回调
+/// Rust 或重入 `LIVE`。
+pub(crate) fn register_member_function_locked(
+    name_c: &std::ffi::CString,
+    callback: extern "C" fn(
+        u64,
+        *const rayrust_sys::RayBytes,
+        usize,
+    ) -> rayrust_sys::RayCallbackResult,
+) -> Result<(), RayError> {
+    let live = LIVE.lock().expect("live runtime registry poisoned");
+    if !matches!(*live, LiveRuntime::Empty)
+        || shutting_down()
+        || is_initialized()
+        || runtime_is_borrowed()
+    {
+        return Err(RayError::Runtime(
+            "register_member_function must be called before Ray is initialized:              Ray's FunctionManager member map is read without locking by worker threads"
+                .to_string(),
+        ));
+    }
+    // SAFETY: `name_c` 是一个存活的 `CString`，调用期间不会被释放；C 侧把
+    // `func_name` 复制成自有的 `std::string`（ray_c.cc 的 `std::string name(func_name)`），
+    // 调用返回后不再持有这个指针。`callback` 是 `'static` 的函数指针，C 侧按值保存。
+    unsafe {
+        rayrust_sys::ray_register_member_function(name_c.as_ptr(), callback);
+    }
+    Ok(())
+}
+
 /// 最后一个句柄正在关闭。`Drop` 在碰 `LIVE` 之前置位，在 `shutdown()` 返回并重新
 /// 拿到 `LIVE` 之后复位。`connect` 看到它就直接返回错误：关闭期间的排空可能在等
 /// 一个任务，而任务体里可能调用 `Ray::local()`，让任务体去等 `LIVE` 会让两边互等。
@@ -816,7 +849,7 @@ impl Ray {
     /// Returns an untyped [`ObjectRef<()>`]: call [`ObjectRef::cast`] with the
     /// actual return type before calling `get()`, or use [`ObjectRef::get_value`].
     /// Calling `ObjectRef::<()>::get()` on a non-unit result fails with
-    /// [`RayError::Serialization`].
+    /// [`RayError::MsgpackDecode`].
     pub fn task_call(
         &self,
         func_name: &str,

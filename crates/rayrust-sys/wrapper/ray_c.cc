@@ -876,6 +876,8 @@ static void open_runtime_gate(void);
 
 namespace {
 
+std::atomic<bool> &runtime_closing();
+
 /// 本地模式提交过的任务结果 id。线程池在 `~LocalModeTaskSubmitter` 里 join，而
 /// `object_store_` 先于 `task_submitter_` 析构（cpp/src/ray/runtime/abstract_ray_runtime.h:122-124），
 /// 在途任务会往已释放的 store 写结果。`ray_shutdown` 因此要等这些 id 全部就绪。
@@ -908,7 +910,7 @@ struct LocalActorTicket {
 
     explicit LocalActorTicket(ray::internal::RayRuntime *runtime) {
         std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
-        if (local_tasks().shutting_down || !ray::IsInitialized() ||
+        if (runtime_closing() || local_tasks().shutting_down || !ray::IsInitialized() ||
             process_runtime().get() != runtime) {
             return;
         }
@@ -1195,6 +1197,16 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
         // 上游 `ray::Init` 在已经初始化时什么都不做（raysrc/cpp/src/ray/api.cc:25-31）：
         // 运行时没有换，登记必须保留，否则在途任务不会被排空。
         const bool already_initialized = ray::IsInitialized();
+        // 前一次 `ray_shutdown` 若在 `ray::Shutdown()` 抛异常导致 `ray::IsInitialized()`
+        // 仍为真，关闭闸门保持关闭，绝不能跳过 `ray::Init` 重新打开闸门放行调用访问
+        // 已部分销毁的运行时。
+        if (already_initialized && runtime_closing()) {
+            set_last_error_kind(
+                "previous ray_shutdown did not complete cleanly; refusing to reopen the "
+                "runtime gate",
+                RAY_ERROR_KIND_RUNTIME);
+            return -1;
+        }
         if (!local) {
             std::string cluster_err;
             if (!already_initialized && has_bootstrap_address) {
@@ -1493,9 +1505,9 @@ ray_bytes_t submit_task_and_record(
         // 关闭已经开始；或者调用方取到 `runtime` 之后已经发生了关闭（关闭已结束，
         // 或关闭之后又建了另一个运行时）。两种情况都不能再用这条运行时：它的线程池
         // 已经 join 过，再投递任务会让进程在退出析构时崩溃。
-        if (local_tasks().shutting_down || !ray::IsInitialized() ||
+        if (runtime_closing() || local_tasks().shutting_down || !ray::IsInitialized() ||
             process_runtime().get() != &runtime) {
-            set_last_error("Ray runtime is shutting down; refusing new local-mode task");
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
             return ray_bytes_t{nullptr, 0};
         }
         auto &ids = local_tasks().ids;
@@ -1752,10 +1764,8 @@ ray_bytes_t ray_put_xlang(const char *data, size_t len) {
             throw ray::internal::RayException("Put object error: " + status.ToString());
         }
         return dup_bytes(object_id.Binary());
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return ray_bytes_t{nullptr, 0};
-    }
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 /// 将 `RayRuntime::Get` 返回的非空 `msgpack::sbuffer` 底层字节缓冲区移交给 `out`。
@@ -1817,10 +1827,8 @@ ray_bytes_t ray_get(const char *id_data, size_t id_len, int timeout_ms) {
             return ray_bytes_t{nullptr, 0};
         }
         return out;
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return ray_bytes_t{nullptr, 0};
-    }
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 // ─── Reference Counting ──────────────────────────────────────
@@ -1920,10 +1928,8 @@ bool *ray_wait(const ray_bytes_t *ids, size_t count, size_t num_objects, int tim
             out[i] = i < results.size() && results[i];
         }
         return out;
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return nullptr;
-    }
+    } RAY_CATCH
+    return nullptr;
 }
 
 // ─── Task ─────────────────────────────────────────────────────
@@ -2391,8 +2397,7 @@ ray_bytes_t ray_actor_create_with_options(const char *func_name,
             // 避免持有 `local_tasks().mutex` 时与构造体或池线程的任务提交互等。
             LocalActorTicket local_ticket(runtime.get());
             if (!local_ticket.entered) {
-                set_last_error(
-                    "Ray runtime is shutting down; refusing new local-mode actor creation");
+                set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
                 return ray_bytes_t{nullptr, 0};
             }
             id = runtime->CreateActor(holder, task_args, options);
@@ -2567,8 +2572,7 @@ ray_bytes_t ray_actor_call(const char *actor_id_data, size_t actor_id_len,
             // 同时保证 `ray_shutdown` 等待本次调用退出后再拆卸运行时。
             LocalActorTicket local_ticket(runtime.get());
             if (!local_ticket.entered) {
-                set_last_error(
-                    "Ray runtime is shutting down; refusing new local-mode actor call");
+                set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
                 return ray_bytes_t{nullptr, 0};
             }
             id = runtime->CallActor(holder, actor_id, task_args, options);
@@ -2671,10 +2675,8 @@ ray_bytes_t ray_actor_call_python(const char *actor_id_data, size_t actor_id_len
         options.bundle_index = -1;
         std::string id = runtime->CallActor(holder, actor_id, task_args, options);
         return dup_bytes(id);
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return ray_bytes_t{nullptr, 0};
-    }
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 void ray_actor_kill(const char *actor_id_data, size_t actor_id_len, bool no_restart) {
@@ -2710,9 +2712,7 @@ void ray_actor_kill(const char *actor_id_data, size_t actor_id_len, bool no_rest
             return;
         }
         runtime->KillActor(actor_id, no_restart);
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-    }
+    } RAY_CATCH
 }
 
 ray_bytes_t ray_actor_handle_serialize(const char *actor_id_data, size_t actor_id_len) {
@@ -3669,10 +3669,8 @@ ray_bytes_t ray_get_actor(const char *name, const char *ray_namespace,
         out_meta->language = fields.actor_language;
         out_meta->creation_descriptor = fields.creation_descriptor;
         return dup_bytes(actor_id);
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return ray_bytes_t{nullptr, 0};
-    }
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 int ray_cancel(const char *id_data, size_t id_len, bool force_kill, bool recursive) {
@@ -3734,10 +3732,8 @@ int ray_cancel(const char *id_data, size_t id_len, bool force_kill, bool recursi
             return -1;
         }
         return 0;
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return -1;
-    }
+    } RAY_CATCH
+    return -1;
 }
 
 /// 单调毫秒时钟，用于计算多元素批次里每个就绪元素的剩余期限。

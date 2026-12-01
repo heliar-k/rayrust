@@ -204,11 +204,11 @@ pub use serialize::{
 /// 这里，它直接调 [`sys::ray_register_member_function`]（`to_cstring` + `expect`），
 /// 所以两者的 NUL 字节处理与错误信息不同。
 ///
-/// 必须在 `Ray::connect` 之前、或第一次 actor 调用之前调用。
+/// 必须在 `Ray::connect` 或 `Ray::local` 之前调用。
 ///
-/// 注册写入的 Rust 回调表和 FunctionManager 成员表在 C 侧都有互斥锁保护，但
-/// worker 线程读取 FunctionManager 成员表时不持锁；因此运行时已经初始化（或处于
-/// worker 进程）后再调用会返回 [`RayError::Runtime`]，不会构成数据竞争。
+/// 注册时持有运行时状态锁，与 `Ray::connect` / `Ray::local` 的初始化阶段互斥，
+/// 并在运行时已经初始化、正在初始化、正在关闭或处于 worker 进程时返回
+/// [`RayError::Runtime`]，避免与 worker 线程无锁读取 FunctionManager 成员表并发。
 ///
 /// # Errors
 ///
@@ -230,20 +230,7 @@ pub fn register_member_function(
         ));
     }
     let name_c = rayrust_sys::to_cstring(func_name)?;
-    if crate::runtime::is_initialized() || crate::runtime::runtime_is_borrowed() {
-        return Err(RayError::Runtime(
-            "register_member_function must be called before Ray is initialized: \
-             Ray's FunctionManager member map is read without locking by worker threads"
-                .to_string(),
-        ));
-    }
-    // SAFETY: `name_c` 是一个存活的 `CString`，调用期间不会被释放；C 侧把
-    // `func_name` 复制成自有的 `std::string`（ray_c.cc 的 `std::string name(func_name)`），
-    // 调用返回后不再持有这个指针。`callback` 是 `'static` 的函数指针，C 侧按值保存。
-    unsafe {
-        rayrust_sys::ray_register_member_function(name_c.as_ptr(), callback);
-    }
-    Ok(())
+    crate::runtime::register_member_function_locked(&name_c, callback)
 }
 
 /// Convenience module for common imports.
