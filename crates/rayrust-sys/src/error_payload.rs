@@ -117,11 +117,9 @@ fn expected_wire_type(field_number: u64) -> Option<u8> {
     match field_number {
         1 => Some(0),  // RayException.language
         2 => Some(2),  // RayException.serialized_exception / RayErrorInfo.actor_died_error
-        3 => Some(2), // RayException.formatted_exception_string / RayErrorInfo.runtime_env_setup_failed_error
-        4 => Some(2), // RayErrorInfo.actor_unavailable_error
-        5 => Some(2), // RayErrorInfo.error_message
-        6 => Some(2), // RayErrorInfo.error_metadata（map<string, bytes>，真实错误路径会填；
-        //               只跳过，不作为文本候选）
+        3 => Some(2),  // RayException.formatted_exception_string / RayErrorInfo.runtime_env_setup_failed_error
+        4 => Some(2),  // RayErrorInfo.actor_unavailable_error
+        5 => Some(2),  // RayErrorInfo.error_message
         11 => Some(0), // RayErrorInfo.error_type
         _ => None,
     }
@@ -569,5 +567,12 @@ mod tests {
         push_varint(&mut pb, 7);
         let no_field5 = wrap_bin16_with_9byte_header(&pb, [0u8; 6]);
         assert_eq!(extract(&no_field5), None);
+
+        // 字段 6 不存在于受支持版本的 RayErrorInfo，带字段 6 的帧应当被拒绝。
+        let mut with_field6 = Vec::new();
+        push_len_delimited(&mut with_field6, 5, b"some error text");
+        push_len_delimited(&mut with_field6, 6, b"unexpected");
+        let unknown_field6 = wrap_bin16_with_9byte_header(&with_field6, [0u8; 6]);
+        assert_eq!(extract(&unknown_field6), None);
     }
 }

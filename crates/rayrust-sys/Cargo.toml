@@ -14,7 +14,6 @@ include = [
     "wrapper/",
     "build.rs",
     "Cargo.toml",
-    "LICENSE",
 ]
 
 [build-dependencies]

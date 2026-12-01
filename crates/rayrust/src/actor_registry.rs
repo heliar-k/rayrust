@@ -151,6 +151,18 @@ pub(crate) fn record_codes(actor_id: &[u8], language: i32, creation_descriptor: 
     record_codes_with_epoch(actor_id, language, creation_descriptor, None)
 }
 
+/// 判断给定 `epoch` 是否对应当前活跃运行时（包含由外部 `default_worker` 借用的工人进程运行时）。
+fn epoch_is_live(epoch: u64) -> bool {
+    let live = crate::object_ref::live_epoch();
+    if epoch != 0 && epoch == live {
+        return true;
+    }
+    epoch == 0
+        && live == 0
+        && !crate::runtime::shutting_down()
+        && crate::runtime::runtime_is_borrowed()
+}
+
 /// [`record_codes`] 带创建时代次的版本：创建型入口（`actor_create`、`deserialize`）
 /// 在调 FFI 之前就知道当前代次，传进来可以拒掉「旧代次的结果登记进新代次」这一段
 /// 窗口（代次在 FFI 调用期间被关闭并重连时，两个时刻读到的代次都是新的，但结果
@@ -174,24 +186,20 @@ pub(crate) fn record_codes_with_epoch(
         .try_into()
         .expect("the length was checked to be ACTOR_ID_LEN");
     // 代次校验：FFI 调用返回与本次登记之间的窗口里，`Drop for RayInner` 可能已经
-    // 跑完 `clear()`（登记表此刻为空）。没有这一步的话，晚到的插入会存活到下一个
-    // 运行时，`check_registered_actor` 放它过去，新 core worker 的
-    // `ActorManager::GetActorHandle` 的 RAY_CHECK 就终止进程。
-    // 0 是「没有活着的运行时」（`retract_live_epoch` 之后），此时拒掉。
-    // 调用方把创建时的代次一并传入：只靠登记时刻读到的代次，关闭后重连的场景
-    // （新代次已发布）会被误当成当前登记；拿着旧代次的 FFI 结果属于旧运行时。
+    // 跑完 `clear()`（登记表此刻为空）。工人进程不经过 `Ray::connect`，`live_epoch()`
+    // 恒为 0，由 `runtime_is_borrowed()` 区分并放行登记。
     let epoch = match creation_epoch {
         Some(e) => e,
         None => crate::object_ref::live_epoch(),
     };
-    if epoch == 0 || epoch != crate::object_ref::live_epoch() {
+    if !epoch_is_live(epoch) {
         return;
     }
     let mut map = ACTOR_REGISTRATIONS
         .lock()
         .expect("actor registry poisoned");
     // 持锁之后代次又被撤回（关闭清空就在这把锁的持有者手里）时，也不能插入。
-    if crate::object_ref::live_epoch() != epoch {
+    if !epoch_is_live(epoch) {
         return;
     }
     map.entry(key)

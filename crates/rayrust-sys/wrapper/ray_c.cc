@@ -101,6 +101,8 @@ static void set_last_error_exception(const std::exception &e) {
 #define RAY_CATCH \
     catch (const std::exception &e) { \
         set_last_error_exception(e); \
+    } catch (...) { \
+        set_last_error("unknown C++ exception"); \
     }
 
 // ─── Function Registration ────────────────────────────────────
@@ -218,41 +220,56 @@ static msgpack::sbuffer invoke_rust_function(const std::string &func_name,
     return unwrap_callback_result(result);
 }
 
+/// 串行化对 SDK `FunctionManager` 函数表与成员表的写入。
+static std::mutex &function_manager_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 void ray_register_function(const char *func_name, ray_func_callback_t callback) {
-    // 登记阶段就把空名字与空回调送到延迟的登记错误通道（`ray_init` 经由
-    // `get_registration_error` 读出来）：空回调卡进函数表后，第一个用这个名字提交的
-    // 任务会在 worker 线程上调用空函数指针，出错位置离登记处很远。
-    if (!func_name || func_name[0] == '\0') {
-        rayrust_abi::record_registration_error(
-            "ray_register_function: func_name is null or empty; nothing was "
-            "registered");
-        return;
-    }
-    if (!callback) {
-        rayrust_abi::record_registration_error(
-            std::string("ray_register_function: callback is null for \"") + func_name +
-            "\"; nothing was registered");
-        return;
-    }
-    std::string name(func_name);
-    {
-        std::lock_guard<std::mutex> lock(rust_functions_mutex());
-        get_rust_functions()[name] = callback;
-    }
+    try {
+        // 登记阶段就把空名字与空回调送到延迟的登记错误通道（`ray_init` 经由
+        // `get_registration_error` 读出来）：空回调卡进函数表后，第一个用这个名字提交的
+        // 任务会在 worker 线程上调用空函数指针，出错位置离登记处很远。
+        if (!func_name || func_name[0] == '\0') {
+            rayrust_abi::record_registration_error(
+                "ray_register_function: func_name is null or empty; nothing was "
+                "registered");
+            return;
+        }
+        if (!callback) {
+            rayrust_abi::record_registration_error(
+                std::string("ray_register_function: callback is null for \"") + func_name +
+                "\"; nothing was registered");
+            return;
+        }
+        std::string name(func_name);
+        {
+            std::lock_guard<std::mutex> lock(rust_functions_mutex());
+            get_rust_functions()[name] = callback;
+        }
 
-    std::string sym_err;
-    auto get_fm = rayrust_abi::resolve_get_function_manager(sym_err);
-    if (get_fm == nullptr) {
-        rayrust_abi::record_registration_error(sym_err);
-        return;
-    }
-    auto &fm = get_fm();
-    auto [map_ref, _] = fm.GetRemoteFunctions();
-    auto &map = const_cast<ray::internal::RemoteFunctionMap_t &>(map_ref);
+        std::string sym_err;
+        auto get_fm = rayrust_abi::resolve_get_function_manager(sym_err);
+        if (get_fm == nullptr) {
+            rayrust_abi::record_registration_error(sym_err);
+            return;
+        }
+        std::lock_guard<std::mutex> fm_lock(function_manager_mutex());
+        auto &fm = get_fm();
+        auto [map_ref, _] = fm.GetRemoteFunctions();
+        auto &map = const_cast<ray::internal::RemoteFunctionMap_t &>(map_ref);
 
-    map.emplace(name, [name](const ray::internal::ArgsBufferList &args) -> msgpack::sbuffer {
-        return invoke_rust_function(name, args);
-    });
+        map.emplace(name, [name](const ray::internal::ArgsBufferList &args) -> msgpack::sbuffer {
+            return invoke_rust_function(name, args);
+        });
+    } catch (const std::exception &e) {
+        rayrust_abi::record_registration_error(
+            std::string("ray_register_function threw: ") + e.what());
+    } catch (...) {
+        rayrust_abi::record_registration_error(
+            "ray_register_function threw an unknown C++ exception");
+    }
 }
 
 // ─── Actor Member Function Registration ───────────────────────
@@ -307,55 +324,59 @@ static msgpack::sbuffer invoke_rust_member_function(
 }
 
 void ray_register_member_function(const char *func_name, ray_member_callback_t callback) {
-    if (!func_name || func_name[0] == '\0') {
+    try {
+        if (!func_name || func_name[0] == '\0') {
+            rayrust_abi::record_registration_error(
+                "ray_register_member_function: func_name is null or empty; nothing was "
+                "registered");
+            return;
+        }
+        if (!callback) {
+            rayrust_abi::record_registration_error(
+                std::string("ray_register_member_function: callback is null for \"") +
+                func_name + "\"; nothing was registered");
+            return;
+        }
+        std::string name(func_name);
+        {
+            std::lock_guard<std::mutex> lock(rust_member_functions_mutex());
+            get_rust_member_functions()[name] = callback;
+        }
+
+        std::string sym_err;
+        auto get_fm = rayrust_abi::resolve_get_function_manager(sym_err);
+        if (get_fm == nullptr) {
+            rayrust_abi::record_registration_error(sym_err);
+            return;
+        }
+        std::lock_guard<std::mutex> fm_lock(function_manager_mutex());
+        auto &fm = get_fm();
+        auto [_, mem_map_ref] = fm.GetRemoteFunctions();
+        auto &mem_map = const_cast<ray::internal::RemoteMemberFunctionMap_t &>(mem_map_ref);
+
+        auto [it, inserted] = mem_map.emplace(
+            name,
+            [name](msgpack::sbuffer *actor_ptr,
+                   const ray::internal::ArgsBufferList &args) -> msgpack::sbuffer {
+                return invoke_rust_member_function(name, actor_ptr, args);
+            });
+
+        // Verify registration
+        auto *verify = fm.GetMemberFunction(name);
+        if (!verify) {
+            std::fprintf(
+                stderr,
+                "[rayrust] register_member_fn: GetMemberFunction('%s') returned null (%s, map_size=%zu)\n",
+                name.c_str(),
+                inserted ? "inserted" : "existing",
+                mem_map.size());
+        }
+    } catch (const std::exception &e) {
         rayrust_abi::record_registration_error(
-            "ray_register_member_function: func_name is null or empty; nothing was "
-            "registered");
-        return;
-    }
-    if (!callback) {
+            std::string("ray_register_member_function threw: ") + e.what());
+    } catch (...) {
         rayrust_abi::record_registration_error(
-            std::string("ray_register_member_function: callback is null for \"") +
-            func_name + "\"; nothing was registered");
-        return;
-    }
-    std::string name(func_name);
-    {
-        std::lock_guard<std::mutex> lock(rust_member_functions_mutex());
-        get_rust_member_functions()[name] = callback;
-    }
-
-    std::string sym_err;
-    auto get_fm = rayrust_abi::resolve_get_function_manager(sym_err);
-    if (get_fm == nullptr) {
-        rayrust_abi::record_registration_error(sym_err);
-        return;
-    }
-    auto &fm = get_fm();
-    auto [_, mem_map_ref] = fm.GetRemoteFunctions();
-    auto &mem_map = const_cast<ray::internal::RemoteMemberFunctionMap_t &>(mem_map_ref);
-
-    auto [it, inserted] = mem_map.emplace(name,
-        [name](msgpack::sbuffer *actor_ptr,
-               const ray::internal::ArgsBufferList &args) -> msgpack::sbuffer {
-            return invoke_rust_member_function(name, actor_ptr, args);
-        });
-
-    if (!inserted) {
-        mem_map[name] = [name](msgpack::sbuffer *actor_ptr,
-               const ray::internal::ArgsBufferList &args) -> msgpack::sbuffer {
-            return invoke_rust_member_function(name, actor_ptr, args);
-        };
-    }
-
-    // Verify registration
-    auto *verify = fm.GetMemberFunction(name);
-    if (!verify) {
-        std::fprintf(stderr,
-                     "[rayrust] register_member_fn: GetMemberFunction('%s') returned null (%s, map_size=%zu)\n",
-                     name.c_str(),
-                     inserted ? "inserted" : "overwritten",
-                     mem_map.size());
+            "ray_register_member_function threw an unknown C++ exception");
     }
 }
 
@@ -608,7 +629,8 @@ static int parse_bundle_index(const nlohmann::json &j) {
 /// 会读它。JSON 里没有这个键时就保持 -1。
 static std::shared_ptr<ray::internal::RayRuntime> process_runtime();
 
-static void parse_placement_group_fields(const nlohmann::json &j,
+static void parse_placement_group_fields(ray::internal::RayRuntime *runtime,
+                                         const nlohmann::json &j,
                                          ray::PlacementGroup &group,
                                          int &bundle_index) {
     const bool has_group = j.contains("placement_group_id");
@@ -644,10 +666,7 @@ static void parse_placement_group_fields(const nlohmann::json &j,
             std::to_string(kPlacementGroupIdLength) + " bytes, got " +
             std::to_string(pg_id.size()));
     }
-    auto runtime = process_runtime();
     if (!runtime) {
-        // 现有调用点都先判过 runtime，这条分支走不到；留着是给以后新增的调用点
-        // 兜底，避免它拿着空 runtime 进 GetPlacementGroupById。
         throw std::runtime_error("Ray runtime is not initialized");
     }
     if (runtime->IsLocalMode()) {
@@ -692,7 +711,8 @@ static void apply_runtime_env(const nlohmann::json &j, std::string &out) {
 
 /// 解析 options JSON 并填充 ActorCreationOptions。`options_json` 可以为 NULL 或
 /// 空串（全部取默认值）。
-static void parse_actor_options(const char *options_json,
+static void parse_actor_options(ray::internal::RayRuntime *runtime,
+                                const char *options_json,
                                 ray::internal::ActorCreationOptions &options) {
     if (!options_json || options_json[0] == '\0') return;
     auto j = nlohmann::json::parse(options_json);
@@ -725,13 +745,23 @@ static void parse_actor_options(const char *options_json,
         }
     }
     if (j.contains("max_restarts")) {
-        options.max_restarts = parse_json_int(j["max_restarts"], "max_restarts");
+        int val = parse_json_int(j["max_restarts"], "max_restarts");
+        if (val < -1) {
+            throw std::runtime_error(
+                "max_restarts must be -1 (unlimited) or non-negative, got " +
+                std::to_string(val));
+        }
+        options.max_restarts = val;
     }
     if (j.contains("max_concurrency")) {
-        options.max_concurrency =
-            parse_json_int(j["max_concurrency"], "max_concurrency");
+        int val = parse_json_int(j["max_concurrency"], "max_concurrency");
+        if (val <= 0) {
+            throw std::runtime_error(
+                "max_concurrency must be at least 1, got " + std::to_string(val));
+        }
+        options.max_concurrency = val;
     }
-    parse_placement_group_fields(j, options.group, options.bundle_index);
+    parse_placement_group_fields(runtime, j, options.group, options.bundle_index);
     apply_runtime_env(j, options.serialized_runtime_env_info);
 }
 
@@ -741,7 +771,8 @@ static void parse_actor_options(const char *options_json,
 /// The placement group fields go through `parse_placement_group_fields` and the
 /// runtime env through `apply_runtime_env`; both throw instead of letting the SDK
 /// terminate the driver or run the task somewhere the caller did not ask for.
-static void parse_call_options(const char *options_json,
+static void parse_call_options(ray::internal::RayRuntime *runtime,
+                               const char *options_json,
                                ray::internal::CallOptions &options) {
     if (!options_json || options_json[0] == '\0') return;
     auto j = nlohmann::json::parse(options_json);
@@ -760,7 +791,7 @@ static void parse_call_options(const char *options_json,
             options.resources[it.key()] = it.value().get<double>();
         }
     }
-    parse_placement_group_fields(j, options.group, options.bundle_index);
+    parse_placement_group_fields(runtime, j, options.group, options.bundle_index);
     apply_runtime_env(j, options.serialized_runtime_env_info);
 }
 
@@ -849,14 +880,15 @@ namespace {
 /// `object_store_` 先于 `task_submitter_` 析构（cpp/src/ray/runtime/abstract_ray_runtime.h:122-124），
 /// 在途任务会往已释放的 store 写结果。`ray_shutdown` 因此要等这些 id 全部就绪。
 struct LocalTaskBookkeeping {
-    /// 递归锁：本地模式的 actor 方法/构造在调用线程里同步执行，方法体里再进 FFI
-    /// （提交任务、调另一个 actor、关运行时）会重进这把锁；非递归锁的二次上锁
-    /// 是未定义行为（glibc 直接挂住）。跨线程的互斥语义不变：`ray_shutdown` 的
-    /// 快照/拆卸仍与其他线程的提交互斥。
+    /// 递归锁：保护本地任务登记集合、`in_flight_actors` 计数与关闭状态切换。
     std::recursive_mutex mutex;
+    /// 在途本地同步 actor 调用归零时唤醒 `ray_shutdown`。
+    std::condition_variable_any actors_drained;
     std::vector<std::string> ids;
-    /// 关闭已经开始，从取快照一直到 `ray::Shutdown()` 返回：拒绝新的本地任务提交，
-    /// 拒绝排空期间的 `ray_init`，拒绝第二个并发的 `ray_shutdown`。
+    /// 当前正在锁外同步执行的本地模式 `CreateActor` / `CallActor` 数量。
+    size_t in_flight_actors = 0;
+    /// 关闭已经开始，从取快照一直到 `ray::Shutdown()` 返回：拒绝新的本地任务提交、
+    /// 本地 actor 创建与调用、排空期间的 `ray_init` 及并发的 `ray_shutdown`。
     bool shutting_down = false;
 };
 
@@ -864,6 +896,38 @@ LocalTaskBookkeeping &local_tasks() {
     static LocalTaskBookkeeping bookkeeping;
     return bookkeeping;
 }
+
+/// 本地模式同步 actor 创建/调用的在途凭证。
+///
+/// 构造时短暂持锁校验关闭状态并递增 `in_flight_actors`，随后立即释放
+/// `local_tasks().mutex`，让 actor 构造体与方法体在锁外执行，从而允许其内部
+/// 或线程池中的并发本地任务获取该锁。析构时递减计数，归零时唤醒等待拆卸的
+/// `ray_shutdown`。
+struct LocalActorTicket {
+    bool entered = false;
+
+    explicit LocalActorTicket(ray::internal::RayRuntime *runtime) {
+        std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
+        if (local_tasks().shutting_down || !ray::IsInitialized() ||
+            process_runtime().get() != runtime) {
+            return;
+        }
+        ++local_tasks().in_flight_actors;
+        entered = true;
+    }
+
+    ~LocalActorTicket() {
+        if (!entered) return;
+        std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
+        --local_tasks().in_flight_actors;
+        if (local_tasks().in_flight_actors == 0) {
+            local_tasks().actors_drained.notify_all();
+        }
+    }
+
+    LocalActorTicket(const LocalActorTicket &) = delete;
+    LocalActorTicket &operator=(const LocalActorTicket &) = delete;
+};
 
 /// id 列表的裁剪阈值：长跑的本地驱动每提交一个任务就增加 28 字节，达到这个大小时先丢掉已就绪的。
 constexpr size_t kLocalTaskPruneThreshold = 1024;
@@ -1121,6 +1185,13 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
             set_last_error("a ray_shutdown is still in progress");
             return -1;
         }
+        if (ray_runtime_is_borrowed() != 0) {
+            set_last_error_kind(
+                "cannot initialize a Ray driver runtime inside a Ray worker process: "
+                "the runtime is owned by the worker process",
+                RAY_ERROR_KIND_RUNTIME);
+            return -1;
+        }
         // 上游 `ray::Init` 在已经初始化时什么都不做（raysrc/cpp/src/ray/api.cc:25-31）：
         // 运行时没有换，登记必须保留，否则在途任务不会被排空。
         const bool already_initialized = ray::IsInitialized();
@@ -1190,14 +1261,16 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
             init_namespace() = config.ray_namespace;
         }
         return 0;
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return -1;
-    }
+    } RAY_CATCH
+    return -1;
 }
 
 bool ray_is_initialized(void) {
-    return ray::IsInitialized();
+    try {
+        return ray::IsInitialized();
+    } catch (...) {
+        return false;
+    }
 }
 
 /// 运行时关闭闸门。
@@ -1320,54 +1393,67 @@ static std::shared_ptr<ray::internal::RayRuntime> process_runtime() {
 /// `ray_init` 的原始 C 驱动）不满足，因为 `ray::Init` 填的就是本 .so 的 holder。
 /// 只给 Rust 侧的代次检查（`object_ref::check_epoch`）用。
 int ray_runtime_is_borrowed(void) {
-    return ray::internal::GetRayRuntime() == nullptr &&
-                   borrowed_abstract_runtime() != nullptr
-               ? 1
-               : 0;
+    try {
+        return ray::internal::GetRayRuntime() == nullptr &&
+                       borrowed_abstract_runtime() != nullptr
+                   ? 1
+                   : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 ray_bytes_t ray_build_sdk_version(void) {
     ray_clear_error();
-    ray_bytes_t out = dup_bytes(std::string(RAYRUST_BUILD_RAY_VERSION));
-    if (!out.data) {
-        set_last_error("out of memory copying build SDK version");
-    }
-    return out;
+    try {
+        ray_bytes_t out = dup_bytes(std::string(RAYRUST_BUILD_RAY_VERSION));
+        if (!out.data) {
+            set_last_error("out of memory copying build SDK version");
+        }
+        return out;
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 ray_bytes_t ray_loaded_sdk_version(void) {
     ray_clear_error();
-    const auto &state = rayrust_abi::loaded_sdk_version_state();
-    if (state.loaded_version.empty()) {
-        set_last_error(state.parse_error.empty()
-                           ? "failed to extract kRayVersion from loaded libray_api.so"
-                           : state.parse_error.c_str());
-        return ray_bytes_t{nullptr, 0};
-    }
-    ray_bytes_t out = dup_bytes(state.loaded_version);
-    if (!out.data) {
-        set_last_error("out of memory copying loaded SDK version");
-    }
-    return out;
+    try {
+        const auto &state = rayrust_abi::loaded_sdk_version_state();
+        if (state.loaded_version.empty()) {
+            set_last_error(state.parse_error.empty()
+                               ? "failed to extract kRayVersion from loaded libray_api.so"
+                               : state.parse_error.c_str());
+            return ray_bytes_t{nullptr, 0};
+        }
+        ray_bytes_t out = dup_bytes(state.loaded_version);
+        if (!out.data) {
+            set_last_error("out of memory copying loaded SDK version");
+        }
+        return out;
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 int ray_check_private_symbol(const char *mangled_name) {
     ray_clear_error();
-    if (!mangled_name) {
-        set_last_error("mangled_name is null");
-        return -1;
-    }
-    if (mangled_name[0] == '\0') {
-        set_last_error("mangled_name is empty");
-        return -1;
-    }
-    std::string err;
-    const char *human = rayrust_abi::human_name_for_symbol(mangled_name);
-    if (rayrust_abi::resolve_private_symbol(mangled_name, human, err) == nullptr) {
-        set_last_error(err.c_str());
-        return -1;
-    }
-    return 0;
+    try {
+        if (!mangled_name) {
+            set_last_error("mangled_name is null");
+            return -1;
+        }
+        if (mangled_name[0] == '\0') {
+            set_last_error("mangled_name is empty");
+            return -1;
+        }
+        std::string err;
+        const char *human = rayrust_abi::human_name_for_symbol(mangled_name);
+        if (rayrust_abi::resolve_private_symbol(mangled_name, human, err) == nullptr) {
+            set_last_error(err.c_str());
+            return -1;
+        }
+        return 0;
+    } RAY_CATCH
+    return -1;
 }
 
 /// 取这次调用要用的运行时。没有运行时、或运行时正在关闭时返回空，并写好
@@ -1389,23 +1475,13 @@ static std::shared_ptr<ray::internal::RayRuntime> runtime_for_call() {
 namespace {
 
 /// 提交普通任务；本地模式持锁检查关闭标志、按阈值裁剪并记录返回的 object id。
-/// 集群模式直接提交，不加锁、不记录。
+/// 集群模式直接提交，由调用方在解析 options 之前已持有 `RefCountTicket`。
 ray_bytes_t submit_task_and_record(
     ray::internal::RayRuntime &runtime,
     const ray::internal::RemoteFunctionHolder &holder,
     std::vector<ray::internal::TaskArg> &task_args,
     const ray::internal::CallOptions &options) {
     if (!runtime.IsLocalMode()) {
-        // 这类提交是短时操作：计入在途，让 `close_runtime_gate()` 等它退出。否则一个
-        // 已经通过闸门的提交与 `ray_shutdown()` 赛跑，`ray::Shutdown()` 先完成时，
-        // 随后的 `runtime->Call(...)` 会撞进
-        // `CoreWorkerProcess::EnsureInitialized` 的 `QuickExit()/_Exit(1)`——
-        // 那条路径 RAY_CATCH 拦不住。
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
-            return ray_bytes_t{nullptr, 0};
-        }
         std::string id = runtime.Call(holder, task_args, options);
         return dup_bytes(id);
     }
@@ -1437,43 +1513,69 @@ ray_bytes_t submit_task_and_record(
 }  // namespace
 
 void ray_shutdown(void) {
-    std::shared_ptr<ray::internal::RayRuntime> runtime;
-    std::vector<std::string> pending;
-    {
-        std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
-        // 另一个线程已经在关闭：这一次直接返回，由那一次把运行时关掉。
-        if (local_tasks().shutting_down) return;
-        local_tasks().shutting_down = true;
-        // 关闭标志必须在本地任务排空之前置位：排空期间放进来的调用可能活过排空、
-        // 随后撞上 `ray::Shutdown()`。锁的次序固定为 `local_tasks().mutex` ->
-        // `ref_count_gate_mutex()`；`leave_ref_count` 只取后者，不会反过来取前者。
-        close_runtime_gate();
-        pending.swap(local_tasks().ids);
-        // 与快照同一把锁：排空的 id 一定属于这个运行时；这条引用也让它在排空期间活下来。
-        runtime = process_runtime();
-    }
-    if (runtime && runtime->IsLocalMode() && !pending.empty()) {
-        try {
-            runtime->Wait(pending, static_cast<int>(pending.size()), -1);
-        } catch (const std::exception &e) {
-            // `ray_shutdown` 是 extern "C" 且没有错误通道；排空失败时任务可能仍在运行，
-            // 让运行时消失会导致悬垂访问，就地终止并打印原因。
-            fprintf(stderr,
-                    "ray_shutdown: waiting for submitted local-mode tasks failed: %s\n",
-                    e.what());
-            std::abort();
-        } catch (...) {
-            fprintf(stderr,
-                    "ray_shutdown: waiting for submitted local-mode tasks failed: unknown exception\n");
-            std::abort();
+    try {
+        std::shared_ptr<ray::internal::RayRuntime> runtime;
+        std::vector<std::string> pending;
+        {
+            std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
+            // 另一个线程已经在关闭：这一次直接返回，由那一次把运行时关掉。
+            if (local_tasks().shutting_down) return;
+            local_tasks().shutting_down = true;
+            // 关闭标志必须在本地任务排空之前置位：排空期间放进来的调用可能活过排空、
+            // 随后撞上 `ray::Shutdown()`。锁的次序固定为 `local_tasks().mutex` ->
+            // `ref_count_gate_mutex()`；`leave_ref_count` 只取后者，不会反过来取前者。
+            close_runtime_gate();
+            pending.swap(local_tasks().ids);
+            // 与快照同一把锁：排空的 id 一定属于这个运行时；这条引用也让它在排空期间活下来。
+            runtime = process_runtime();
         }
-    }
-    {
-        // 关闭完成之前一直持锁：`ray_init` 也取这把锁，于是「初始化」与「关闭」互斥。
-        std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
-        runtime.reset();
-        ray::Shutdown();
-        local_tasks().shutting_down = false;
+        if (runtime && runtime->IsLocalMode() && !pending.empty()) {
+            try {
+                runtime->Wait(pending, static_cast<int>(pending.size()), -1);
+            } catch (const std::exception &e) {
+                // `ray_shutdown` 是 extern "C" 且没有错误通道；排空失败时任务可能仍在运行，
+                // 让运行时消失会导致悬垂访问，就地终止并打印原因。
+                fprintf(stderr,
+                        "ray_shutdown: waiting for submitted local-mode tasks failed: %s\n",
+                        e.what());
+                std::abort();
+            } catch (...) {
+                fprintf(stderr,
+                        "ray_shutdown: waiting for submitted local-mode tasks failed: unknown exception\n");
+                std::abort();
+            }
+        }
+        {
+            // 关闭完成之前等待所有在途本地同步 actor 创建/调用退出，再执行拆卸；
+            // `ray_init` 也取这把锁，于是初始化与关闭互斥。
+            std::unique_lock<std::recursive_mutex> lock(local_tasks().mutex);
+            local_tasks().actors_drained.wait(
+                lock, [] { return local_tasks().in_flight_actors == 0; });
+            runtime.reset();
+            try {
+                ray::Shutdown();
+            } catch (const std::exception &e) {
+                fprintf(stderr, "ray_shutdown: ray::Shutdown() threw: %s\n", e.what());
+            } catch (...) {
+                fprintf(stderr,
+                        "ray_shutdown: ray::Shutdown() threw an unknown C++ exception\n");
+            }
+            local_tasks().shutting_down = false;
+        }
+    } catch (const std::exception &e) {
+        fprintf(stderr, "ray_shutdown: unexpected exception: %s\n", e.what());
+        try {
+            std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
+            local_tasks().shutting_down = false;
+        } catch (...) {
+        }
+    } catch (...) {
+        fprintf(stderr, "ray_shutdown: unexpected unknown exception\n");
+        try {
+            std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
+            local_tasks().shutting_down = false;
+        } catch (...) {
+        }
     }
 }
 
@@ -1547,10 +1649,8 @@ ray_bytes_t ray_put(const char *data, size_t len) {
 
         std::string id = runtime->Put(buffer);
         return dup_bytes(id);
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return ray_bytes_t{nullptr, 0};
-    }
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 ray_bytes_t ray_put_xlang(const char *data, size_t len) {
@@ -2043,6 +2143,17 @@ ray_bytes_t ray_task_call_with_options(const char *func_name,
         auto runtime = runtime_for_call();
         if (!runtime) return ray_bytes_t{nullptr, 0};
 
+        // 集群模式下在 `parse_call_options`（内含 `GetPlacementGroupById`）之前
+        // 取得在途凭证，覆盖整个 options 解析与提交窗口，防止与 `ray_shutdown` 竞态。
+        std::optional<RefCountTicket> ticket;
+        if (!runtime->IsLocalMode()) {
+            ticket.emplace();
+            if (!ticket->entered) {
+                set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+                return ray_bytes_t{nullptr, 0};
+            }
+        }
+
         auto task_args =
             build_task_args_cpp(runtime.get(), args, arg_count, is_ref, is_ref_count);
 
@@ -2050,7 +2161,7 @@ ray_bytes_t ray_task_call_with_options(const char *func_name,
         // "any bundle" and must be set before parse_call_options may leave it.
         ray::internal::CallOptions options;
         options.bundle_index = -1;
-        parse_call_options(options_json, options);
+        parse_call_options(runtime.get(), options_json, options);
         apply_default_task_cpu(options);
         return submit_task_and_record(*runtime, holder, task_args, options);
     } RAY_CATCH
@@ -2132,6 +2243,17 @@ static ray_bytes_t submit_python_task(const char *module_name,
             std::string(module_name), std::string(function_name),
             "", ray::internal::LangType::PYTHON);
 
+        // 集群模式下在 `parse_call_options`（内含 `GetPlacementGroupById`）之前
+        // 取得在途凭证，覆盖整个 options 解析与提交窗口。
+        std::optional<RefCountTicket> ticket;
+        if (!runtime->IsLocalMode()) {
+            ticket.emplace();
+            if (!ticket->entered) {
+                set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+                return ray_bytes_t{nullptr, 0};
+            }
+        }
+
         auto task_args = build_task_args_python(args, arg_count, is_ref, is_ref_count);
 
         // 与 ray_task_call_with_options 同一顺序：SDK 把 CallOptions 的 bundle_index
@@ -2143,13 +2265,11 @@ static ray_bytes_t submit_python_task(const char *module_name,
         // 它提交的任务照样要 1 个 CPU。
         ray::internal::CallOptions options;
         options.bundle_index = -1;
-        parse_call_options(options_json, options);
+        parse_call_options(runtime.get(), options_json, options);
         apply_default_task_cpu(options);
         return submit_task_and_record(*runtime, holder, task_args, options);
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return ray_bytes_t{nullptr, 0};
-    }
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 /// Call a Python remote function.
@@ -2261,26 +2381,21 @@ ray_bytes_t ray_actor_create_with_options(const char *func_name,
         // 不留未初始化的值。
         ray::internal::ActorCreationOptions options;
         options.bundle_index = -1;
-        parse_actor_options(options_json, options);
+        parse_actor_options(runtime.get(), options_json, options);
         apply_default_actor_cpu(options);
         std::string id;
         if (!runtime->IsLocalMode()) {
             id = runtime->CreateActor(holder, task_args, options);
         } else {
-            // 与 `ray_actor_call` 的本地分支同一理由：构造在调用线程里同步执行，
-            // 与 `ray_shutdown` 的快照/拆卸互斥，返回的 id 计入排空集合。
-            std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
-            if (local_tasks().shutting_down || !ray::IsInitialized() ||
-                process_runtime().get() != runtime.get()) {
+            // 本地模式构造在调用线程同步执行：登记在途凭证后在锁外运行，
+            // 避免持有 `local_tasks().mutex` 时与构造体或池线程的任务提交互等。
+            LocalActorTicket local_ticket(runtime.get());
+            if (!local_ticket.entered) {
                 set_last_error(
                     "Ray runtime is shutting down; refusing new local-mode actor creation");
                 return ray_bytes_t{nullptr, 0};
             }
             id = runtime->CreateActor(holder, task_args, options);
-            // 不进 local_tasks().ids：那是 ObjectID（28 字节）的排空集合，
-            // `Wait` 会按 ObjectID::FromBinary 校验每个元素，16 字节的 ActorID
-            // 直接 RAY_CHECK 终止进程。本地 actor 的创建在调用线程同步完成，
-            // 锁本身已经把关闭的快照/拆卸排在这之后，无需排空等待。
         }
         return dup_bytes(id);
     } RAY_CATCH
@@ -2383,14 +2498,12 @@ ray_bytes_t ray_actor_create_python_with_options(const char *module_name,
         // 与 ray_actor_create_with_options 同一理由：先给 bundle_index 一个确定值。
         ray::internal::ActorCreationOptions options;
         options.bundle_index = -1;
-        parse_actor_options(options_json, options);
+        parse_actor_options(runtime.get(), options_json, options);
         apply_default_actor_cpu(options);
         std::string id = runtime->CreateActor(holder, task_args, options);
         return dup_bytes(id);
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return ray_bytes_t{nullptr, 0};
-    }
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 ray_bytes_t ray_actor_call(const char *actor_id_data, size_t actor_id_len,
@@ -2449,22 +2562,20 @@ ray_bytes_t ray_actor_call(const char *actor_id_data, size_t actor_id_len,
         if (!runtime->IsLocalMode()) {
             id = runtime->CallActor(holder, actor_id, task_args, options);
         } else {
-            std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
-            if (local_tasks().shutting_down || !ray::IsInitialized() ||
-                process_runtime().get() != runtime.get()) {
+            // 本地模式 actor 方法在调用线程同步执行：登记在途凭证后在锁外运行，
+            // 防止方法体内或线程池提交任务竞争 `local_tasks().mutex` 导致永久互等，
+            // 同时保证 `ray_shutdown` 等待本次调用退出后再拆卸运行时。
+            LocalActorTicket local_ticket(runtime.get());
+            if (!local_ticket.entered) {
                 set_last_error(
                     "Ray runtime is shutting down; refusing new local-mode actor call");
                 return ray_bytes_t{nullptr, 0};
             }
-            // 本地模式的 actor 方法在调用线程同步执行，返回时对象已在本地
-            // object store 就绪，无需排空；锁保证与关闭的快照/拆卸互斥。
             id = runtime->CallActor(holder, actor_id, task_args, options);
         }
         return dup_bytes(id);
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return ray_bytes_t{nullptr, 0};
-    }
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 /// Call a method on a Python actor.
@@ -3057,16 +3168,14 @@ static int check_payload_message(const std::string &payload, size_t &pos, size_t
             } else if (fields != nullptr) {
                 if (field_number == kActorHandleActorIdField) {
                     fields->has_actor_id = true;
-                    // protobuf 对非 repeated 的 `bytes` 字段遇到多次出现时是拼接语义，
-                    // 不是后者覆盖前者。只记最后一次长度会让「两次 16 字节」的载荷通过
-                    // 检查，而上游真的解出 32 字节，`ActorID::FromBinary` 的 RAY_CHECK
-                    // 就终止进程——正好是这套校验器要防的那种不可捕获终止。
-                    fields->actor_id_len += static_cast<size_t>(length);
-                    // 同一拼接语义：字节也要累积，后面要拿它预判 nil/全零 id。
-                    fields->actor_id_bytes.append(payload, pos, length);
+                    // protobuf 对非 repeated 的 `bytes` 字段遇到多次出现时采用最后一次
+                    // 覆盖语义（last-wins），与 `ray_c.h` 的约定及上游 `ParseFromString`
+                    // 保持一致。
+                    fields->actor_id_len = static_cast<size_t>(length);
+                    fields->actor_id_bytes.assign(payload, pos, length);
                 } else if (field_number == kActorHandleCreationJobIdField) {
                     fields->has_creation_job_id = true;
-                    fields->creation_job_id_len += static_cast<size_t>(length);
+                    fields->creation_job_id_len = static_cast<size_t>(length);
                 }
             }
         }
@@ -3167,9 +3276,9 @@ ray_bytes_t ray_actor_handle_deserialize(const char *serialized_data,
         }
         // nil/全零 actor id 的拒斥在登记之前做：`DeserializeAndRegisterActorHandle`
         // 会把句柄登进 core worker 的 ActorManager，事后才发现 id 无效的话，这份登记
-        // 没有任何错误路径能清掉，反复传入坏载荷会永久累积孤儿登记。载荷里
-        // `actor_id` 字段的字节（拼接语义已在上游校验器里累积）与反序列化的结果
-        // 一致，在这里预判就不用先登记再回滚。
+        // 没有任何错误路径能清掉，反复传入坏载荷会永久累积孤儿登记。载荷里最后一次
+        // 出现的 `actor_id` 字节与上游 protobuf 反序列化结果一致，在这里预判就不用
+        // 先登记再回滚。
         const std::string &id_bytes = fields.actor_id_bytes;
         bool payload_all_ff = id_bytes.size() == kActorIdLength;
         bool payload_all_zero = id_bytes.size() == kActorIdLength;
@@ -3213,6 +3322,12 @@ ray_bytes_t ray_actor_handle_deserialize(const char *serialized_data,
 }
 
 // ─── Placement Group ──────────────────────────────────────────
+
+/// 保护本地模式 `LocalModeTaskSubmitter::placement_groups_` 的并发读写。
+static std::mutex &local_placement_groups_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
 
 ray_bytes_t ray_placement_group_create(const char *name,
                                         const char *bundles_json,
@@ -3272,12 +3387,16 @@ ray_bytes_t ray_placement_group_create(const char *name,
             }
         }
 
-        auto group = runtime->CreatePlacementGroup(options);
+        ray::PlacementGroup group;
+        if (runtime->IsLocalMode()) {
+            std::lock_guard<std::mutex> pg_lock(local_placement_groups_mutex());
+            group = runtime->CreatePlacementGroup(options);
+        } else {
+            group = runtime->CreatePlacementGroup(options);
+        }
         return dup_bytes(group.GetID());
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-        return ray_bytes_t{nullptr, 0};
-    }
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
 }
 
 int ray_placement_group_remove(const char *group_id_data, size_t group_id_len) {
@@ -3302,7 +3421,12 @@ int ray_placement_group_remove(const char *group_id_data, size_t group_id_len) {
         // （cpp/src/ray/runtime/task/task_submitter.h:49-52）；三个查询拒绝是因为 GCS
         // accessor 在本地模式里是空指针（cpp/src/ray/runtime/abstract_ray_runtime.cc:342-372）。
         std::string group_id(group_id_data, group_id_len);
-        runtime->RemovePlacementGroup(group_id);
+        if (runtime->IsLocalMode()) {
+            std::lock_guard<std::mutex> pg_lock(local_placement_groups_mutex());
+            runtime->RemovePlacementGroup(group_id);
+        } else {
+            runtime->RemovePlacementGroup(group_id);
+        }
         return 0;
     } RAY_CATCH
     return -1;
@@ -3442,8 +3566,12 @@ bool ray_was_current_actor_restarted(void) {
 }
 
 bool ray_is_local_mode(void) {
-    auto runtime = process_runtime();
-    return runtime ? runtime->IsLocalMode() : false;
+    try {
+        auto runtime = process_runtime();
+        return runtime ? runtime->IsLocalMode() : false;
+    } catch (...) {
+        return false;
+    }
 }
 
 ray_bytes_t ray_get_namespace(void) {
@@ -4003,9 +4131,6 @@ ray_metric_t *ray_gauge_create(ray_bytes_t name,
         auto inner = std::make_unique<ray::Gauge>(name_s, desc_s, unit_s, keys_v);
         return new ray_metric_s{MetricKind::Gauge, std::move(inner)};
     } RAY_CATCH
-    catch (...) {
-        set_last_error("unknown exception in ray_gauge_create");
-    }
     return nullptr;
 }
 
@@ -4027,9 +4152,6 @@ ray_metric_t *ray_counter_create(ray_bytes_t name,
         auto inner = std::make_unique<ray::Counter>(name_s, desc_s, unit_s, keys_v);
         return new ray_metric_s{MetricKind::Counter, std::move(inner)};
     } RAY_CATCH
-    catch (...) {
-        set_last_error("unknown exception in ray_counter_create");
-    }
     return nullptr;
 }
 
@@ -4056,9 +4178,6 @@ ray_metric_t *ray_histogram_create(ray_bytes_t name,
             name_s, desc_s, unit_s, std::move(bounds_v), keys_v);
         return new ray_metric_s{MetricKind::Histogram, std::move(inner)};
     } RAY_CATCH
-    catch (...) {
-        set_last_error("unknown exception in ray_histogram_create");
-    }
     return nullptr;
 }
 
@@ -4080,9 +4199,6 @@ ray_metric_t *ray_sum_create(ray_bytes_t name,
         auto inner = std::make_unique<ray::Sum>(name_s, desc_s, unit_s, keys_v);
         return new ray_metric_s{MetricKind::Sum, std::move(inner)};
     } RAY_CATCH
-    catch (...) {
-        set_last_error("unknown exception in ray_sum_create");
-    }
     return nullptr;
 }
 
@@ -4100,14 +4216,14 @@ ray_bytes_t ray_metric_get_name(const ray_metric_t *metric) {
         }
         return out;
     } RAY_CATCH
-    catch (...) {
-        set_last_error("unknown exception in ray_metric_get_name");
-    }
     return ray_bytes_t{nullptr, 0};
 }
 
 void ray_metric_destroy(ray_metric_t *metric) {
-    delete metric;
+    try {
+        delete metric;
+    } catch (...) {
+    }
 }
 
 int ray_gauge_set(ray_metric_t *metric,
@@ -4137,9 +4253,6 @@ int ray_gauge_set(ray_metric_t *metric,
         static_cast<ray::Gauge *>(metric->inner.get())->Set(value, tags_map);
         return 0;
     } RAY_CATCH
-    catch (...) {
-        set_last_error("unknown exception in ray_gauge_set");
-    }
     return -1;
 }
 
@@ -4175,9 +4288,6 @@ int ray_counter_inc(ray_metric_t *metric,
         static_cast<ray::Counter *>(metric->inner.get())->Inc(value, tags_map);
         return 0;
     } RAY_CATCH
-    catch (...) {
-        set_last_error("unknown exception in ray_counter_inc");
-    }
     return -1;
 }
 
@@ -4209,9 +4319,6 @@ int ray_histogram_observe(ray_metric_t *metric,
         static_cast<ray::Histogram *>(metric->inner.get())->Observe(value, tags_map);
         return 0;
     } RAY_CATCH
-    catch (...) {
-        set_last_error("unknown exception in ray_histogram_observe");
-    }
     return -1;
 }
 
@@ -4240,9 +4347,6 @@ int ray_metric_record(ray_metric_t *metric,
         metric->inner->Record(value, tags_map);
         return 0;
     } RAY_CATCH
-    catch (...) {
-        set_last_error("unknown exception in ray_metric_record");
-    }
     return -1;
 }
 

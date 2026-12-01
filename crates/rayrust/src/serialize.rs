@@ -225,8 +225,8 @@ fn msgpack_nesting_depth(data: &[u8]) -> Result<usize, ()> {
                     remaining = &[];
                 }
             }
-            0xdc | 0xdd => {                             // array16/32
-                let len_len = 1usize << (marker - 0xdc);
+            0xdc | 0xdd => {                             // array16/32（2/4 字节长度）
+                let len_len = 2usize << (marker - 0xdc);
                 if let Some((len, rest)) = read_len(len_len, remaining) {
                     stack.push(len);
                     max_depth = max_depth.max(stack.len());
@@ -235,8 +235,8 @@ fn msgpack_nesting_depth(data: &[u8]) -> Result<usize, ()> {
                     remaining = &[];
                 }
             }
-            0xde | 0xdf => {                             // map16/32
-                let len_len = 1usize << (marker - 0xde);
+            0xde | 0xdf => {                             // map16/32（2/4 字节长度）
+                let len_len = 2usize << (marker - 0xde);
                 if let Some((len, rest)) = read_len(len_len, remaining) {
                     let elements = len.checked_mul(2).ok_or(())?;
                     stack.push(elements);
@@ -1455,5 +1455,71 @@ mod tests {
             }
             other => panic!("expected a Pickle5Section error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn vec_u8_array16_roundtrips_across_marker_byte_boundaries() {
+        // 449 = 0x01c1（低字节为保留 marker 0xc1）、705 = 0x02c1、961 = 0x03c1
+        for len in [193usize, 449, 512, 705, 961] {
+            let input: Vec<u8> = (0..len).map(|i| (i & 0xff) as u8).collect();
+            let bytes = serialize(&input).expect("serialize Vec<u8>");
+            assert_eq!(bytes[0], 0xdc, "len {len} should encode as array16");
+            let decoded: Vec<u8> = deserialize(&bytes)
+                .unwrap_or_else(|e| panic!("deserialize Vec<u8> len {len} failed: {e}"));
+            assert_eq!(decoded, input);
+        }
+    }
+
+    #[test]
+    fn depth_limit_applies_to_array16_array32_map16_and_map32() {
+        let nesting = MAX_MSGPACK_DEPTH + 10;
+
+        let mut array16 = Vec::with_capacity(nesting * 3 + 1);
+        for _ in 0..nesting {
+            array16.extend_from_slice(&[0xdc, 0x00, 0x01]);
+        }
+        array16.push(0x00);
+        assert_eq!(msgpack_nesting_depth(&array16), Ok(nesting));
+        let err = deserialize_value(&array16).unwrap_err();
+        assert!(
+            matches!(&err, RayError::Serialization(m) if m.contains("nesting depth")),
+            "array16 deep payload expected depth error, got {err:?}"
+        );
+
+        let mut array32 = Vec::with_capacity(nesting * 5 + 1);
+        for _ in 0..nesting {
+            array32.extend_from_slice(&[0xdd, 0x00, 0x00, 0x00, 0x01]);
+        }
+        array32.push(0x00);
+        assert_eq!(msgpack_nesting_depth(&array32), Ok(nesting));
+        let err = deserialize_value(&array32).unwrap_err();
+        assert!(
+            matches!(&err, RayError::Serialization(m) if m.contains("nesting depth")),
+            "array32 deep payload expected depth error, got {err:?}"
+        );
+
+        let mut map16 = Vec::with_capacity(nesting * 4 + 1);
+        for _ in 0..nesting {
+            map16.extend_from_slice(&[0xde, 0x00, 0x01, 0x00]);
+        }
+        map16.push(0x00);
+        assert_eq!(msgpack_nesting_depth(&map16), Ok(nesting));
+        let err = deserialize_value(&map16).unwrap_err();
+        assert!(
+            matches!(&err, RayError::Serialization(m) if m.contains("nesting depth")),
+            "map16 deep payload expected depth error, got {err:?}"
+        );
+
+        let mut map32 = Vec::with_capacity(nesting * 6 + 1);
+        for _ in 0..nesting {
+            map32.extend_from_slice(&[0xdf, 0x00, 0x00, 0x00, 0x01, 0x00]);
+        }
+        map32.push(0x00);
+        assert_eq!(msgpack_nesting_depth(&map32), Ok(nesting));
+        let err = deserialize_value(&map32).unwrap_err();
+        assert!(
+            matches!(&err, RayError::Serialization(m) if m.contains("nesting depth")),
+            "map32 deep payload expected depth error, got {err:?}"
+        );
     }
 }

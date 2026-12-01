@@ -35,8 +35,8 @@
 //! actor 互斥锁中毒；带 `&self` 或 `&mut self` 接收者的方法通过 `Mutex::lock()`
 //! 串行借用状态并在方法返回后、返回值序列化前释放锁；无 `self` 接收者的关联函数
 //! 不访问实例指针、不取锁。方法体内发生 `panic!` 时会被 `catch_unwind` 捕获并
-//! 通过 `RAY_CALLBACK_ERROR` 传回，同时该实例的互斥锁进入 poisoned 状态，后续
-//! 访问该实例状态的调用会返回包含 `"poisoned"` 的错误。
+//! 通过 `RAY_CALLBACK_ERROR` 传回；后续调用遇到中毒的互斥锁时会输出诊断信息并
+//! 通过 `into_inner()` 恢复锁继续执行。
 //!
 //! ## 命名要求
 //!
@@ -53,6 +53,7 @@
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
+use syn::ext::IdentExt;
 use syn::{parse_macro_input, FnArg, ImplItem, ItemFn, ItemImpl, ReturnType, Type};
 
 /// 调用器的泛型参数名：名字不可能与用户代码相撞，并且带宏卫生
@@ -66,8 +67,27 @@ fn generic_arg_ident(index: usize) -> syn::Ident {
 }
 
 #[proc_macro_attribute]
-pub fn remote(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn remote(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new_spanned(
+            proc_macro2::TokenStream::from(attr),
+            "#[rayrust::remote] does not accept any arguments",
+        )
+        .to_compile_error()
+        .into();
+    }
     let input_fn = parse_macro_input!(item as ItemFn);
+
+    if let Some(unsafety) = input_fn.sig.unsafety {
+        return syn::Error::new_spanned(
+            unsafety,
+            "#[rayrust::remote] cannot be applied to an `unsafe fn`: generated remote callers \
+             and C callbacks invoke the function with deserialized inputs without verifying \
+             safety preconditions; wrap the unsafe operation inside a safe function",
+        )
+        .to_compile_error()
+        .into();
+    }
 
     // 与 `#[actor]` 同一套输入校验：生成的回调与调用器都是自由函数，泛型参数、`self`
     // 接收者与 `Self` 类型在那里都不存在，不拦就会把错误抬到展开处。
@@ -114,15 +134,16 @@ pub fn remote(_attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let fn_name = &input_fn.sig.ident;
-    let fn_name_str = fn_name.to_string();
+    let fn_name_str = fn_name.unraw().to_string();
 
-    let remote_fn_name = format_ident!("{}_remote", fn_name);
-    let remote_async_fn_name = format_ident!("{}_remote_async", fn_name);
-    let remote_fn_name_with_options = format_ident!("{}_remote_with_options", fn_name);
-    let remote_async_fn_name_with_options = format_ident!("{}_remote_async_with_options", fn_name);
-    let register_fn_name = format_ident!("{}_register", fn_name);
-    let callback_fn_name = format_ident!("__rayrust_callback_{}", fn_name);
-    let ctor_name = format_ident!("__RAYRUST_CTOR_{}", fn_name);
+    let remote_fn_name = format_ident!("{}_remote", fn_name_str);
+    let remote_async_fn_name = format_ident!("{}_remote_async", fn_name_str);
+    let remote_fn_name_with_options = format_ident!("{}_remote_with_options", fn_name_str);
+    let remote_async_fn_name_with_options =
+        format_ident!("{}_remote_async_with_options", fn_name_str);
+    let register_fn_name = format_ident!("{}_register", fn_name_str);
+    let callback_fn_name = format_ident!("__rayrust_callback_{}", fn_name_str);
+    let ctor_name = format_ident!("__RAYRUST_CTOR_{}", fn_name_str);
 
     let sig = &input_fn.sig;
     let inputs = &sig.inputs;
@@ -277,6 +298,7 @@ pub fn remote(_attr: TokenStream, item: TokenStream) -> TokenStream {
         /// 引用直到提交返回，调用方不需要保证句柄活到某个时刻。序列化与提交错误
         /// 都在返回的 `Result` 里。任务不设任何选项，等价于
         /// [`#remote_fn_name_with_options`] 传 `&TaskOptions::new()`。
+        #[allow(clippy::too_many_arguments)]
         pub fn #remote_fn_name #arg_generic_list(
             ray: &::rayrust::Ray,
             #(#caller_inputs),*
@@ -287,6 +309,7 @@ pub fn remote(_attr: TokenStream, item: TokenStream) -> TokenStream {
         /// [`#remote_fn_name`] 带 [`::rayrust::TaskOptions`] 的版本：任务名、
         /// 资源需求、placement group 绑定与 runtime env 都由 `opts` 给出，
         /// 位置在 `ray` 之后、参数之前。
+        #[allow(clippy::too_many_arguments)]
         pub fn #remote_fn_name_with_options #arg_generic_list(
             ray: &::rayrust::Ray,
             opts: &::rayrust::TaskOptions,
@@ -297,15 +320,18 @@ pub fn remote(_attr: TokenStream, item: TokenStream) -> TokenStream {
             let (__rayrust_data, __rayrust_is_ref, __rayrust_held) =
                 __rayrust_args.into_parts()?;
             let __rayrust_refs: ::std::vec::Vec<&[u8]> =
-                __rayrust_data.iter().map(|v| v.as_slice()).collect();
+                ::std::iter::Iterator::collect(::std::iter::Iterator::map(
+                    __rayrust_data.iter(),
+                    |v| v.as_slice(),
+                ));
             let __rayrust_out = ray.task_call(
                 #fn_name_str,
                 &__rayrust_refs,
                 &__rayrust_is_ref,
                 opts,
             )?;
-            drop(__rayrust_held);
-            Ok(__rayrust_out.cast())
+            ::std::mem::drop(__rayrust_held);
+            ::std::result::Result::Ok(__rayrust_out.cast())
         }
 
         /// Submit this function as a remote task (async).
@@ -314,23 +340,25 @@ pub fn remote(_attr: TokenStream, item: TokenStream) -> TokenStream {
         /// 轮询结果不再借用它；参数引用的保活随 future 一起走，调用方在轮询之前
         /// drop 掉自己的句柄也不会让对象在提交时失去 owner。任务不设任何选项，
         /// 等价于 [`#remote_async_fn_name_with_options`] 传 `&TaskOptions::new()`。
+        #[allow(clippy::too_many_arguments)]
         pub fn #remote_async_fn_name #arg_generic_list(
             ray: &::rayrust::Ray,
             #(#caller_inputs),*
-        ) -> impl ::std::future::Future<Output = ::std::result::Result<::rayrust::ObjectRef<#return_type>, ::rayrust::RayError>> + Send + 'static {
+        ) -> impl ::std::future::Future<Output = ::std::result::Result<::rayrust::ObjectRef<#return_type>, ::rayrust::RayError>> + ::std::marker::Send + 'static {
             #remote_async_fn_name_with_options(ray, &::rayrust::TaskOptions::new(), #(#arg_idents),*)
         }
 
         /// [`#remote_async_fn_name`] 带 [`::rayrust::TaskOptions`] 的版本：`opts`
         /// 在 `ray` 之后、参数之前，语义与同步版相同。
+        #[allow(clippy::too_many_arguments)]
         pub fn #remote_async_fn_name_with_options #arg_generic_list(
             ray: &::rayrust::Ray,
             opts: &::rayrust::TaskOptions,
             #(#caller_inputs),*
-        ) -> impl ::std::future::Future<Output = ::std::result::Result<::rayrust::ObjectRef<#return_type>, ::rayrust::RayError>> + Send + 'static {
+        ) -> impl ::std::future::Future<Output = ::std::result::Result<::rayrust::ObjectRef<#return_type>, ::rayrust::RayError>> + ::std::marker::Send + 'static {
             let mut __rayrust_args = ::rayrust::TaskArgs::new();
             #(#arg_pushes)*
-            let __rayrust_options = opts.to_owned();
+            let __rayrust_options = ::std::clone::Clone::clone(opts);
             let __rayrust_fut = ray.task_call_async_with_args(
                 #fn_name_str,
                 __rayrust_args,
@@ -338,7 +366,7 @@ pub fn remote(_attr: TokenStream, item: TokenStream) -> TokenStream {
             );
             async move {
                 let __rayrust_out = __rayrust_fut.await?;
-                Ok(__rayrust_out.cast())
+                ::std::result::Result::Ok(__rayrust_out.cast())
             }
         }
     };
@@ -363,28 +391,37 @@ fn factory_name(type_name: &str) -> String {
 }
 
 #[proc_macro_attribute]
-pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new_spanned(
+            proc_macro2::TokenStream::from(attr),
+            "#[rayrust::actor] does not accept any arguments",
+        )
+        .to_compile_error()
+        .into();
+    }
     let input = parse_macro_input!(item as ItemImpl);
 
-    // 泛型 impl 块不支持的：生成的 `run_factory_callback::<Counter>` 与
-    // `with_actor_mut::<Counter, _>` 丢掉类型参数，报 E0107「missing generics」。
+    // 泛型 impl 块不支持：生成的自由回调与注册函数无法携带类型参数。
     if !input.generics.params.is_empty() {
         return syn::Error::new_spanned(
             &input.generics,
             "#[rayrust::actor] does not support generic impl blocks: the generated free \
-             callbacks reference the self type without its type arguments",
+             callbacks cannot carry impl-level generic parameters",
         )
         .to_compile_error()
         .into();
     }
 
-    // Extract the type name from the impl block
-    let type_name = match *input.self_ty {
+    // 完整保留 `input.self_ty`（含模块路径与具体泛型实参，如 `model::Counter` 或
+    // `Cache<String>`），同时取最后一段去掉 `r#` 前缀的名字用于派生符号和函数名。
+    let self_ty = &input.self_ty;
+    let type_name = match **self_ty {
         Type::Path(ref p) => match p.path.segments.last() {
-            Some(s) => s.ident.to_string(),
+            Some(s) => s.ident.unraw().to_string(),
             None => {
                 return syn::Error::new_spanned(
-                    &input.self_ty,
+                    self_ty,
                     "#[rayrust::actor] could not determine type name",
                 )
                 .to_compile_error()
@@ -393,7 +430,7 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
         },
         _ => {
             return syn::Error::new_spanned(
-                &input.self_ty,
+                self_ty,
                 "#[rayrust::actor] requires a named type",
             )
             .to_compile_error()
@@ -402,7 +439,6 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     let type_name_lower = type_name.to_lowercase();
-    let type_ident = format_ident!("{}", type_name);
     let factory_str = factory_name(&type_name);
     let factory_ident = format_ident!("{}", factory_str);
     let register_ident = format_ident!("__register_{}_actor", type_name_lower);
@@ -423,7 +459,17 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     for item in &input.items {
         if let ImplItem::Fn(method) = item {
-            let method_name = method.sig.ident.to_string();
+            let method_name = method.sig.ident.unraw().to_string();
+            if let Some(unsafety) = method.sig.unsafety {
+                return syn::Error::new_spanned(
+                    unsafety,
+                    "#[rayrust::actor] methods cannot be `unsafe fn`: generated actor callbacks \
+                     invoke the method with deserialized inputs without verifying safety \
+                     preconditions; wrap the unsafe operation inside a safe method",
+                )
+                .to_compile_error()
+                .into();
+            }
             // `async` 方法在宏展开后会被直接调用，`R` 被推断成返回的 `Future`，
             // 在 `R: Serialize` 上才报错，离原因很远。`#[remote]` 路径用
             // `block_on_async` 包一层，actor 方法不支持这个写法。
@@ -448,7 +494,7 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 .into();
             }
             // 参数与返回类型里的 `Self`：生成的回调与调用函数是自由函数，`Self` 在那里
-            // 没有定义，报错会指向展开处而不是出错的方法。
+            // 没有定义，报错会指向展开处。
             for arg in method.sig.inputs.iter() {
                 if let FnArg::Typed(pat_type) = arg {
                     if mentions_self(&pat_type.ty) {
@@ -512,14 +558,29 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
                         mutability: None,
                         ..
                     }) => SelfKind::Ref,
-                    Some(
-                        receiver @ syn::Receiver {
-                            reference: None, ..
-                        },
-                    ) => {
+                    Some(receiver) if receiver.colon_token.is_some() => match &*receiver.ty {
+                        Type::Reference(r) if is_self_type(&r.elem) => {
+                            if r.mutability.is_some() {
+                                SelfKind::Mut
+                            } else {
+                                SelfKind::Ref
+                            }
+                        }
+                        _ => {
+                            return syn::Error::new_spanned(
+                                receiver,
+                                "#[rayrust::actor] methods only support `&self`, `&mut self`, \
+                                 `self: &Self`, `self: &mut Self`, or omitting `self`",
+                            )
+                            .to_compile_error()
+                            .into();
+                        }
+                    },
+                    Some(receiver) => {
                         return syn::Error::new_spanned(
                             receiver,
-                            "#[rayrust::actor] methods cannot take `self` by value; use `&self`, `&mut self`, or omit `self`",
+                            "#[rayrust::actor] methods cannot take `self` by value; use `&self`, \
+                             `&mut self`, or omit `self`",
                         )
                         .to_compile_error()
                         .into();
@@ -584,9 +645,10 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let member_callbacks: Vec<_> = methods
         .iter()
         .map(|(method_ident, m_args, _ret_type, self_kind)| {
-            let cb_name = callback_name(&type_name, &method_ident.to_string());
+            let method_raw = method_ident.unraw().to_string();
+            let cb_name = callback_name(&type_name, &method_raw);
             let cb_ident = format_ident!("{}", cb_name);
-            let method_full_name = format!("{}::{}", factory_str, method_ident);
+            let method_full_name = format!("{}::{}", factory_str, method_raw);
             let m_expected_count = m_args.len();
             let m_cb_arg_idents: Vec<_> = (0..m_expected_count)
                 .map(|i| format_ident!("__rayrust_arg_{}", i))
@@ -609,7 +671,7 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
             let call_expr = match self_kind {
                 SelfKind::Mut => quote! {
                     unsafe {
-                        ::rayrust::callback::with_actor_mut::<#type_ident, _>(
+                        ::rayrust::callback::with_actor_mut::<#self_ty, _>(
                             __rayrust_actor_ptr,
                             #method_full_name,
                             |__rayrust_self| __rayrust_self.#method_ident(#(#m_cb_arg_idents),*),
@@ -618,7 +680,7 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 },
                 SelfKind::Ref => quote! {
                     unsafe {
-                        ::rayrust::callback::with_actor_ref::<#type_ident, _>(
+                        ::rayrust::callback::with_actor_ref::<#self_ty, _>(
                             __rayrust_actor_ptr,
                             #method_full_name,
                             |__rayrust_self| __rayrust_self.#method_ident(#(#m_cb_arg_idents),*),
@@ -626,11 +688,12 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
                     }
                 },
                 SelfKind::Static => quote! {
-                    ::std::result::Result::Ok(#type_ident::#method_ident(#(#m_cb_arg_idents),*))
+                    ::std::result::Result::Ok(<#self_ty>::#method_ident(#(#m_cb_arg_idents),*))
                 },
             };
 
             quote! {
+                /// C-compatible member callback invoked by Ray's FunctionManager.
                 #[no_mangle]
                 #[allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
                 pub extern "C" fn #cb_ident(
@@ -659,8 +722,9 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let reg_names: Vec<_> = methods
         .iter()
         .map(|(method_ident, _, _, _)| {
-            let name = format!("{}::{}", factory_str, method_ident);
-            let cb_name = callback_name(&type_name, &method_ident.to_string());
+            let method_raw = method_ident.unraw().to_string();
+            let name = format!("{}::{}", factory_str, method_raw);
+            let cb_name = callback_name(&type_name, &method_raw);
             let cb_ident = format_ident!("{}", cb_name);
             quote! {
                 let name_c = ::rayrust::sys::to_cstring(#name)
@@ -697,9 +761,10 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let method_callers: Vec<_> = methods
         .iter()
         .map(|(method_ident, m_args, ret_type, _)| {
-            let caller_name = format_ident!("{}_{}", type_name_lower, method_ident);
-            let caller_sync_name = format_ident!("{}_{}_sync", type_name_lower, method_ident);
-            let method_full_name = format!("{}::{}", factory_str, method_ident);
+            let method_raw = method_ident.unraw().to_string();
+            let caller_name = format_ident!("{}_{}", type_name_lower, method_raw);
+            let caller_sync_name = format_ident!("{}_{}_sync", type_name_lower, method_raw);
+            let method_full_name = format!("{}::{}", factory_str, method_raw);
 
             // 方法调用器的参数位置：值参数按 `Serialize`，引用参数（`ObjectRef<T>`
             // 按值或 `&ObjectRef<T>` 借用）按引用，参数名同 `#[remote]`。
@@ -740,19 +805,19 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 /// 值参数照原样的类型传入；引用参数按 `ObjectRef<T>` 或
                 /// `&ObjectRef<T>` 传入。返回的 future 是 `'static` 的：`&Ray` 只
                 /// 用来提交，参数引用的保活随 future 一起走。
+                #[allow(clippy::too_many_arguments)]
                 pub fn #caller_name #m_generic_list(
                     ray: &::rayrust::Ray,
                     handle: &::rayrust::ActorHandle,
                     #(#m_caller_inputs),*
-                ) -> impl ::std::future::Future<Output = ::std::result::Result<::rayrust::ObjectRef<#ret_type>, ::rayrust::RayError>> + Send + 'static {
+                ) -> impl ::std::future::Future<Output = ::std::result::Result<::rayrust::ObjectRef<#ret_type>, ::rayrust::RayError>> + ::std::marker::Send + 'static {
                     let mut __rayrust_args = ::rayrust::TaskArgs::new();
                     #(#m_arg_pushes)*
-                    let __rayrust_func = #method_full_name.to_string();
                     let __rayrust_fut =
-                        ray.actor_call_async_with_args(handle.id(), &__rayrust_func, __rayrust_args);
+                        ray.actor_call_async_with_args(handle.id(), #method_full_name, __rayrust_args);
                     async move {
                         let __rayrust_out = __rayrust_fut.await?;
-                        Ok(__rayrust_out.cast())
+                        ::std::result::Result::Ok(__rayrust_out.cast())
                     }
                 }
 
@@ -760,6 +825,7 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 ///
                 /// 调用器自己持有一份引用直到提交返回；序列化与提交错误都在返回的
                 /// `Result` 里。
+                #[allow(clippy::too_many_arguments)]
                 pub fn #caller_sync_name #m_generic_list(
                     ray: &::rayrust::Ray,
                     handle: &::rayrust::ActorHandle,
@@ -770,16 +836,18 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
                     let (__rayrust_data, __rayrust_is_ref, __rayrust_held) =
                         __rayrust_args.into_parts()?;
                     let __rayrust_refs: ::std::vec::Vec<&[u8]> =
-                        __rayrust_data.iter().map(|v| v.as_slice()).collect();
-                    let __rayrust_func = #method_full_name.to_string();
+                        ::std::iter::Iterator::collect(::std::iter::Iterator::map(
+                            __rayrust_data.iter(),
+                            |v| v.as_slice(),
+                        ));
                     let __rayrust_out = ray.actor_call(
                         handle.id(),
-                        &__rayrust_func,
+                        #method_full_name,
                         &__rayrust_refs,
                         &__rayrust_is_ref,
                     )?;
-                    drop(__rayrust_held);
-                    Ok(__rayrust_out.cast())
+                    ::std::mem::drop(__rayrust_held);
+                    ::std::result::Result::Ok(__rayrust_out.cast())
                 }
             }
         })
@@ -789,14 +857,14 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
         // Keep the original impl block unchanged
         #input
 
-        // Factory callback
+        /// C-compatible factory callback invoked by Ray's FunctionManager.
         #[no_mangle]
         #[allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
         pub extern "C" fn #factory_ident(
             __rayrust_args: *const ::rayrust::sys::RayBytes,
             __rayrust_arg_count: usize,
         ) -> ::rayrust::sys::RayCallbackResult {
-            ::rayrust::callback::run_factory_callback::<#type_ident>(#factory_str, || {
+            ::rayrust::callback::run_factory_callback::<#self_ty>(#factory_str, || {
                 let __rayrust_raw_args = unsafe {
                     ::rayrust::callback::unpack_args(
                         __rayrust_args,
@@ -806,14 +874,14 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
                     )?
                 };
                 #( #new_arg_deserialize )*
-                ::std::result::Result::Ok(#type_ident::new(#(#new_cb_arg_idents),*))
+                ::std::result::Result::Ok(<#self_ty>::new(#(#new_cb_arg_idents),*))
             })
         }
 
         // Member callbacks
         #( #member_callbacks )*
 
-        // Registration
+        /// Register this actor's factory and member callbacks with Ray's FunctionManager.
         pub fn #register_ident() {
             // Register factory
             let name_c = ::rayrust::sys::to_cstring(#factory_str)
@@ -832,17 +900,21 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
             #register_ident();
         }
 
-        // Caller: create actor (accepts ActorOptions for full control)
+        /// Create a new actor instance with the given [`::rayrust::ActorOptions`].
+        #[allow(clippy::too_many_arguments)]
         pub fn #create_fn(
             ray: &::rayrust::Ray,
             opts: &::rayrust::ActorOptions,
             #(#create_inputs),*
         ) -> ::std::result::Result<::rayrust::ActorHandle, ::rayrust::RayError> {
-            let __rayrust_data: ::std::vec::Vec<::std::vec::Vec<u8>> = vec![
+            let __rayrust_data: ::std::vec::Vec<::std::vec::Vec<u8>> = ::std::vec![
                 #( ::rayrust::serialize(&#create_arg_names)? ),*
             ];
             let __rayrust_refs: ::std::vec::Vec<&[u8]> =
-                __rayrust_data.iter().map(|v| v.as_slice()).collect();
+                ::std::iter::Iterator::collect(::std::iter::Iterator::map(
+                    __rayrust_data.iter(),
+                    |v| v.as_slice(),
+                ));
             ray.actor_create(#factory_str, &__rayrust_refs, opts)
         }
 
@@ -851,6 +923,16 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     expanded.into()
+}
+
+/// 判断类型是否为裸 `Self`（用于 `self: &Self` / `self: &mut Self` 接收者识别）。
+fn is_self_type(ty: &Type) -> bool {
+    match ty {
+        Type::Path(p) => p.qself.is_none() && p.path.is_ident("Self"),
+        Type::Group(g) => is_self_type(&g.elem),
+        Type::Paren(p) => is_self_type(&p.elem),
+        _ => false,
+    }
 }
 
 /// 类型里是否出现 `Self`。

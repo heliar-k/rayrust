@@ -9,10 +9,10 @@ members = [
 ]
 
 # 共享元数据集中在这里：成员 manifest 用 `.workspace = true` 继承，版本号只写一处。
-# `rust-version` 跟随实际下限：`std::sync::LazyLock` 需要 1.80，`Option::is_some_and` 需要 1.70。
+# `rust-version` 跟随工作区依赖的实际下限（rmp / rmp-serde / rmpv / tokio 均要求 1.85）。
 [workspace.package]
 version = "0.2.1"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 license = "Apache-2.0"
 repository = "https://github.com/NolanHo/rayrust"

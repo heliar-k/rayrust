@@ -51,7 +51,13 @@ fn ffi_error_detail(context: &str, detail: impl std::fmt::Display) -> RayError {
 }
 
 fn check_no_nul(context: &str, field: &str, value: &str) -> Result<(), RayError> {
-    cstring_field(context, field, value).map(|_| ())
+    if let Some(pos) = value.as_bytes().iter().position(|&b| b == 0) {
+        return Err(RayError::Ffi(format!(
+            "{}: {} contains an interior NUL byte at byte {} and cannot cross the C string FFI boundary",
+            context, field, pos
+        )));
+    }
+    Ok(())
 }
 
 /// 资源值必须是有限非负数。
@@ -460,6 +466,14 @@ impl Ray {
         if shutting_down() {
             return Err(shutting_down_error());
         }
+        if runtime_is_borrowed() {
+            return Err(RayError::Runtime(
+                "cannot call Ray::connect or Ray::local inside a Ray worker process: \
+                 the runtime is owned by the worker process and dropping a Ray handle \
+                 would shut down the worker"
+                    .to_string(),
+            ));
+        }
         let mut live = LIVE.lock().expect("live runtime registry poisoned");
         // 拿到锁之后再确认一次：`Drop` 先置位再清空登记，所以看到「没有登记」时这一眼
         // 必然为真。
@@ -532,9 +546,15 @@ impl Ray {
         LIVE_CHANGED.notify_all();
         drop(live);
         match init_result {
-            Ok(Ok(())) => Ok(Ray {
-                inner: inner.expect("built together with a successful init"),
-            }),
+            Ok(Ok(())) => {
+                let ray = Ray {
+                    inner: inner.expect("built together with a successful init"),
+                };
+                if !config.local_mode {
+                    check_cpp_sdk();
+                }
+                Ok(ray)
+            }
             Ok(Err(err)) => Err(err),
             Err(payload) => std::panic::resume_unwind(payload),
         }
@@ -692,7 +712,7 @@ impl Ray {
     /// failed returns that element's error at once.
     ///
     /// If any element's cross-language payload carries a pickle5 section, the
-    /// whole batch returns `RayError::Serialization`: the plain values already
+    /// whole batch returns [`RayError::Pickle5Section`]: the plain values already
     /// read from the same batch are dropped too, because
     /// `get_many_with_timeout` returns on the first error. An element that Ray
     /// failed with an untranslated error type (zero-length, or carrying an
@@ -714,7 +734,7 @@ impl Ray {
     /// 批量 `Get` 在含异常对象的混合批次上会触发 SIGSEGV）。`Wait` 不会因为批次里已有
     /// 失败对象而提前返回，所以整批等到全部就绪或期限到期才报告首个失败元素；期限到期
     /// 仍不就绪的元素报带下标的 `RayError::Timeout`。
-    /// 批里任一元素的载荷带 pickle5 段时整批返回 `RayError::Serialization`，任一元素
+    /// 批里任一元素的载荷带 pickle5 段时整批返回 [`RayError::Pickle5Section`]，任一元素
     /// 属于 C++ SDK 未翻译的错误类型（零长度对象或未翻译错误帧，帧的判定在解码之前
     /// 完成）时整批返回带下标的 `RayError::Unclassified`，同一批里已经取到的普通值也
     /// 拿不到（`get_many_with_timeout` 用 `?` 直接返回）。
@@ -733,7 +753,7 @@ impl Ray {
     /// （最多每个输入槽位一次，因上游批量 `Get` 在含异常对象的混合批次上会触发
     /// SIGSEGV）。`Wait` 不会因为批次里已有失败对象而提前返回，所以整批等到全部就绪或
     /// 300 秒到期才报告首个失败元素；到期仍不就绪的元素报带下标的 `RayError::Timeout`。
-    /// 批里任一元素的载荷带 pickle5 段时整批返回 `RayError::Serialization`，属于未翻译
+    /// 批里任一元素的载荷带 pickle5 段时整批返回 [`RayError::Pickle5Section`]，属于未翻译
     /// 错误类型时返回带下标的 `RayError::Unclassified`，同一批里已经取到的普通值也拿
     /// 不到。
     pub async fn get_many_async<T>(&self, refs: &[ObjectRef<T>]) -> Result<Vec<T>, RayError>
@@ -753,7 +773,7 @@ impl Ray {
     /// `RayError::Timeout`。与 `get_timeout_async` 一样，期限从 blocking pool 的线程
     /// 接到这次调用时开始计时。每个引用必须正好 28 字节，其他长度（包括 0 字节）返回
     /// `RayError::Ffi`。批里任一元素的载荷带 pickle5 段时整批返回
-    /// `RayError::Serialization`，属于未翻译错误类型时返回带下标的
+    /// [`RayError::Pickle5Section`]，属于未翻译错误类型时返回带下标的
     /// `RayError::Unclassified`，同一批里已经取到的普通值也拿不到。
     pub async fn get_many_timeout_async<T>(
         &self,
@@ -790,6 +810,11 @@ impl Ray {
     /// once (local mode drops resource requirements). An interior NUL byte in
     /// `func_name` or in any [`TaskOptions`] string field returns
     /// [`RayError::Ffi`] naming the field before submission.
+    ///
+    /// Returns an untyped [`ObjectRef<()>`]: call [`ObjectRef::cast`] with the
+    /// actual return type before calling `get()`, or use [`ObjectRef::get_value`].
+    /// Calling `ObjectRef::<()>::get()` on a non-unit result fails with
+    /// [`RayError::Serialization`].
     pub fn task_call(
         &self,
         func_name: &str,
@@ -820,11 +845,14 @@ impl Ray {
     /// for it forever. Its length must be exactly 28 bytes; any other length
     /// returns [`RayError::Ffi`] before submission, with the process still alive.
     ///
-    /// 这个入口绕过 [`TaskArg::push_arg`] 的引用校验（所有权、XLANG 头检查都不跑）：
+    /// 这个入口绕过 [`crate::TaskArg::push_arg`] 的引用校验（所有权、XLANG 头检查都不跑）：
     /// 调用方自己保证每个标记为引用的 id 来自本进程持有的句柄、且不是 XLANG 引用，
     /// 并在 future 首次 poll 之前保活这些对象——参数表里没有保活集合，对象在提交前
     /// 被释放时，就绪等待会失败并报对象丢失。需要这些校验时用
-    /// [`Ray::task_call_async_with_args`] 配 [`TaskArgs`] 与 [`TaskArg::push_arg`]。
+    /// [`Ray::task_call_async_with_args`] 配 [`TaskArgs`] 与 [`crate::TaskArg::push_arg`]。
+    ///
+    /// Returns an untyped [`ObjectRef<()>`]: call [`ObjectRef::cast`] with the
+    /// actual return type before calling `get()`, or use [`ObjectRef::get_value`].
     pub fn task_call_async(
         &self,
         func_name: &str,
@@ -915,6 +943,9 @@ impl Ray {
     /// under any other name — including a method of a `#[rayrust::actor]` type,
     /// which registers in the member function map — is submitted as a C++ task
     /// and fails at the C++ function lookup.
+    ///
+    /// Returns an untyped [`ObjectRef<()>`]: call [`ObjectRef::cast`] with the
+    /// actual return type before calling `get()`, or use [`ObjectRef::get_value`].
     pub fn task_call_python(
         &self,
         module: &str,
@@ -955,6 +986,9 @@ impl Ray {
     /// [`RayError::Ffi`] naming the field, and in local mode a name that a
     /// `#[rayrust::remote]` function registered returns [`RayError::Ffi`] without
     /// running that Rust function in place of the Python one.
+    ///
+    /// Returns an untyped [`ObjectRef<()>`]: call [`ObjectRef::cast`] with the
+    /// actual return type before calling `get()`, or use [`ObjectRef::get_value`].
     pub fn task_call_python_with_options(
         &self,
         module: &str,
@@ -1124,6 +1158,9 @@ impl Ray {
     /// reference this process holds and whose owner Ray knows; see
     /// [`Ray::task_call`]. An interior NUL byte in `func_name` returns
     /// [`RayError::Ffi`] naming `"func_name"` before entering C.
+    ///
+    /// Returns an untyped [`ObjectRef<()>`]: call [`ObjectRef::cast`] with the
+    /// actual return type before calling `get()`, or use [`ObjectRef::get_value`].
     pub fn actor_call(
         &self,
         actor_id: &[u8],
@@ -1159,6 +1196,9 @@ impl Ray {
     /// [`ActorHandle::from_serialized`]), and in cluster mode a C++ actor. A
     /// handle from a runtime that is gone is refused before the call reaches the
     /// core worker, which would end the process on it.
+    ///
+    /// Returns an untyped [`ObjectRef<()>`]: call [`ObjectRef::cast`] with the
+    /// actual return type before calling `get()`, or use [`ObjectRef::get_value`].
     pub fn actor_call_async(
         &self,
         actor_id: &[u8],
@@ -1261,6 +1301,9 @@ impl Ray {
     /// (`cpp/src/ray/runtime/abstract_ray_runtime.cc:202-211`), and local mode
     /// never starts a core worker process. This entry receives only the actor id
     /// and the method name, so there is nothing to build that descriptor from.
+    ///
+    /// Returns an untyped [`ObjectRef<()>`]: call [`ObjectRef::cast`] with the
+    /// actual return type before calling `get()`, or use [`ObjectRef::get_value`].
     pub fn actor_call_python(
         &self,
         actor_id: &[u8],
@@ -1606,12 +1649,21 @@ pub(crate) fn init_with_config(config: &RayConfig) -> Result<(), RayError> {
         return Err(ffi_error("ray_init"));
     }
 
-    crate::object_ref::publish_live_epoch();
-
-    // 本机候选 SDK 目录下找不到 `default_worker` 时打印警告。
-    if !config.local_mode {
-        check_cpp_sdk();
+    struct InitRollbackGuard {
+        active: bool,
     }
+    impl Drop for InitRollbackGuard {
+        fn drop(&mut self) {
+            if self.active {
+                crate::object_ref::retract_live_epoch();
+                actor_registry::clear();
+                shutdown();
+            }
+        }
+    }
+    let mut rollback = InitRollbackGuard { active: true };
+    crate::object_ref::publish_live_epoch();
+    rollback.active = false;
 
     Ok(())
 }
@@ -2704,6 +2756,18 @@ impl ActorOptions {
 /// 看不到它。那个组合在文档里承诺报错，必须在创建之前拦下，否则字段被静默丢弃、
 /// actor 以默认 options 建出来。
 fn check_actor_options(opts: &ActorOptions) -> Result<(), RayError> {
+    if opts.max_restarts < -1 {
+        return Err(RayError::Ffi(format!(
+            "max_restarts {} is below -1; the value must be -1 (unlimited) or non-negative",
+            opts.max_restarts
+        )));
+    }
+    if opts.max_concurrency <= 0 {
+        return Err(RayError::Ffi(format!(
+            "max_concurrency {} must be at least 1",
+            opts.max_concurrency
+        )));
+    }
     if opts.placement_group_id.is_empty() && opts.bundle_index != -1 {
         return Err(RayError::Ffi(format!(
             "bundle_index {} requires placement_group_id; without a placement group the field would be dropped",

@@ -84,6 +84,74 @@
 //! }
 //! fn main() {}
 //! ```
+//!
+//! `unsafe fn` 不能直接标注 `#[rayrust::remote]` 或放进 `#[rayrust::actor]`：
+//! ```compile_fail
+//! #[rayrust::remote]
+//! unsafe fn dangerous(x: i32) -> i32 {
+//!     x
+//! }
+//! fn main() {}
+//! ```
+//!
+//! ```compile_fail
+//! struct UnsafeActor;
+//!
+//! #[rayrust::actor]
+//! impl UnsafeActor {
+//!     fn new() -> Self {
+//!         UnsafeActor
+//!     }
+//!     unsafe fn danger(&self) -> i32 {
+//!         1
+//!     }
+//! }
+//! fn main() {}
+//! ```
+//!
+//! 属性宏不接受未知参数：
+//! ```compile_fail
+//! #[rayrust::remote(unknown = 1)]
+//! fn bad_attr() {}
+//! fn main() {}
+//! ```
+//!
+//! ```compile_fail
+//! struct BadAttrActor;
+//!
+//! #[rayrust::actor(name = "custom")]
+//! impl BadAttrActor {
+//!     fn new() -> Self {
+//!         BadAttrActor
+//!     }
+//! }
+//! fn main() {}
+//! ```
+//!
+//! 宏展开代码不依赖 `std` prelude，在 `#![no_implicit_prelude]` 下可直接编译：
+//! ```no_run
+//! #![no_implicit_prelude]
+//! extern crate rayrust;
+//! extern crate std;
+//!
+//! #[rayrust::remote]
+//! fn no_prelude_add(a: i32, b: i32) -> i32 {
+//!     a + b
+//! }
+//!
+//! struct NoPreludeActor(i32);
+//!
+//! #[rayrust::actor]
+//! impl NoPreludeActor {
+//!     fn new(v: i32) -> Self {
+//!         Self(v)
+//!     }
+//!     fn read(self: &Self) -> i32 {
+//!         self.0
+//!     }
+//! }
+//! fn main() {}
+//! ```
 
 pub mod actor_exit;
 pub(crate) mod actor_registry;
@@ -138,15 +206,15 @@ pub use serialize::{
 ///
 /// 必须在 `Ray::connect` 之前、或第一次 actor 调用之前调用。
 ///
-/// 注册写入的 Rust 回调表由 C 侧的互斥锁保护；FunctionManager 的成员表没有锁
-/// （SDK 的 `GetRemoteFunctions()` 直接交出引用），并发注册与任务执行期间的并发读写
-/// 是数据竞争。所有注册必须在运行时启动前、由同一个线程做完。
+/// 注册写入的 Rust 回调表和 FunctionManager 成员表在 C 侧都有互斥锁保护，但
+/// worker 线程读取 FunctionManager 成员表时不持锁；因此运行时已经初始化（或处于
+/// worker 进程）后再调用会返回 [`RayError::Runtime`]，不会构成数据竞争。
 ///
 /// # Errors
 ///
-/// `func_name` 含内部 NUL 字节或为空时返回 [`RayError::NullByte`] /
-/// [`RayError::Ffi`]，不进入 C 侧。空名字在 Rust 侧提前拒掉：
-/// `Ok(())` 必须表示「确实登记上了」。
+/// - `func_name` 含内部 NUL 字节或为空时返回 [`RayError::NullByte`] /
+///   [`RayError::Ffi`]，不进入 C 侧。
+/// - Ray 运行时已经初始化（或当前处于 worker 进程）时返回 [`RayError::Runtime`]。
 pub fn register_member_function(
     func_name: &str,
     callback: extern "C" fn(
@@ -162,6 +230,13 @@ pub fn register_member_function(
         ));
     }
     let name_c = rayrust_sys::to_cstring(func_name)?;
+    if crate::runtime::is_initialized() || crate::runtime::runtime_is_borrowed() {
+        return Err(RayError::Runtime(
+            "register_member_function must be called before Ray is initialized: \
+             Ray's FunctionManager member map is read without locking by worker threads"
+                .to_string(),
+        ));
+    }
     // SAFETY: `name_c` 是一个存活的 `CString`，调用期间不会被释放；C 侧把
     // `func_name` 复制成自有的 `std::string`（ray_c.cc 的 `std::string name(func_name)`），
     // 调用返回后不再持有这个指针。`callback` 是 `'static` 的函数指针，C 侧按值保存。
