@@ -167,8 +167,52 @@ fn main() {
     );
     assert_eq!(actor_val, 15, "call_actor_in_worker value mismatch");
 
+    // 5. 工人侧拒绝 Ray::local() / Ray::connect() / ray_init，工人进程保持存活
+    println!("\n--- 5. verify_worker_connect_refused ---");
+    let connect_refused_res: Result<String, String> = ray
+        .task_call("verify_worker_connect_refused", &[], &[], &TaskOptions::new())
+        .expect("submit verify_worker_connect_refused")
+        .cast::<Result<String, String>>()
+        .get_timeout(TIMEOUT_MS)
+        .expect("get verify_worker_connect_refused");
+    println!("  verify_worker_connect_refused -> {:?}", connect_refused_res);
+    assert_eq!(
+        connect_refused_res,
+        Ok("worker_connect_refused_ok".to_string()),
+        "verify_worker_connect_refused failed"
+    );
+
+    // 6. 工人侧通过安全 API ActorHandle::from_serialized 登记后调用 ActorHandle::serialize
+    println!("\n--- 6. verify_worker_actor_registry ---");
+    let registry_res: Result<Vec<u8>, String> = ray
+        .task_call(
+            "verify_worker_actor_registry",
+            &[&ser_arg],
+            &[],
+            &TaskOptions::new(),
+        )
+        .expect("submit verify_worker_actor_registry")
+        .cast::<Result<Vec<u8>, String>>()
+        .get_timeout(TIMEOUT_MS)
+        .expect("get verify_worker_actor_registry");
+    let reserialized_from_worker = match registry_res {
+        Ok(bytes) => bytes,
+        Err(err) => panic!("verify_worker_actor_registry failed: {}", err),
+    };
+    println!(
+        "  verify_worker_actor_registry -> Ok({} bytes)",
+        reserialized_from_worker.len()
+    );
+    let roundtrip_handle = ActorHandle::from_serialized(&reserialized_from_worker)
+        .expect("driver re-deserialize worker-serialized handle");
+    assert_eq!(
+        roundtrip_handle.id(),
+        counter.id(),
+        "roundtrip actor id mismatch"
+    );
+
     // 驱动侧核对 Counter 状态已变为 15，并校验驱动自身的 put/get 仍正常
-    println!("\n--- 5. Driver post-check ---");
+    println!("\n--- 7. Driver post-check ---");
     let final_count: i64 = ray
         .actor_call(counter.id(), COUNTER_GET, &[], &[])
         .expect("submit final Counter::get")

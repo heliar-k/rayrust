@@ -894,5 +894,120 @@ fn main() {
     println!("  reconnect succeeded: put(67890) -> get() = {}", val2);
     drop(ray2);
 
+    // 8. 集群模式：带 placement_group 的任务提交与并发关闭竞态保护
+    if mode == "cluster" {
+        println!("\n--- 8. Cluster task submission with placement group racing drop(ray) ---");
+        let rounds = 5usize;
+        let mut total_submitted = 0usize;
+        let mut total_refused = 0usize;
+        for round in 0..rounds {
+            let ray_pg = Ray::connect(&config)
+                .unwrap_or_else(|e| fail(format!("round {} connect failed: {}", round, e)));
+            let pg_name = format!("shutdown_gate_pg_{}_{}", std::process::id(), round);
+            let pg_id = ray_pg
+                .placement_group_create(&pg_name, r#"[{"CPU": 1}]"#, 0)
+                .unwrap_or_else(|e| fail(format!("round {} pg create failed: {}", round, e)));
+            let ready = ray_pg
+                .placement_group_wait_ready(&pg_id, 15)
+                .unwrap_or_else(|e| fail(format!("round {} pg wait_ready failed: {}", round, e)));
+            if !ready {
+                fail(format!("round {} placement group did not become ready", round));
+            }
+            let pg_hex: String = pg_id.iter().map(|b| format!("{:02x}", b)).collect();
+            let options_json = CString::new(format!(
+                r#"{{"placement_group_id":"{}","bundle_index":0}}"#,
+                pg_hex
+            ))
+            .expect("valid json cstring");
+            let fn_name = CString::new("nonexistent_pg_race_task").expect("valid cstring");
+
+            // 竞态前先确认带 placement group 的 C 提交入口可正常通过 GetPlacementGroupById
+            sys::clear_error();
+            let pre_raw = unsafe {
+                sys::ray_task_call_with_options(
+                    fn_name.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    options_json.as_ptr(),
+                )
+            };
+            let pre_guard = unsafe { sys::CBytesGuard::from_owned_ffi(pre_raw) }.unwrap_or_else(
+                || {
+                    fail(format!(
+                        "round {} pre-race pg task submit failed: {:?}",
+                        round,
+                        sys::last_error()
+                    ))
+                },
+            );
+            if pre_guard.as_slice().len() != 28 {
+                fail(format!(
+                    "round {} pre-race pg task id len mismatch: {}",
+                    round,
+                    pre_guard.as_slice().len()
+                ));
+            }
+            drop(pre_guard);
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let b = std::sync::Arc::clone(&barrier);
+                let opts = options_json.clone();
+                let func = fn_name.clone();
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let mut submitted = 0usize;
+                    let mut refused = 0usize;
+                    for _ in 0..30 {
+                        sys::clear_error();
+                        let raw = unsafe {
+                            sys::ray_task_call_with_options(
+                                func.as_ptr(),
+                                std::ptr::null(),
+                                0,
+                                std::ptr::null(),
+                                0,
+                                opts.as_ptr(),
+                            )
+                        };
+                        if let Some(guard) = unsafe { sys::CBytesGuard::from_owned_ffi(raw) } {
+                            let _ = guard.as_slice().len();
+                            submitted += 1;
+                        } else {
+                            let kind = sys::last_error_kind();
+                            if kind == ErrorKind::Runtime || kind == ErrorKind::Generic {
+                                refused += 1;
+                            } else {
+                                panic!(
+                                    "unexpected error kind during pg shutdown race: {:?}, msg={:?}",
+                                    kind,
+                                    sys::last_error()
+                                );
+                            }
+                        }
+                    }
+                    (submitted, refused)
+                }));
+            }
+
+            barrier.wait();
+            std::thread::sleep(Duration::from_millis(2));
+            drop(ray_pg);
+
+            for h in handles {
+                let (s, r) = h.join().expect("pg race worker thread panicked");
+                total_submitted += s;
+                total_refused += r;
+            }
+        }
+        println!(
+            "  pg shutdown race passed across {} rounds: submitted={}, refused={}",
+            rounds, total_submitted, total_refused
+        );
+    }
+
     println!("\nPASS: shutdown_gate_test ({}) all checks passed", mode);
 }

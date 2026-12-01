@@ -239,6 +239,77 @@ pub fn call_actor_in_worker(serialized_handle: Vec<u8>, n: i64) -> Result<(Vec<u
     Ok((id, updated))
 }
 
+/// 在工人进程里验证 `Ray::local()`、`Ray::connect(...)` 与 C 入口 `ray_init` 均被拒绝，
+/// 不会构造驱动句柄，也不会在析构时触发 `ShutdownDriver` 终止工人进程。
+#[remote]
+pub fn verify_worker_connect_refused() -> Result<String, String> {
+    if unsafe { rayrust::sys::ray_runtime_is_borrowed() } == 0 {
+        return Err("expected ray_runtime_is_borrowed() == 1 inside worker".to_string());
+    }
+
+    match rayrust::Ray::local() {
+        Err(rayrust::RayError::Runtime(msg)) if msg.contains("worker process") => {}
+        Ok(_) => return Err("Ray::local() unexpectedly succeeded inside worker".to_string()),
+        Err(other) => {
+            return Err(format!(
+                "Ray::local() in worker returned unexpected error: {other:?}"
+            ));
+        }
+    }
+
+    match rayrust::Ray::connect(&rayrust::RayConfig::new("127.0.0.1:6379")) {
+        Err(rayrust::RayError::Runtime(msg)) if msg.contains("worker process") => {}
+        Ok(_) => return Err("Ray::connect() unexpectedly succeeded inside worker".to_string()),
+        Err(other) => {
+            return Err(format!(
+                "Ray::connect() in worker returned unexpected error: {other:?}"
+            ));
+        }
+    }
+
+    rayrust::sys::clear_error();
+    let rc = unsafe {
+        rayrust::sys::ray_init(
+            std::ptr::null(),
+            1,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        )
+    };
+    if rc == 0 {
+        return Err("ray_init() unexpectedly succeeded inside worker".to_string());
+    }
+    if rayrust::sys::last_error_kind() != rayrust::sys::ErrorKind::Runtime {
+        return Err(format!(
+            "ray_init() error kind mismatch: {:?}, msg={:?}",
+            rayrust::sys::last_error_kind(),
+            rayrust::sys::last_error()
+        ));
+    }
+
+    Ok("worker_connect_refused_ok".to_string())
+}
+
+/// 在工人进程里通过安全 API `ActorHandle::from_serialized` 反序列化句柄后，直接调用
+/// `ActorHandle::serialize`（经 `check_registered_actor` 查 `ACTOR_REGISTRATIONS`），
+/// 验证借用运行时下 actor 登记表正常工作。
+#[remote]
+pub fn verify_worker_actor_registry(serialized_handle: Vec<u8>) -> Result<Vec<u8>, String> {
+    let handle = rayrust::ActorHandle::from_serialized(&serialized_handle)
+        .map_err(|e| format!("from_serialized: {e:?}"))?;
+    let reserialized = handle
+        .serialize()
+        .map_err(|e| format!("serialize after from_serialized: {e:?}"))?;
+    if reserialized.is_empty() {
+        return Err("reserialized actor handle is empty".to_string());
+    }
+    Ok(reserialized)
+}
+
 // ─── 健全性与回调错误通道测试用任务与 actor ──────────────────
 
 /// 在同步 `#[remote]` 任务体内触发 `panic!`，验证错误回传且工人进程存活。
