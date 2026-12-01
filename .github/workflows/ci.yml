@@ -62,7 +62,9 @@ jobs:
         run: cargo test --doc
 
       - name: Build documentation
-        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: "-D missing_docs -D rustdoc::broken_intra_doc_links"
+        run: cargo doc --no-deps --workspace
 
       - name: Resolve the SDK through the opt-in download branch
         if: matrix.ray == '2.60.1'
