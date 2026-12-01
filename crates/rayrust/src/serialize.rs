@@ -469,7 +469,7 @@ pub fn deserialize_xlang<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<
 ///
 /// # Example
 /// ```ignore
-/// let obj_ref = rayrust::task_call_python("mymod", "complex_func", &args)?;
+/// let obj_ref = ray.task_call_python("mymod", "complex_func", &args, &[])?;
 /// let val: rmpv::Value = obj_ref.get_value()?;
 /// match val {
 ///     rmpv::Value::Array(items) => { /* Python returned a list */ }

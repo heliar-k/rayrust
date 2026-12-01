@@ -801,7 +801,7 @@ mod tests {
         assert_eq!(peak, 1, "并发进入数超出 1");
         assert_eq!(final_count, 1200);
 
-        // 锁内 panic 使互斥锁中毒，后续读/写均返回包含 "poisoned" 的错误。
+        // 锁内 panic 使互斥锁中毒，验证后续读/写能通过 into_inner() 恢复继续执行。
         let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             with_actor_mut::<ProbeState, ()>(ptr, "boom", |_| {
                 panic!("inside mutex");

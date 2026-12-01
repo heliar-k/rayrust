@@ -92,7 +92,7 @@ typedef enum {
     /// Normal return: `data`/`len` hold the msgpack-serialized return value.
     RAY_CALLBACK_OK = 0,
     /// Callback failure (argument count mismatch, argument deserialization failure,
-    /// null argument/actor pointer, panic in user code, poisoned actor mutex, or
+    /// null argument/actor pointer, panic in user code, or
     /// return-value serialization failure): `data`/`len` hold the UTF-8 error text
     /// without interior NUL bytes.
     RAY_CALLBACK_ERROR = 1,

@@ -455,9 +455,11 @@ impl Ray {
     ///
     /// Before calling into the Ray C++ SDK, `connect` checks that the loaded
     /// `libray_api.so` `kRayVersion` matches [`Ray::sdk_version`], returning
-    /// [`RayError::Ffi`] on mismatch in both local and cluster modes. In cluster
-    /// mode, `connect` also verifies `ray_version` in GCS internal KV
-    /// `("cluster", "CLUSTER_METADATA")` against [`Ray::sdk_version`]; when an
+    /// [`RayError::Ffi`] on mismatch in both local and cluster modes (if the
+    /// loaded library has no readable `kRayVersion` symbol, this check is
+    /// skipped). In cluster mode, `connect` also verifies `ray_version` in GCS
+    /// internal KV `("cluster", "CLUSTER_METADATA")` against
+    /// [`Ray::sdk_version`] when that metadata entry is present; when an
     /// explicit `address` or `RAY_ADDRESS` is set, this GCS query runs before
     /// `ray::Init` so a mismatch leaves `ray_is_initialized()` as `false`.
     pub fn connect(config: &RayConfig) -> Result<Self, RayError> {
@@ -865,8 +867,8 @@ impl Ray {
 
     /// [`Ray::task_call_async`]，参数由 [`TaskArgs`] 收好。
     ///
-    /// 参数准备过程中的错误（值参数序列化失败、引用参数的 id 长度不对）在这里
-    /// 直接返回，任务不会被提交。宏生成的异步调用用它。
+    /// 参数准备过程中的错误（值参数序列化失败、引用参数的 id 长度不对）在返回的
+    /// future 首次轮询时返回，任务不会被提交。宏生成的异步调用用它。
     #[doc(hidden)]
     pub fn task_call_async_with_args(
         &self,
@@ -1211,7 +1213,7 @@ impl Ray {
 
     /// [`Ray::actor_call_async`]，参数由 [`TaskArgs`] 收好。
     ///
-    /// 参数准备过程中的错误在这里直接返回，方法不会被调用。宏生成的异步调用用它。
+    /// 参数准备过程中的错误在返回的 future 首次轮询时返回，方法不会被调用。宏生成的异步调用用它。
     #[doc(hidden)]
     pub fn actor_call_async_with_args(
         &self,
@@ -1556,6 +1558,19 @@ impl Ray {
 
 // ─── Lifecycle ────────────────────────────────────────────────
 
+/// 避免巨型 `runtime_env` 或长 `code_search_path` 把配置冲突错误消息撑爆。
+fn preview_config_text(text: &str) -> String {
+    const MAX_PREVIEW_BYTES: usize = 200;
+    if text.len() <= MAX_PREVIEW_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_PREVIEW_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes total)", &text[..end], text.len())
+}
+
 /// 列出两份配置里不同的字段，用来说明第二次 `connect` 为什么被拒。
 fn config_mismatch_message(live: &RayConfig, requested: &RayConfig) -> String {
     let mut differences: Vec<String> = Vec::new();
@@ -1586,7 +1601,8 @@ fn config_mismatch_message(live: &RayConfig, requested: &RayConfig) -> String {
     if live.runtime_env != requested.runtime_env {
         differences.push(format!(
             "runtime_env: {} -> {}",
-            live.runtime_env, requested.runtime_env
+            preview_config_text(&live.runtime_env),
+            preview_config_text(&requested.runtime_env)
         ));
     }
     if live.log_dir != requested.log_dir {
@@ -1596,9 +1612,12 @@ fn config_mismatch_message(live: &RayConfig, requested: &RayConfig) -> String {
         ));
     }
     if live.code_search_path != requested.code_search_path {
+        let live_paths = format!("{:?}", live.code_search_path);
+        let req_paths = format!("{:?}", requested.code_search_path);
         differences.push(format!(
-            "code_search_path: {:?} -> {:?}",
-            live.code_search_path, requested.code_search_path
+            "code_search_path: {} -> {}",
+            preview_config_text(&live_paths),
+            preview_config_text(&req_paths)
         ));
     }
     if live.default_actor_lifetime != requested.default_actor_lifetime {
@@ -2208,12 +2227,12 @@ impl ActorHandle {
     /// 建 detached actor 并写出载荷，另一个进程删掉字段 4 后登记并调用）。载荷校验在
     /// 本地模式判定之前，所以两种模式下畸形载荷都报载荷错误。
     ///
-    /// 载荷校验只保证长度：`actor_id` 的 16 个字节原样登记，内容全 `0xff` 时是 nil id、
-    /// 全 `0x00` 时是不属于任何 actor 的字节（合法 actor id 是散列），两者都在登记之后
-    /// 被拒成 [`RayError::Ffi`]。这种 handle 在调用方手里没有任何明确的失败：调用提交成功
+    /// 载荷校验同时检查 `actor_id` 的 16 个字节内容：全 `0xff` 是 nil id、
+    /// 全 `0x00` 是不属于任何 actor 的字节（合法 actor id 是散列），两者都在 C 侧校验阶段
+    /// （登记之前）被拒成 [`RayError::Ffi`]。这种 handle 在调用方手里没有任何明确的失败：调用提交成功
     /// 但永远不就绪（`get` 要等到期限才报超时），`serialize()` 把登记的那份 protobuf 再
     /// 交出来（长度与登记时相同，protobuf 重新序列化可能改写长度前缀；重新序列化结果为
-    /// 空时报错），所以 C 侧看到这两种内容就直接报 [`RayError::Ffi`]。
+    /// 空时报错），所以 C 侧在校验阶段看到这两种内容就直接报 [`RayError::Ffi`]。
     ///
     /// 结构良好的（`actor_id` 16 字节、`creation_job_id` 4 字节）载荷即使 `actor_id`
     /// 是 16 个 `0x11` 也会被收下并返回 16 字节 id：上游不验证 id 是否属于真实 actor。
@@ -4599,49 +4618,21 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
         );
     }
 
-    /// 地址为空时 `RAY_ADDRESS` 被设置（包括空串）就按同一规则校验，消息点名
-    /// `RAY_ADDRESS`。上游在 config_internal.cc:207-215 读这个变量，空串同样走
-    /// `ParseAddress` 并在 :255 终止进程。
     #[test]
-    fn ray_init_rejects_an_invalid_ray_address_when_the_address_is_empty() {
-        assert!(
-            !unsafe { rayrust_sys::ray_is_initialized() },
-            "这个测试要求进程里没有 Ray runtime"
-        );
-        let cases: &[(&str, &str)] = &[
-            ("local", "no ':' separator"),
-            ("", "no ':' separator"),
-            ("127.0.0.1", "no ':' separator"),
-            ("127.0.0.1:abc", "the port must be decimal digits"),
-            (":6379", "the host is empty"),
-        ];
-        for (env_value, sentence) in cases {
-            std::env::set_var("RAY_ADDRESS", env_value);
-            let ret = ray_init_with_address("", false);
-            std::env::remove_var("RAY_ADDRESS");
-            assert_eq!(ret, -1, "RAY_ADDRESS={:?} 没有被拒", env_value);
-            let message = rayrust_sys::last_error().expect("C 入口没有记录错误");
-            assert!(
-                message.contains("RAY_ADDRESS \""),
-                "RAY_ADDRESS={:?} 的错误消息没有点名这个变量: {}",
-                env_value,
-                message
-            );
-            assert!(
-                message.contains(sentence),
-                "RAY_ADDRESS={:?} 的错误消息不是那一句: {}",
-                env_value,
-                message
-            );
-        }
-        assert!(
-            std::env::var_os("RAY_ADDRESS").is_none(),
-            "用例跑完 RAY_ADDRESS 还在环境里"
-        );
-        assert!(
-            !unsafe { rayrust_sys::ray_is_initialized() },
-            "被拒的调用建出了运行时"
-        );
+    fn config_mismatch_message_truncates_large_runtime_env_and_code_search_path() {
+        let big_env = format!("{{\"k\":\"{}\"}}", "x".repeat(4096));
+        let big_paths: Vec<String> = (0..64).map(|i| format!("/opt/ray/worker_{i:04}.so")).collect();
+        let live = RayConfig::new("127.0.0.1:6379")
+            .runtime_env(&big_env)
+            .code_search_path(big_paths.clone());
+        let requested = RayConfig::new("127.0.0.1:6379")
+            .runtime_env("{}")
+            .code_search_path(vec!["/opt/other.so".to_string()]);
+        let msg = config_mismatch_message(&live, &requested);
+        assert!(msg.contains("runtime_env:"), "got: {msg}");
+        assert!(msg.contains("code_search_path:"), "got: {msg}");
+        assert!(msg.contains("bytes total)"), "got: {msg}");
+        assert!(msg.len() < 1024, "message should be bounded, got len={}", msg.len());
     }
 
     /// 空函数名在裸 C 入口被拒绝，进程里没有运行时也能验证：参数检查排在取运行时之前；

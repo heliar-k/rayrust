@@ -1,5 +1,5 @@
 //! 本地模式生命周期前后的内部 NUL 边界校验集成测试，以及 `register_member_function`
-//! 对含内部 NUL 函数名的立即触发 panic 检查。
+//! 对含内部 NUL 函数名返回 `RayError::NullByte` 的检查。
 
 use std::sync::{Mutex, MutexGuard};
 

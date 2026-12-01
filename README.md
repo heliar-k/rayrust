@@ -483,16 +483,16 @@ ray start --head --port=6380  # on the node with ray[cpp] installed
 | `#[actor]` (local mode) | No | Everything runs in-process |
 | Python task/actor (xlang) | No | Uses Python workers (available everywhere) |
 
-### Worker `.so` RPATH (dlopen compatibility)
+### Worker `.so` RUNPATH (dlopen compatibility)
 
-When Ray's `default_worker` dlopens your `librayrust_worker.so`, the dynamic linker searches for `libray_api.so` (a NEEDED dependency) using the `.so`'s own `DT_RPATH` — **not** `LD_LIBRARY_PATH` from the calling process. Without RPATH, the worker `.so` fails to load with `libray_api.so: cannot open shared object file`.
+When Ray's `default_worker` dlopens your `librayrust_worker.so`, the dynamic linker resolves its direct NEEDED dependency `libray_api.so` using `LD_LIBRARY_PATH` first and then the `.so`'s own `DT_RUNPATH`. Without an embedded `DT_RUNPATH` (and without `LD_LIBRARY_PATH` pointing to `ray/cpp/lib`), the worker `.so` fails to load with `libray_api.so: cannot open shared object file`.
 
-The `rayrust-example-worker` build script sets this automatically:
+The `rayrust-example-worker` build script sets `DT_RUNPATH` automatically (leaving `LD_LIBRARY_PATH` able to override the SDK path at runtime):
 
 ```bash
-# Verify: should show DT_RPATH (not DT_RUNPATH)
-readelf -d target/release/librayrust_worker.so | grep RPATH
-# 0x000000000000000f (RPATH) Library rpath: [$ORIGIN:/path/to/ray/cpp/lib]
+# Verify: should show DT_RUNPATH
+readelf -d target/release/librayrust_worker.so | grep RUNPATH
+# 0x000000000000001d (RUNPATH) Library runpath: [$ORIGIN:/path/to/ray/cpp/lib]
 ```
 
 **If you build your own worker crate** (not using `rayrust-example-worker`), add this to your `build.rs`:
@@ -504,10 +504,9 @@ fn main() {
     let lib_dir = std::path::PathBuf::from(&ray_cpp_dir).join("lib");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
 
-    // DT_RPATH: searched by dlopen, inherited by transitive deps.
+    // Default DT_RUNPATH (searched after LD_LIBRARY_PATH):
     //   1. $ORIGIN — copy libray_api.so next to your worker .so (deployment)
     //   2. absolute path — same machine builds and runs (dev)
-    println!("cargo:rustc-link-arg-cdylib=-Wl,--disable-new-dtags");
     println!("cargo:rustc-link-arg-cdylib=-Wl,-rpath,$ORIGIN");
     println!("cargo:rustc-link-arg-cdylib=-Wl,-rpath,{}", lib_dir.display());
 

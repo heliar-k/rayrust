@@ -30,7 +30,10 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_RAY_VERSION: &str = "2.56.1";
 pub const MIN_SUPPORTED_RAY_VERSION: &str = "2.56.1";
@@ -684,20 +687,86 @@ if h and os.path.exists(h) and ld and os.path.isdir(ld) and any(
     print(f'{cpp}\\t{ray.__version__}')
 ";
 
+const PYTHON_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn probe_python(python3: &Path) -> Result<Option<(PathBuf, String)>, String> {
-    let output = Command::new(python3)
+    probe_python_with_timeout(python3, PYTHON_PROBE_TIMEOUT)
+}
+
+fn probe_python_with_timeout(
+    python3: &Path,
+    timeout: Duration,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let mut child = Command::new(python3)
         .args(["-c", PYTHON_PROBE_SCRIPT])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("failed to run {}: {e}", python3.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // 用独立线程排空 stdout/stderr，避免子进程输出填满管道缓冲；
+    // 不 join 线程，防止孙进程继承管道写端后让超时机制失效。
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("failed to capture stdout of {}", python3.display()))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("failed to capture stderr of {}", python3.display()))?;
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>();
+    let (stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>();
+    let _stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        let _ = stdout_tx.send(buf);
+    });
+    let _stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        let _ = stderr_tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "probe timed out after {}ms",
+                        timeout.as_millis()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting on {}: {e}", python3.display()));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| format!("probe timed out waiting for stdout after {}ms", timeout.as_millis()))?;
+    let stderr_bytes = stderr_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let detail = stderr.trim();
         if detail.is_empty() {
-            return Err(format!("exited with {}", output.status));
+            return Err(format!("exited with {status}"));
         }
-        return Err(format!("exited with {}: {detail}", output.status));
+        return Err(format!("exited with {status}: {detail}"));
     }
-    let stdout = String::from_utf8(output.stdout).map_err(|e| format!("non-UTF-8 output: {e}"))?;
+    let stdout =
+        String::from_utf8(stdout_bytes).map_err(|e| format!("non-UTF-8 output: {e}"))?;
     let trimmed = stdout.trim_matches(&['\r', '\n'][..]);
     if trimmed.trim().is_empty() {
         return Ok(None);
@@ -764,35 +833,43 @@ fn resolve_inner(
 
     let platform_supported = match platform_tag(env::consts::OS, env::consts::ARCH) {
         Ok(platform) => {
-            let cache_root = args.cache_root.as_ref().ok_or_else(|| {
-                ResolveFailure::Fatal(
-                    "neither RAYRUST_CACHE_DIR, HOME, nor USERPROFILE is set; please set \
-                     RAYRUST_CACHE_DIR to specify the Ray C++ SDK cache directory"
-                        .to_string(),
-                )
-            })?;
-            let cached = cache_dir(cache_root, &args.ray_version, platform);
-            match build_sdk(&cached, args.ray_version.clone(), None) {
-                Ok(mut sdk) => {
-                    if let Some(probed) = probe_sdk_version(&sdk.cpp_dir) {
-                        check_minimum_ray_version(&probed).map_err(|err| {
-                            ResolveFailure::Fatal(format!(
-                                "unsupported cached Ray C++ SDK ({}): {err}",
-                                cached.display()
-                            ))
-                        })?;
-                        // 缓存目录名里的版本号只是名字：目录内容可能被手工拷贝或损坏。
-                        // 探测出的版本与请求的不一致时不能把内容当成请求的版本用——
-                        // Linux 侧的 build.rs 还会再核一次，其他平台就静默链接了。
-                        // 与 Env 分支同样的处理：跳过这个缓存条目，交给下载分支。
-                        if !version_matches(&probed, &args.ray_version) {
-                            checked.push(format!(
-                                "cache ({}): contains Ray {} but {} was requested",
-                                cached.display(),
-                                probed,
-                                args.ray_version
-                            ));
+            if let Some(cache_root) = args.cache_root.as_ref() {
+                let cached = cache_dir(cache_root, &args.ray_version, platform);
+                match build_sdk(&cached, args.ray_version.clone(), None) {
+                    Ok(mut sdk) => {
+                        if let Some(probed) = probe_sdk_version(&sdk.cpp_dir) {
+                            check_minimum_ray_version(&probed).map_err(|err| {
+                                ResolveFailure::Fatal(format!(
+                                    "unsupported cached Ray C++ SDK ({}): {err}",
+                                    cached.display()
+                                ))
+                            })?;
+                            // 缓存目录名里的版本号只是名字：目录内容可能被手工拷贝或损坏。
+                            // 探测出的版本与请求的不一致时不能把内容当成请求的版本用——
+                            // Linux 侧的 build.rs 还会再核一次，其他平台就静默链接了。
+                            // 与 Env 分支同样的处理：跳过这个缓存条目，交给下载分支。
+                            if !version_matches(&probed, &args.ray_version) {
+                                checked.push(format!(
+                                    "cache ({}): contains Ray {} but {} was requested",
+                                    cached.display(),
+                                    probed,
+                                    args.ray_version
+                                ));
+                            } else {
+                                let pin_path =
+                                    pin_file_path(cache_root, &args.ray_version, platform);
+                                match read_pin_file(&pin_path) {
+                                    Ok(digest) => sdk.sha256 = digest,
+                                    Err(err) => println!(
+                                        "cargo:warning=rayrust-build: {err}; treating the cached SDK as \
+                                         unverified and continuing"
+                                    ),
+                                }
+                                return Ok((sdk, Source::Cache));
+                            }
                         } else {
+                            // 探测不到版本（非 ELF 平台、symtab 被剔）：目录名里的版本号是
+                            // 唯一标识，维持原行为。
                             let pin_path =
                                 pin_file_path(cache_root, &args.ray_version, platform);
                             match read_pin_file(&pin_path) {
@@ -804,22 +881,14 @@ fn resolve_inner(
                             }
                             return Ok((sdk, Source::Cache));
                         }
-                    } else {
-                        // 探测不到版本（非 ELF 平台、symtab 被剔）：目录名里的版本号是
-                        // 唯一标识，维持原行为。
-                        let pin_path =
-                            pin_file_path(cache_root, &args.ray_version, platform);
-                        match read_pin_file(&pin_path) {
-                            Ok(digest) => sdk.sha256 = digest,
-                            Err(err) => println!(
-                                "cargo:warning=rayrust-build: {err}; treating the cached SDK as \
-                                 unverified and continuing"
-                            ),
-                        }
-                        return Ok((sdk, Source::Cache));
                     }
+                    Err(e) => checked.push(format!("cache ({}): {e}", cached.display())),
                 }
-                Err(e) => checked.push(format!("cache ({}): {e}", cached.display())),
+            } else {
+                checked.push(
+                    "cache: skipped (neither RAYRUST_CACHE_DIR, HOME, nor USERPROFILE is set)"
+                        .to_string(),
+                );
             }
             true
         }
@@ -2133,6 +2202,68 @@ mod tests {
         assert!(
             poisoned_err.contains("Ray 2.51.1 is unsupported; rayrust requires Ray >= 2.56.1"),
             "unexpected error for poisoned cache: {poisoned_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_skips_missing_cache_root_and_uses_python3() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = test_case_dir("no_cache_root_uses_python3");
+        let py_sdk = base.join("py_sdk");
+        populate_fake_sdk(&py_sdk);
+        fs::write(
+            py_sdk.join("lib").join("libray_api.so"),
+            build_minimal_elf64_with_kray_version("2.56.1"),
+        )
+        .expect("write fake ELF");
+
+        let fake_py = base.join("fake_python.sh");
+        fs::write(
+            &fake_py,
+            format!("#!/bin/sh\nprintf '%s\\t2.56.1\\n' '{}'\n", py_sdk.display()),
+        )
+        .expect("write fake python script");
+        let mut perms = fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_py, perms).unwrap();
+
+        let args = Args {
+            ray_cpp_dir: None,
+            ray_version: "2.56.1".to_string(),
+            cache_root: None,
+            python3: Some(fake_py),
+            download: false,
+        };
+        let (sdk, source) = resolve(&args).expect("should fall through to python3");
+        assert_eq!(source, Source::Python);
+        assert_eq!(sdk.cpp_dir, fs::canonicalize(&py_sdk).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_python_times_out_hanging_interpreter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = test_case_dir("probe_python_timeout");
+        let hanging_py = base.join("hang_python.sh");
+        fs::write(&hanging_py, "#!/bin/sh\nsleep 10\n").expect("write hanging script");
+        let mut perms = fs::metadata(&hanging_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&hanging_py, perms).unwrap();
+
+        let start = Instant::now();
+        let err = probe_python_with_timeout(&hanging_py, Duration::from_millis(150))
+            .expect_err("hanging interpreter should time out");
+        assert!(
+            err.contains("timed out"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "probe_python_with_timeout took too long: {:?}",
+            start.elapsed()
         );
     }
 }

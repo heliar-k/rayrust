@@ -324,8 +324,8 @@ async fn run_cluster(worker_so: String) {
     assert!(assoc_pid > 0);
     println!("  final_val={final_val}, peak_in_flight={max_peak}, worker_pid={assoc_pid}");
 
-    // 6. Actor 实例方法 panic! → Err(RayError::Task)、后续 &self 报 poisoned、无 self 仍成功
-    println!("\n--- 6. Actor method panic -> poisoned mutex -> associated fn survives ---");
+    // 6. Actor 实例方法 panic! → Err(RayError::Task)、后续 &self 恢复锁并继续成功、无 self 仍成功
+    println!("\n--- 6. Actor method panic -> mutex recovery -> associated fn survives ---");
     let panic_msg = serialize(&"actor-method-panic-t43".to_string()).unwrap();
     match ray
         .actor_call(actor_a.id(), ACTOR_PANIC_METHOD, &[&panic_msg], &[])
@@ -340,18 +340,14 @@ async fn run_cluster(worker_so: String) {
         other => panic!("expected RayError::Task, got {other:?}"),
     }
 
-    match ray
+    let val_after_panic: i64 = ray
         .actor_call(actor_a.id(), ACTOR_GET_VALUE, &[], &[])
-        .expect("submit get_value on poisoned actor")
+        .expect("submit get_value on recovered actor")
         .cast::<i64>()
         .get_timeout(GET_TIMEOUT_MS)
-    {
-        Err(RayError::Task(msg)) => {
-            assert!(msg.contains("poisoned"), "got: {msg}");
-            println!("  get_value after panic → Task({msg})");
-        }
-        other => panic!("expected RayError::Task with poisoned, got {other:?}"),
-    }
+        .expect("get_value after panic should recover mutex");
+    assert_eq!(val_after_panic, final_val);
+    println!("  get_value after panic → {val_after_panic} (mutex recovered)");
 
     let pid_after_panic: u32 = ray
         .actor_call(actor_a.id(), ACTOR_WORKER_PID, &[], &[])
@@ -594,8 +590,8 @@ fn run_local(worker_so: String) {
     assert_eq!(after_bad_val, 113);
     println!("  local actor after arg errors: value={after_bad_val}");
 
-    // 4. 本地 Actor 方法体 panic：进程存活、后续 &self 报 poisoned、无 self 仍正常返回
-    println!("\n--- 4. Local mode actor method panic & poison ---");
+    // 4. 本地 Actor 方法体 panic：进程存活、后续 &self 恢复锁并正常返回、无 self 仍正常返回
+    println!("\n--- 4. Local mode actor method panic & recovery ---");
     let actor_panic_msg = serialize(&"local-actor-panic-t43".to_string()).unwrap();
     let actor_panic_raw = ray
         .actor_call(
@@ -613,16 +609,14 @@ fn run_local(worker_so: String) {
         &["local-actor-panic-t43"],
     );
 
-    let poisoned_raw = ray
+    let recovered_val: i64 = ray
         .actor_call(local_actor.id(), ACTOR_GET_VALUE, &[], &[])
         .expect("submit local get_value after panic")
-        .get_raw_bytes()
-        .expect("raw bytes for local get_value after panic");
-    assert_local_pack_error(
-        "local actor get_value after panic",
-        &poisoned_raw,
-        &["poisoned"],
-    );
+        .cast::<i64>()
+        .get_timeout(GET_TIMEOUT_MS)
+        .expect("local get_value after panic should recover mutex");
+    assert_eq!(recovered_val, after_bad_val);
+    println!("  local get_value after panic → {recovered_val} (mutex recovered)");
 
     let local_assoc_pid: u32 = ray
         .actor_call(local_actor.id(), ACTOR_WORKER_PID, &[], &[])

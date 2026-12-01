@@ -385,7 +385,7 @@ void ray_register_member_function(const char *func_name, ray_member_callback_t c
 /// Copy a std::string (may contain null bytes) into a heap-allocated ray_bytes_t.
 ///
 /// 空串也要拿到非空指针：`malloc(0)` 允许返回 null，而 Rust 侧的 `CBytesGuard`
-/// 把 null 当成错误（crates/rayrust-sys/src/lib.rs:218-225），本地模式未配置
+/// 把 null 当成错误（见 `crates/rayrust-sys/src/lib.rs` 中的 `CBytesGuard`），本地模式未配置
 /// namespace 时就会把 `""` 读成失败。
 static ray_bytes_t dup_bytes(const std::string &s) {
     char *data = static_cast<char *>(std::malloc(s.size() ? s.size() : 1));
@@ -3858,11 +3858,6 @@ ray_bytes_t *ray_get_many(const ray_bytes_t *ids, size_t count, int timeout_ms) 
             }
             unique_of_element.push_back(it->second);
         }
-        if (unique_ids.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
-            set_last_error("too many unique object IDs in batch");
-            return nullptr;
-        }
-
         const int64_t start = steady_clock_ms();
         auto ready = runtime->Wait(
             unique_ids, static_cast<int>(unique_ids.size()), timeout_ms);
