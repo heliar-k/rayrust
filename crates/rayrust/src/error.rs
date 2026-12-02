@@ -23,9 +23,19 @@ pub enum RayError {
 
     /// C ABI wrapper or input validation error (for example invalid ID length,
     /// malformed JSON options, out-of-range `ActorOptions`, or unsupported
-    /// local-mode operation).
+    /// local-mode operation). Corresponds to `RAY_ERROR_KIND_GENERIC`.
     #[error("FFI error: {0}")]
     Ffi(String),
+
+    /// Ray 自己抛出的 `RayException` 基类：C 包装层没有把它归入 Actor、Task、
+    /// Worker、Unreconstructable、Timeout 这五种更具体的类别。对应 `RAY_ERROR_KIND_RAY`。
+    ///
+    /// 典型场景是空函数名：`task_call("", ...)` 与 `actor_call(.., "", ..)` 在 C 侧由
+    /// `RemoteFunctionHolder` 的构造函数抛出 `RayException`，在任何运行时查询之前
+    /// 拒绝。与 [`RayError::Ffi`] 的区别在于拒绝来自 Ray 的接口层，调用方可以据此把
+    /// 「参数被 Ray 拒绝」与「参数在进入 Ray 之前就被 C 包装层拒绝」分开处理。
+    #[error("Ray error: {0}")]
+    Ray(String),
 
     /// Requested object could not be found in the object store.
     #[error("Object not found: {0}")]

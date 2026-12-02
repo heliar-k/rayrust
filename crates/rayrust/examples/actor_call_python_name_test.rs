@@ -35,9 +35,10 @@
 //! 3. `actor_call_python(id, "in\0crement")`：在 Rust FFI 边界被拒成 `RayError::Ffi`，
 //!    消息含 `method_name` 与 `interior NUL`；随后 `get` 仍读到 8
 //! 4. 对照：C++ actor（`__rayrust_actor_factory_counter`，构造参数 41）的
-//!    `actor_call(id, "")`：被拒成 `RayError::Ffi`，消息含 `Function not found`；随后
+//!    `actor_call(id, "")`：被拒成 `RayError::Ray`，消息含 `Function not found`；随后
 //!    它的 `get` 读到 41（C++ 入口在驱动里构造 `RemoteFunctionHolder` 时就抛
-//!    `Function not found`，`cpp/include/ray/api/ray_runtime.h:41-45`，任务根本没提交）
+//!    `Function not found`，`cpp/include/ray/api/ray_runtime.h:41-45`，这是 Ray 接口层的
+//!    `RayException` 基类，记录为 `RAY_ERROR_KIND_RAY`，任务根本没提交）
 
 use rayrust::prelude::*;
 
@@ -75,10 +76,22 @@ fn cluster_config() -> RayConfig {
         .code_search_path(vec![worker_so])
 }
 
-/// 一次应当被拒绝的调用：必须是 `RayError::Ffi`，消息里含全部 `needles`。
-fn expect_refused<T>(label: &str, result: Result<T, RayError>, needles: &[&str]) {
+/// 一次应当被拒绝的调用：必须返回 `variant` 对应的错误变体，消息里含全部 `needles`。
+fn expect_refused<T>(
+    label: &str,
+    result: Result<T, RayError>,
+    variant: fn(String) -> RayError,
+    needles: &[&str],
+) {
     match result {
-        Err(RayError::Ffi(message)) => {
+        Err(error) => {
+            if std::mem::discriminant(&error) != std::mem::discriminant(&variant(String::new())) {
+                panic!("{}: returned unexpected error variant: {}", label, error);
+            }
+            let message = match &error {
+                RayError::Ffi(message) | RayError::Ray(message) => message.clone(),
+                _ => unreachable!("discriminant checked above"),
+            };
             for needle in needles {
                 assert!(
                     message.contains(needle),
@@ -88,9 +101,8 @@ fn expect_refused<T>(label: &str, result: Result<T, RayError>, needles: &[&str])
                     message
                 );
             }
-            println!("  {} -> Ffi({})", label, message);
+            println!("  {} -> {}", label, error);
         }
-        Err(other) => panic!("{}: returned unexpected error variant: {}", label, other),
         Ok(_) => panic!("{}: unexpectedly succeeded", label),
     }
 }
@@ -143,6 +155,7 @@ fn main() {
     expect_refused(
         "actor_call_python(id, \"\")",
         ray.actor_call_python(counter.id(), "", &[], &[]),
+        RayError::Ffi,
         &["the method name is empty"],
     );
     let value = read_i64(&ray, counter.id(), "get");
@@ -153,6 +166,7 @@ fn main() {
     expect_refused(
         "actor_call_python(id, \"in\\0crement\")",
         ray.actor_call_python(counter.id(), "in\0crement", &[], &[]),
+        RayError::Ffi,
         &["method_name", "interior NUL"],
     );
     let value = read_i64(&ray, counter.id(), "get");
@@ -176,6 +190,7 @@ fn main() {
     expect_refused(
         "actor_call(cpp_id, \"\")",
         ray.actor_call(cpp_counter.id(), "", &[], &[]),
+        RayError::Ray,
         &["Function not found"],
     );
     let value: i64 = ray

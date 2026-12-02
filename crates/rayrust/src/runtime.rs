@@ -18,10 +18,15 @@ use crate::task_args::TaskArgs;
 /// Result of `wait()`: (ready, unready) object references.
 pub type WaitResult<T> = Result<(Vec<ObjectRef<T>>, Vec<ObjectRef<T>>), RayError>;
 
+/// 调度器把资源量乘以这个数存成整数（`FractionalResourceQuantity::kResourceUnitScaling`，
+/// 与 Python 层 `ray._raylet.RESOURCE_UNIT_SCALING` 同值）。
+const RESOURCE_UNIT_SCALING: f64 = 10000.0;
+
 /// Map the class Ray recorded for a failure onto a `RayError` variant.
 fn error_from_kind(kind: ErrorKind, msg: String) -> RayError {
     match kind {
-        ErrorKind::None | ErrorKind::Generic | ErrorKind::Ray => RayError::Ffi(msg),
+        ErrorKind::None | ErrorKind::Generic => RayError::Ffi(msg),
+        ErrorKind::Ray => RayError::Ray(msg),
         ErrorKind::Actor => RayError::Actor(msg),
         ErrorKind::Task => RayError::Task(msg),
         ErrorKind::Worker => RayError::Worker(msg),
@@ -60,10 +65,26 @@ fn check_no_nul(context: &str, field: &str, value: &str) -> Result<(), RayError>
     Ok(())
 }
 
-/// 资源值必须是有限非负数。
+/// 与 Ray Python 层同一套规则，分两处：
 ///
-/// `NaN` 会拼出 `{"CPU":NaN}` 这种非法 JSON，只在 C 入口里变成一条没有字段名的
-/// nlohmann 解析错误；无穷大与超大值会让调度器要求一个永远满足不了的资源量。
+/// 1. 必须是有限数：`NaN` 会拼出 `{"CPU":NaN}` 这种非法 JSON，只在 C 入口里变成一条
+///    没有字段名的 nlohmann 解析错误；无穷大与超大值会让调度器要求一个永远满足不了的
+///    资源量。
+/// 2. 不能为负。
+/// 3. 非零小数的精度不能超过 0.0001：调度器内部把资源量乘以 10000 存成整数
+///    （`FractionalResourceQuantity::kResourceUnitScaling`），更小的小数会被乘成 0
+///    （`ray/_common/ray_option_utils.py` 的 `_validate_resource_quantity`）。
+/// 4. 「单位实例」资源大于等于 1 时必须是整数（`python/ray/_raylet.pyx` 的
+///    `prepare_resources`，按 Ray 配置项 `predefined_unit_instance_resources` 与
+///    `custom_unit_instance_resources` 的默认值）：`GPU`、`neuron_cores`、`TPU`、`NPU`、
+///    `HPU`、`RBLN`、`FURIOSA`。`0.5` 个这类资源是多个任务共享一个设备的写法，照常
+///    接受。
+/// 5. `TPU` 另外只接受 1、2、4、8（`TPUAcceleratorManager.validate_resource_request_quantity`）。
+///
+/// `CPU` 与自定义资源名只受前三条约束，`CPU: 0.5` 与 `CPU: 1.5` 都交给调度器。
+///
+/// 第 4 条的清单与上游 C++ SDK 的 `CheckTaskOptions`（`cpp/include/ray/api/task_options.h`）
+/// 不同：那边对所有资源统一要求「大于 1 时必须是整数」；本绑定以 Python 层为准。
 fn check_resource_value(context: &str, name: &str, value: f64) -> Result<(), RayError> {
     if !value.is_finite() {
         return Err(RayError::Ffi(format!(
@@ -74,6 +95,27 @@ fn check_resource_value(context: &str, name: &str, value: f64) -> Result<(), Ray
     if value < 0.0 {
         return Err(RayError::Ffi(format!(
             "{}: resource {:?} must be non-negative, got {}",
+            context, name, value
+        )));
+    }
+    if value != 0.0 && (value * RESOURCE_UNIT_SCALING).trunc() == 0.0 {
+        return Err(RayError::Ffi(format!(
+            "{}: the precision of the fractional quantity of resource {:?} cannot go beyond 0.0001, got {}",
+            context, name, value
+        )));
+    }
+    if matches!(name, "GPU" | "neuron_cores" | "TPU" | "NPU" | "HPU" | "RBLN" | "FURIOSA")
+        && value >= 1.0
+        && value.fract() != 0.0
+    {
+        return Err(RayError::Ffi(format!(
+            "{}: resource {:?} quantities >1 must be whole numbers, got {}",
+            context, name, value
+        )));
+    }
+    if name == "TPU" && !matches!(value, 1.0 | 2.0 | 4.0 | 8.0) {
+        return Err(RayError::Ffi(format!(
+            "{}: resource {:?} must be one of 1, 2, 4, 8 (supported TPU chip counts), got {}",
             context, name, value
         )));
     }
@@ -2055,13 +2097,14 @@ fn submit_task_async(
 /// `is_ref` 要么为空（所有参数都是值），要么与 `args` 一一对应。
 ///
 /// 长度对不上时 C 侧会按 `arg_count` 越界读：读到的那一字节会让参数被静默地按错误
-/// 形状解释，或者让一个短 buffer 被当成对象 id 而终止进程。
+/// 形状解释，或者让一个短 buffer 被当成对象 id 而终止进程。错误文本与 C 入口
+/// `check_reference_arg_ids` 一致，类别同为 `RAY_ERROR_KIND_GENERIC`。
 fn check_is_ref_len(args_len: usize, is_ref: &[bool]) -> Result<(), RayError> {
     if is_ref.is_empty() || is_ref.len() == args_len {
         return Ok(());
     }
     Err(RayError::Ffi(format!(
-        "is_ref has {} entries but there are {} arguments; pass an empty slice to treat every argument as a value",
+        "is_ref_count ({}) does not match arg_count ({}); pass an empty slice to treat every argument as a value",
         is_ref.len(),
         args_len
     )))
@@ -2453,6 +2496,14 @@ impl TaskOptions {
     ///
     /// Adding another resource leaves the task at one CPU: the default is merged
     /// in at submission, so zero CPU needs an explicit `("CPU", 0.0)`.
+    ///
+    /// The value follows the Ray Python layer's resource rules and an invalid one
+    /// returns [`RayError::Ffi`] at submission instead of being sent to the
+    /// scheduler: it must be a finite non-negative number, a non-zero fraction
+    /// cannot be finer than 0.0001, and `GPU`/`neuron_cores`/`TPU`/`NPU`/`HPU`/`RBLN`/`FURIOSA`
+    /// take whole numbers from 1 upward (`("GPU", 0.5)` is the documented way to
+    /// share a device; `TPU` additionally takes only 1, 2, 4 or 8). `CPU` and
+    /// custom resource names accept any such value.
     pub fn resource(mut self, name: impl Into<String>, value: f64) -> Self {
         self.resources.push((name.into(), value));
         self
@@ -2461,6 +2512,7 @@ impl TaskOptions {
     /// Set resource requirements as a slice of `(name, value)` pairs.
     ///
     /// The same default as [`TaskOptions::resource`]: no `CPU` key means one CPU.
+    /// Values are validated by the rules on [`TaskOptions::resource`].
     pub fn resources(mut self, resources: Vec<(String, f64)>) -> Self {
         self.resources = resources;
         self
@@ -2712,12 +2764,17 @@ impl ActorOptions {
     }
 
     /// Add a resource requirement, e.g. `("CPU", 2.0)`.
+    ///
+    /// Values follow the same rules as [`TaskOptions::resource`]; an invalid one
+    /// returns [`RayError::Ffi`] when the actor is created.
     pub fn resource(mut self, name: impl Into<String>, value: f64) -> Self {
         self.resources.push((name.into(), value));
         self
     }
 
     /// Set resource requirements as a slice of `(name, value)` pairs.
+    ///
+    /// Values follow the same rules as [`TaskOptions::resource`].
     pub fn resources(mut self, resources: Vec<(String, f64)>) -> Self {
         self.resources = resources;
         self
@@ -3705,7 +3762,7 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
     fn assert_len_rejected<T>(label: &str, result: Result<T, RayError>) {
         match result {
             Err(RayError::Ffi(msg)) => assert!(
-                msg.contains("is_ref has 1 entries but there are 2 arguments"),
+                msg.contains("is_ref_count (1) does not match arg_count (2)"),
                 "{} 的消息看不出长度对不上: {}",
                 label,
                 msg
@@ -3724,6 +3781,75 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
             "预期 RayError::Runtime(\"x\"), 实际得到 {:?}",
             err
         );
+    }
+
+    /// `RAY_ERROR_KIND_RAY` 是 Ray 接口层的 `RayException` 基类，与 C 包装层自己的
+    /// `GENERIC` 分属两个变体。
+    #[test]
+    fn error_from_kind_maps_ray_kind_to_ray_error_ray() {
+        assert_eq!(ErrorKind::from_raw(2), ErrorKind::Ray);
+        let err = error_from_kind(ErrorKind::Ray, "x".to_string());
+        assert!(
+            matches!(err, RayError::Ray(ref msg) if msg == "x"),
+            "预期 RayError::Ray(\"x\"), 实际得到 {:?}",
+            err
+        );
+        assert!(matches!(
+            error_from_kind(ErrorKind::Generic, "x".to_string()),
+            RayError::Ffi(_)
+        ));
+    }
+
+    /// 与 Python 层 `_validate_resource_quantity` 同一套规则：非有限数、负数、精度超过
+    /// 0.0001 的非零小数、以及按资源名区分的加速器整数要求。
+    #[test]
+    fn check_resource_value_follows_python_layer_rules() {
+        let ok = |name: &str, value: f64| {
+            assert!(
+                check_resource_value("T", name, value).is_ok(),
+                "resource {name} = {value} should be accepted"
+            );
+        };
+        let rejected = |name: &str, value: f64, needle: &str| {
+            match check_resource_value("T", name, value) {
+                Err(RayError::Ffi(msg)) => assert!(
+                    msg.contains(needle),
+                    "resource {name} = {value}: message lacks {needle:?}: {msg}"
+                ),
+                other => panic!("resource {name} = {value} should be rejected, got {other:?}"),
+            }
+        };
+
+        // 有限、非负、精度
+        rejected("CPU", f64::NAN, "must be a finite number");
+        rejected("CPU", f64::INFINITY, "must be a finite number");
+        rejected("CPU", -1.0, "must be non-negative");
+        rejected("CPU", 0.00001, "cannot go beyond 0.0001");
+        rejected("Custom", 0.00009, "cannot go beyond 0.0001");
+        ok("CPU", 0.0);
+        ok("CPU", 0.0001);
+        ok("CPU", 0.5);
+        ok("CPU", 2.5);
+        ok("Custom", 1.5);
+
+        // 「单位实例」资源：>= 1 时必须是整数，0.5 是共享一个设备的写法
+        for name in ["GPU", "HPU", "RBLN", "neuron_cores", "NPU", "FURIOSA"] {
+            rejected(name, 1.5, "must be whole numbers");
+            rejected(name, 2.5, "must be whole numbers");
+            ok(name, 0.0);
+            ok(name, 0.5);
+            ok(name, 2.0);
+        }
+
+        // TPU 在整数要求之外只接受合法芯片数，0 也被拒绝（Python 层 TPU manager 对 0 同样报错）；
+        // >= 1 的非整数 TPU 先被上一条整数规则拦下，< 1 的走到芯片数规则
+        rejected("TPU", 1.5, "must be whole numbers");
+        rejected("TPU", 0.5, "must be one of 1, 2, 4, 8");
+        rejected("TPU", 3.0, "must be one of 1, 2, 4, 8");
+        rejected("TPU", 0.0, "must be one of 1, 2, 4, 8");
+        for v in [1.0, 2.0, 4.0, 8.0] {
+            ok("TPU", v);
+        }
     }
 
     #[test]
