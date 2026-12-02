@@ -1,28 +1,25 @@
-//! `exit_actor()`：让 actor 自己结束。
+//! `exit_actor()`: intentionally terminate the current actor.
 //!
-//! Ray 的退出机制是一条必须一直往上走的异常：`AbstractRayRuntime::ExitActor` 抛
-//! `RayIntentionalSystemExitException`（`cpp/src/ray/runtime/abstract_ray_runtime.cc:275-281`），
-//! `GetExecuteResult` 用 `catch (RayIntentionalSystemExitException &)` 把它变成
-//! `Status::IntentionalSystemExit`（`cpp/src/ray/runtime/task/task_executor.cc:97-100`），
-//! `ExecuteTask` 见到该状态直接返回（同文件 209-211），core worker 据此关掉 actor 且
-//! 不按 `max_restarts` 重启。
+//! Ray implements intentional actor exit via an exception that must unwind out of task
+//! execution: `AbstractRayRuntime::ExitActor` throws `RayIntentionalSystemExitException`
+//! (`cpp/src/ray/runtime/abstract_ray_runtime.cc:275-281`), `GetExecuteResult` catches it
+//! and turns it into `Status::IntentionalSystemExit`
+//! (`cpp/src/ray/runtime/task/task_executor.cc:97-100`), and `ExecuteTask` returns that
+//! status directly so CoreWorker stops the actor without applying `max_restarts`.
 //!
-//! Rust 帧里无法抛出这个异常，C 的 trampoline 捕获它又会掐掉机制。所以
-//! [`exit_actor`] 只置一个线程局部标志并返回；宏回调通过 [`crate::callback`]
-//! 在用户代码返回之后读这个标志，置位时返回 `rayrust_sys` 对应的退出状态
-//! （`RAY_CALLBACK_INTENTIONAL_EXIT` 或 `RAY_CALLBACK_EXIT_OUTSIDE_ACTOR`），C 侧在
-//! Rust 帧退出之后再抛出对应的异常。详见 `crates/rayrust-sys/wrapper/ray_c.h` 里
-//! `ray_callback_status_t` 的说明。
+//! Because a Rust frame cannot throw a C++ exception across the C ABI, [`exit_actor`] sets a
+//! thread-local flag and returns. Macro callbacks inspect the flag through [`crate::callback`]
+//! after user code returns and report `RAY_CALLBACK_INTENTIONAL_EXIT` or
+//! `RAY_CALLBACK_EXIT_OUTSIDE_ACTOR`, letting the C trampoline throw the corresponding C++
+//! exception once the Rust frame has exited. See `ray_callback_status_t` in
+//! `crates/rayrust-sys/wrapper/ray_c.h`.
 //!
-//! ## 本地模式
+//! ## Local mode
 //!
-//! 本地模式（[`RayConfig::local`](crate::RayConfig)）没有 core worker，actor 方法在
-//! 驱动进程里直接执行，退出语义没有承接方：`TaskExecutor::Invoke` 的
-//! `catch (std::exception &)`（`cpp/src/ray/runtime/task/task_executor.cc:336-341`）会把
-//! 退出状态抛出的异常当成普通失败打包成错误载荷（`abstract_ray_runtime.cc:31-36`）。所以
-//! [`exit_actor`] 在本地模式**不置标志、直接返回**，是一个明确的空操作——让退出状态抛出
-//! 去只会得到与退出无关的结果（返回 `()` 的方法看到 `Ok(())`，返回值的方法看到
-//! `Serialization` 解码错误），比空操作更难理解。
+//! Local mode ([`RayConfig::local`](crate::RayConfig::local)) has no CoreWorker and runs actor
+//! methods directly inside the driver process, where `TaskExecutor::Invoke`'s generic
+//! `catch (std::exception &)` would turn the exit exception into an ordinary error payload.
+//! [`exit_actor`] therefore returns immediately as a documented no-op in local mode.
 
 use std::cell::Cell;
 
@@ -32,48 +29,42 @@ thread_local! {
     static EXIT_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// 结束当前 actor。
+/// Intentionally terminate the currently executing actor.
 ///
-/// 集群模式下在 `#[rayrust::actor]` 的方法体里有意义：方法返回之后 actor 被关闭，
-/// 关闭不会被 `max_restarts` 重启（上游把这次退出记成 `Status::IntentionalSystemExit`，
-/// 与失败区分开）。在 `#[rayrust::remote]` 任务或 actor 的 `new()` 里调用会让该次调用
-/// 失败：C 侧抛 `RayException("exit_actor() can only be called from inside an actor
-/// method")`。任务失败从对象读取回报；构造函数失败的 actor 不会启动，`actor_create`
-/// 照常返回 handle，第一次方法调用报 `RayError::Actor`。
+/// In cluster mode, calling `exit_actor()` inside a `#[rayrust::actor]` method stops the actor
+/// after the method returns without triggering `max_restarts` (Ray records
+/// `Status::IntentionalSystemExit`). Calling it inside a `#[rayrust::remote]` task or an actor's
+/// `new()` constructor fails that call with `RayException("exit_actor() can only be called from
+/// inside an actor method")`; for a constructor, `actor_create` still returns a handle and the
+/// first method call fails with [`RayError::Actor`](crate::RayError::Actor).
 ///
-/// 本地模式（[`RayConfig::local`](crate::RayConfig)）里这个调用是空操作：本地模式没有
-/// core worker，上面的退出语义由 core worker 承担，本地模式没有对应的路径。三类位置
-/// 都是「什么也不发生」：
+/// In local mode ([`RayConfig::local`](crate::RayConfig::local)), there is no CoreWorker to
+/// handle intentional exit, so `exit_actor()` is a no-op across actor methods, remote tasks,
+/// and actor constructors: methods return normally and the actor stays alive.
 ///
-/// - actor 方法里调用：方法照常返回它自己的值，actor 继续活着，状态不变；
-/// - `#[rayrust::remote]` 任务里调用：任务照常返回它自己的值；
-/// - `new()` 里调用：actor 正常创建。
+/// `exit_actor()` returns `()`: code following it inside the method still runs to completion,
+/// and the method's return value is discarded on the cluster-mode exit path.
 ///
-/// 空操作是刻意选的。本地模式里让退出状态照旧抛出去，异常会被 `TaskExecutor::Invoke` 的
-/// `catch (std::exception &)`（`cpp/src/ray/runtime/task/task_executor.cc:336-341`）当成
-/// 普通失败打包成错误载荷；返回 `()` 的方法看到 `Ok(())`（看起来像退出成功），返回值
-/// 的方法看到一条与退出无关的 `Serialization("invalid type: unit value, ...")` 解码错误
-/// （#22：`get` 只取载荷里的第一个值）。两种都比空操作更难理解。
+/// ## Thread restriction
 ///
-/// 返回 `()`：集群模式下调用之后这段代码仍然会跑完，结果被丢弃（退出路径不序列化
-/// 返回值）。
-///
-/// ## 线程限制
-///
-/// 标志是线程局部的，只有调用发生在宏生成回调所在的那个线程上才生效。以下两类调用
-/// 会被静默忽略——既不报错，也不生效，调用方拿不到任何信号：
-///
-/// - 在 `#[remote]` 的 `async fn` 里用 `tokio::spawn` 或 `spawn_blocking` 派生的闭包
-///   中调用。`block_on_async` 只保证 future 主体在回调线程上 poll，派生出去的任务跑在
-///   tokio 的工作线程上，`take_exit_request()` 在回调线程上读到的是 `false`；
-/// - actor 方法里自建线程（`std::thread::spawn`）中调用。
+/// The exit flag is thread-local and only takes effect when called on the thread running the
+/// macro-generated callback. Calls made from spawned threads (`std::thread::spawn`) or from
+/// tasks spawned onto the tokio pool (`tokio::spawn` / `spawn_blocking` inside an `async`
+/// `#[remote]` function) are silently ignored.
 ///
 /// # Example
-/// ```ignore
+///
+/// ```no_run
+/// struct Worker;
+///
 /// #[rayrust::actor]
 /// impl Worker {
-///     fn new() -> Self { Worker }
-///     fn stop(&self) { rayrust::exit_actor(); }
+///     fn new() -> Self {
+///         Worker
+///     }
+///     fn stop(&self) {
+///         rayrust::exit_actor();
+///     }
 /// }
 /// ```
 pub fn exit_actor() {

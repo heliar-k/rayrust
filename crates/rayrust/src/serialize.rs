@@ -1,61 +1,66 @@
-//! Serialization bridge between Rust and Ray C++ SDK.
+//! Serialization bridge between Rust and the Ray C++ SDK.
 //!
-//! Ray C++ SDK uses msgpack for serialization. We use `rmp-serde` which
-//! produces compatible msgpack output.
+//! The Ray C++ SDK uses msgpack for serialization; `rayrust` uses `rmp-serde` to produce
+//! compatible msgpack bytes.
 //!
-//! ## 跨语言载荷
+//! ## Cross-language payloads
 //!
-//! 带 `XLANG` / `PYTHON` metadata 的载荷前面有 9 字节头：第一个值是 msgpack 段的
-//! 长度，其余字节是 Ray 没有清零的填充（`serialization.pxi` 用
-//! `make_shared[LocalMemoryBuffer]` 申请缓冲区，内容任意）。长度只占 1、2、3 或
-//! 5 字节（正 fixint / `0xcc` / `0xcd` / `0xce`），填充因此是 8、7、6 或 4 字节，
-//! 不是固定 8 字节。
+//! Payloads carrying `XLANG` or `PYTHON` metadata start with a 9-byte header: the first value is
+//! the msgpack section length encoded as a msgpack integer (1, 2, 3, or 5 bytes for positive
+//! fixint / `0xcc` / `0xcd` / `0xce`, or all 9 bytes for `0xcf` when the msgpack section reaches
+//! 4 GiB). Any remaining header bytes are uninitialized padding in Python-produced payloads
+//! (Ray's `LocalMemoryBuffer`), whereas [`serialize_xlang`] zero-fills them.
 //!
-//! 这个长度只覆盖 msgpack 段。Python 的 `_serialize_to_msgpack`
-//! （`ray/_private/serialization.py`）把 msgpack 表达不了的对象放进 pickle5
-//! 段，接在 msgpack 段后面，并把 metadata 改成 `PYTHON`；所以带 pickle5 段的
-//! 载荷里声明长度小于「总长减 9」。Ray 的 `MessagePackSerializer` 用
-//! `strict_types=True`（`python/ray/includes/serialization.pxi:172-176`），tuple
-//! 也整个进 pickle5 段，Python 函数返回元组与返回自定义对象一样被拒。
+//! That declared length covers only the msgpack section. Python's `_serialize_to_msgpack`
+//! places objects that msgpack cannot represent (including Python tuples, since Ray sets
+//! `strict_types=True`) into a trailing pickle5 section and switches metadata to `PYTHON`, so the
+//! declared length is smaller than `data.len() - 9`.
 //!
-//! `RAW`（Python 任务返回 `bytes`）没有 9 字节头：`SerializationContext.serialize`
-//! 对 `bytes` 返回 `RawSerializedObject`（`ray/_private/serialization.py:713-721`），
-//! `NativeObjectStore::GetRaw` 的 `METADATA_STR_RAW` 分支再用
-//! `Serializer::Serialize(data, data_size)`（`ray/cpp/include/ray/api/serializer.h:35-40`）
-//! 把它包成一个裸 msgpack bin
-//! （`cpp/src/ray/runtime/object/native_object_store.cc:119-127`），首字节是
-//! `c4` / `c5` / `c6`，按下面的「无头」路径解码，拿到的就是原字节。
+//! `RAW` payloads (Python tasks returning `bytes`) carry no 9-byte header: `NativeObjectStore::GetRaw`
+//! wraps the raw bytes in a msgpack `bin` frame (`0xc4` / `0xc5` / `0xc6`), which is decoded
+//! directly through the headerless path.
 //!
-//! 判定只能看载荷形状，因为 Ray 2.51.1 的公开 C++ API 拿不到 metadata：
-//! `NativeObjectStore::GetRaw` 把 metadata 交给 `CheckException` 之后丢弃，
-//! `RayRuntime::Get` 只返回 msgpack 数据。
+//! Because the public C++ SDK discards object metadata after exception checks, decoding inspects
+//! payload shape:
+//! - Declared length equals the remaining bytes: the payload is pure msgpack and must be consumed
+//!   completely by a single value (trailing bytes return [`RayError::Serialization`]).
+//! - Declared length is smaller than the remaining bytes: a trailing pickle5 section is present;
+//!   [`deserialize_xlang`] and [`deserialize_xlang_value`] return [`RayError::Pickle5Section`]
+//!   with both section lengths so callers can read raw bytes with
+//!   [`ObjectRef::get_raw_bytes`](crate::ObjectRef::get_raw_bytes).
+//! - Declared length exceeds the remaining bytes: returns [`RayError::Serialization`].
 //!
-//! - 声明长度等于剩余字节：msgpack 段就是整段，要求被单个值完整消费，段内残留尾随
-//!   字节返回 [`RayError::Serialization`]；
-//! - 声明长度小于剩余字节：后面还有 pickle5 段，Rust 无法解码，
-//!   `deserialize_xlang` 与 `deserialize_xlang_value` 返回
-//!   [`RayError::Pickle5Section`]（含两段的长度），需要原始字节的调用方改用
-//!   `ObjectRef::get_raw_bytes`；
-//! - 声明长度大于剩余字节：同样返回 [`RayError::Serialization`]。
+//! All four public decoders ([`deserialize`], [`deserialize_value`], [`deserialize_xlang`], and
+//! [`deserialize_xlang_value`]) require the msgpack section to be completely consumed by a single
+//! value; any trailing bytes return [`RayError::Serialization`].
 //!
-//! 四个公开解码入口（[`deserialize`]、[`deserialize_value`]、[`deserialize_xlang`]、
-//! [`deserialize_xlang_value`]）均要求目标 msgpack 字节段被单个值完整消费；首个值
-//! 之后残留任何尾随字节都会返回 [`RayError::Serialization`]。
+//! Decoding object fetch entry points (`get`, `get_timeout`, `get_value*`, `get_*_async`, and
+//! `get_many*`) check `rayrust_sys::error_payload::extract` before msgpack decoding: if the
+//! buffer matches Ray's untranslated error frame (`9 + N` bytes wrapping a protobuf `RayException`
+//! or `RayErrorInfo`), it is reported as [`RayError::Unclassified`] carrying the extracted text
+//! rather than falling into the msgpack decoder. [`ObjectRef::get_raw_bytes`](crate::ObjectRef::get_raw_bytes)
+//! returns non-empty raw payloads directly without running error-frame recognition.
 //!
-//! 对象读取入口在解码之前先用 `rayrust_sys::error_payload::extract` 判定载荷是否为
-//! 未翻译错误对象的帧（`9 + N` 字节的 protobuf）：命中即返回携带该错误文本的
-//! [`RayError::Unclassified`]，未命中才解码，解码失败仍是 [`RayError::Serialization`]。
-//! 判定必须前置：跨语言路径剥掉 9 字节头后正文是单个完整 msgpack `bin`，对
-//! `Vec<u8>` 与 `rmpv::Value` 都能解出成功值；非跨语言路径首值是正文长度、后跟填充
-//! 与 `bin` 正文，前置判定让它返回携带错误文本的 [`RayError::Unclassified`]，避免
-//! 进入解码器被报告为尾随字节的 [`RayError::Serialization`]。帧规则（总长恰为
-//! `9 + N`、正文是 msgpack `bin`、protobuf 顶层字段号与 wire type 都在允许集合内、
-//! 文本非空且是合法 UTF-8）之外的字节不会被判定为帧；恰好拼成这些规则的载荷会被报告为
-//! [`RayError::Unclassified`]，代价是该载荷不再参与解码。
+//! For dynamic deserialization when the exact Python return type is unknown at compile time, use
+//! `rmpv::Value` (msgpack's equivalent of `serde_json::Value`).
 //!
-//! For dynamic/generic deserialization (when the Rust caller doesn't know the
-//! exact Python return type), use `rmpv::Value` which is msgpack's equivalent
-//! of `serde_json::Value`.
+//! ## Example
+//!
+//! ```
+//! use rayrust::{
+//!     deserialize, deserialize_value, deserialize_xlang, serialize, serialize_xlang,
+//! };
+//!
+//! let bytes = serialize(&vec![1i64, 2, 3])?;
+//! assert_eq!(deserialize::<Vec<i64>>(&bytes)?, vec![1, 2, 3]);
+//!
+//! let xlang = serialize_xlang(&"hello".to_string())?;
+//! assert_eq!(deserialize_xlang::<String>(&xlang)?, "hello");
+//!
+//! let dyn_val = deserialize_value(&bytes)?;
+//! assert_eq!(dyn_val.as_array().map(|a| a.len()), Some(3));
+//! # Ok::<(), rayrust::RayError>(())
+//! ```
 
 use serde::Serialize;
 

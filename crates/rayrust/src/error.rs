@@ -1,4 +1,19 @@
-//! Error types for rayrust.
+//! Error types for `rayrust`.
+//!
+//! # Example
+//!
+//! ```
+//! use rayrust::{deserialize, RayError};
+//!
+//! // Truncated msgpack int32 produces `MsgpackDecode` with the underlying error as `source()`.
+//! let err = deserialize::<i32>(&[0xd2, 0x00]).unwrap_err();
+//! assert!(matches!(err, RayError::MsgpackDecode(_)));
+//! assert!(std::error::Error::source(&err).is_some());
+//!
+//! // Trailing bytes after a valid value produce `Serialization`.
+//! let err = deserialize::<i32>(&[0x01, 0x02]).unwrap_err();
+//! assert!(matches!(err, RayError::Serialization(_)));
+//! ```
 
 use std::ffi::NulError;
 use std::str::Utf8Error;
@@ -27,13 +42,14 @@ pub enum RayError {
     #[error("FFI error: {0}")]
     Ffi(String),
 
-    /// Ray 自己抛出的 `RayException` 基类：C 包装层没有把它归入 Actor、Task、
-    /// Worker、Unreconstructable、Timeout 这五种更具体的类别。对应 `RAY_ERROR_KIND_RAY`。
+    /// Base `RayException` thrown by Ray itself when the C wrapper does not classify it into
+    /// `Actor`, `Task`, `Worker`, `Unreconstructable`, or `Timeout`. Corresponds to
+    /// `RAY_ERROR_KIND_RAY`.
     ///
-    /// 典型场景是空函数名：`task_call("", ...)` 与 `actor_call(.., "", ..)` 在 C 侧由
-    /// `RemoteFunctionHolder` 的构造函数抛出 `RayException`，在任何运行时查询之前
-    /// 拒绝。与 [`RayError::Ffi`] 的区别在于拒绝来自 Ray 的接口层，调用方可以据此把
-    /// 「参数被 Ray 拒绝」与「参数在进入 Ray 之前就被 C 包装层拒绝」分开处理。
+    /// Typical triggers include an empty function name (`RemoteFunctionHolder` throws
+    /// `RayException` before any runtime lookup) and `ObjectUnknownOwner` when reading an
+    /// unowned object ID. Distinct from [`RayError::Ffi`], which represents refusals originating
+    /// in the C wrapper before reaching Ray.
     #[error("Ray error: {0}")]
     Ray(String),
 
@@ -64,12 +80,12 @@ pub enum RayError {
     #[error("Unclassified error: {0}")]
     Unclassified(String),
 
-    /// Ray 把值存在 pickle5 段里（Python 的 `_serialize_to_msgpack` 对 msgpack
-    /// 表达不了的对象这样做）。这段字节 Rust 解不了，但原始字节仍然可读：用
-    /// `ObjectRef::get_raw_bytes` 取回后自行反序列化。
+    /// Ray stored the value in a trailing pickle5 section (Python's `_serialize_to_msgpack`
+    /// does this for objects that msgpack cannot represent).
     ///
-    /// 单独一个变体，因为这是唯一可恢复的解码失败：调用方可以据此分支，而不必
-    /// 去匹配错误文本。
+    /// Rust cannot decode pickle5 directly, so this variant is separated out as a recoverable
+    /// decode failure: callers can branch on it and fetch the raw bytes with
+    /// [`ObjectRef::get_raw_bytes`](crate::ObjectRef::get_raw_bytes).
     #[error(
         "Ray stored the value in a pickle5 section: {msgpack_len} msgpack bytes followed by \
          {pickle_len} bytes of pickle5; Rust cannot decode pickle5, read the raw bytes with \
@@ -94,12 +110,11 @@ pub enum RayError {
     #[error("UTF-8 conversion error: {0}")]
     Utf8(#[from] Utf8Error),
 
-    /// msgpack 编码失败。单独变体是为了保留底层错误的 `source()` 链：调用方可以
-    /// `downcast` 到底层的 `std::io::Error`，而不是只拿到一段字符串。
+    /// Msgpack encoding failed; preserves the underlying `source()` chain for downcasting.
     #[error("msgpack encode error: {0}")]
     MsgpackEncode(#[from] rmp_serde::encode::Error),
 
-    /// msgpack 解码失败，同上。
+    /// Msgpack decoding failed; preserves the underlying `source()` chain for downcasting.
     #[error("msgpack decode error: {0}")]
     MsgpackDecode(#[from] rmp_serde::decode::Error),
 }

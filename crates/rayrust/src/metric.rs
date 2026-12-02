@@ -1,44 +1,42 @@
-//! Ray C++ SDK `<ray/api/metric.h>` 指标封装：[`Gauge`]、[`Counter`]、[`Histogram`]、[`Sum`]。
+//! Ray C++ SDK `<ray/api/metric.h>` metric wrappers: [`Gauge`], [`Counter`], [`Histogram`], and [`Sum`].
 //!
-//! 四个指标类型对应 `libray_api.so` 公开导出的 `ray::Gauge`、`ray::Counter`、
-//! `ray::Histogram` 与 `ray::Sum`（`cpp/include/ray/api/metric.h:23-133`、
-//! `cpp/src/ray/runtime/metric/metric.cc:22-91`），可在驱动进程、`#[rayrust::remote]`
-//! 远程任务（含 `std::sync::LazyLock` 静态变量）以及 `#[rayrust::actor]` 状态结构体内构造并并发上报。
+//! Each type corresponds to the exported `ray::Gauge`, `ray::Counter`, `ray::Histogram`, and
+//! `ray::Sum` classes in `libray_api.so` (`cpp/include/ray/api/metric.h:23-133`,
+//! `cpp/src/ray/runtime/metric/metric.cc:22-91`). Handles can be constructed and recorded from
+//! the driver, from `#[rayrust::remote]` tasks (including `std::sync::LazyLock` statics), and
+//! from `#[rayrust::actor]` state structs.
 //!
-//! ## 后端聚合语义
+//! ## Backend aggregation semantics
 //!
-//! - [`Gauge`]：OpenCensus 路径注册 `Aggregation::LastValue()`（`src/ray/stats/metric.cc:189-197`），
-//!   OpenTelemetry 路径调用 `RegisterGaugeMetric`（`src/ray/observability/open_telemetry_metric_recorder.cc:122-154`），
-//!   保留最新记录的数值。
-//! - [`Counter`]：OpenCensus 路径注册 `Aggregation::Count()` 按事件次数计数
-//!   （`src/ray/stats/metric.cc:220-229`），OpenTelemetry 路径调用 `RegisterCounterMetric`
-//!   累加非负增量（`src/ray/observability/open_telemetry_metric_recorder.cc:161-172`）。
-//!   录制值要求有限且 `>= 0.0`。
-//! - [`Histogram`]：OpenCensus 路径注册 `Aggregation::Distribution(BucketBoundaries::Explicit(boundaries))`
-//!   （`src/ray/stats/metric.cc:204-214`），OpenTelemetry 路径调用 `RegisterHistogramMetric`
-//!   （`src/ray/observability/open_telemetry_metric_recorder.cc:187-225`），按严格单调递增的桶边界统计分布。
-//! - [`Sum`]：OpenCensus 路径注册 `Aggregation::Sum()` 按传入的 `f64` 数值累加求和
-//!   （`src/ray/stats/metric.cc:235-244`），OpenTelemetry 路径调用 `RegisterSumMetric`
-//!   注册 `DoubleUpDownCounter`（`src/ray/observability/open_telemetry_metric_recorder.cc:174-185`）。
+//! - [`Gauge`]: OpenCensus uses `Aggregation::LastValue()`; OpenTelemetry calls
+//!   `RegisterGaugeMetric`. Retains the most recently recorded finite `f64`.
+//! - [`Counter`]: OpenCensus uses `Aggregation::Count()` (counts invocations); OpenTelemetry calls
+//!   `RegisterCounterMetric` (accumulates non-negative deltas). Values must be finite and `>= 0.0`.
+//! - [`Histogram`]: OpenCensus uses `Aggregation::Distribution(BucketBoundaries::Explicit(boundaries))`;
+//!   OpenTelemetry calls `RegisterHistogramMetric`. Buckets observations by strictly increasing
+//!   boundaries.
+//! - [`Sum`]: OpenCensus uses `Aggregation::Sum()` (sums `f64` values); OpenTelemetry calls
+//!   `RegisterSumMetric` (`DoubleUpDownCounter`), accepting positive, zero, and negative values.
 //!
-//! ## 运行模式、关闭闸门与上游端口限制
+//! ## Runtime mode, shutdown gate, and upstream port limitation
 //!
-//! - **构造与析构独立于运行时生命周期**：`new`、`.name()` 与 `Drop` 仅操作 `ray::Metric`
-//!   实例本身，可在 [`crate::Ray::connect`] 或 [`crate::Ray::local`] 之前完成初始化，并可跨越运行时关闭与重建周期。
-//! - **关闭闸门保护**：`ray::stats::Shutdown()`（`src/ray/stats/stats.h:133-150`）停止导出线程与
-//!   `DeltaProducer` / `StatsExporter` / `OpenTelemetryMetricRecorder` 时保持
-//!   `StatsConfig::instance().is_stats_disabled_` 原值不变。所有录制调用在完成参数校验后统一经运行时关闭闸门校验：
-//!   运行时未初始化时返回 [`RayError::Ffi`]，关闭进行中或已关闭时返回 [`RayError::Runtime`]。
-//! - **本地模式行为**：本地模式未启动 `CoreWorkerProcess`，`StatsConfig::instance().IsStatsDisabled()`
-//!   保持初始值 `true`（`src/ray/stats/metric.h:90`、`src/ray/stats/metric.cc:62`），录制调用在活跃运行时上检查后作为空操作返回 `Ok(())`。
-//! - **集群模式上游端口限制**：上游 `ProcessHelper::RayStart`（`cpp/src/ray/util/process_helper.cc:80-179`，
-//!   第 `:153` 行）将 `CoreWorkerOptions::metrics_agent_port` 固定设为 `-1`，进程内 OpenCensus 与
-//!   OpenTelemetry 视图正常完成注册与聚合，向节点 metrics agent 建立 gRPC 连接导出时因端口 `-1` 无法连通。
+//! - **Lifecycle-independent construction and drop**: `new`, `name()`, and `Drop` operate only on
+//!   the `ray::Metric` object itself, so metrics can be created before [`crate::Ray::connect`] or
+//!   [`crate::Ray::local`] and reused across runtime shutdown and re-initialization cycles.
+//! - **Shutdown gate**: every recording method validates its arguments first and then checks the
+//!   runtime shutdown gate, returning [`RayError::Ffi`] when uninitialized and [`RayError::Runtime`]
+//!   when shutdown is in progress or complete.
+//! - **Local mode**: local mode does not start `CoreWorkerProcess`, so
+//!   `StatsConfig::instance().IsStatsDisabled()` remains `true` and recording calls return `Ok(())`
+//!   as a no-op once validated.
+//! - **Cluster-mode upstream port limitation**: upstream `ProcessHelper::RayStart` fixes
+//!   `CoreWorkerOptions::metrics_agent_port` to `-1`, so OpenCensus and OpenTelemetry views
+//!   register and aggregate in-process, while gRPC export to the node metrics agent cannot connect.
 //!
-//! ## 示例
+//! ## Example
 //!
 //! ```
-//! use rayrust::{Counter, Gauge, Histogram, Sum};
+//! use rayrust::{Counter, Gauge, Histogram, RayError, Sum};
 //!
 //! let gauge = Gauge::new("queue_depth", "Pending items", "items", &["worker"])?;
 //! let counter = Counter::new("requests_total", "Processed requests", "count", &["status"])?;
@@ -55,6 +53,10 @@
 //! assert_eq!(counter.name(), "requests_total");
 //! assert_eq!(hist.name(), "request_latency_ms");
 //! assert_eq!(sum.name(), "bytes_transferred");
+//!
+//! // Invalid metric names and non-monotonic histogram boundaries fail immediately.
+//! assert!(matches!(Gauge::new("1bad", "", "", &[]), Err(RayError::Ffi(_))));
+//! assert!(matches!(Histogram::new("h", "", "", &[5.0, 1.0], &[]), Err(RayError::Ffi(_))));
 //! # Ok::<(), rayrust::RayError>(())
 //! ```
 
@@ -171,16 +173,17 @@ impl fmt::Debug for MetricInner {
     }
 }
 
-/// 瞬时值指标（对应 `ray::Gauge`），保留最近一次写入的有限 `f64` 数值，支持正数、零与负数。
+/// Instantaneous value metric (wraps `ray::Gauge`), retaining the latest finite `f64`
+/// (positive, zero, or negative).
 pub struct Gauge {
     inner: MetricInner,
 }
 
 impl Gauge {
-    /// 创建 `Gauge` 指标。
+    /// Create a `Gauge` metric.
     ///
-    /// `name` 须满足正则 `^[a-zA-Z_:][a-zA-Z0-9_:]*$`；`tag_keys` 中每个键须非空、无内部
-    /// NUL 字节且互不重复。
+    /// `name` must match `^[a-zA-Z_:][a-zA-Z0-9_:]*$`; every key in `tag_keys` must be non-empty,
+    /// free of interior NUL bytes, and unique.
     pub fn new(
         name: &str,
         description: &str,
@@ -206,12 +209,12 @@ impl Gauge {
         Ok(Self { inner })
     }
 
-    /// 返回指标名称。
+    /// Return the metric name.
     pub fn name(&self) -> &str {
         self.inner.name()
     }
 
-    /// 将当前 `Gauge` 设为 `value`（须为有限 `f64`）。
+    /// Set the current `Gauge` value (must be a finite `f64`).
     pub fn set(&self, value: f64, tags: &[(&str, &str)]) -> Result<(), RayError> {
         let rc = unsafe {
             with_raw_tags(tags, |tags_ptr, tags_len| {
@@ -225,7 +228,7 @@ impl Gauge {
         }
     }
 
-    /// 通过基类 `ray::Metric::Record` 录制 `value`（须为有限 `f64`）。
+    /// Record `value` through the base `ray::Metric::Record` entry point (must be a finite `f64`).
     pub fn record(&self, value: f64, tags: &[(&str, &str)]) -> Result<(), RayError> {
         self.inner.record(value, tags, "Gauge::record")
     }
@@ -239,19 +242,19 @@ impl fmt::Debug for Gauge {
     }
 }
 
-/// 单调递增计数器指标（对应 `ray::Counter`）。
+/// Monotonically increasing counter metric (wraps `ray::Counter`).
 ///
-/// OpenCensus 路径使用 `Aggregation::Count()` 按事件调用次数计数，OpenTelemetry 路径使用
-/// `RegisterCounterMetric` 按传入的非负值累加。`value` 须有限且 `>= 0.0`。
+/// OpenCensus counts invocations via `Aggregation::Count()`; OpenTelemetry accumulates non-negative
+/// deltas via `RegisterCounterMetric`. `value` must be finite and `>= 0.0`.
 pub struct Counter {
     inner: MetricInner,
 }
 
 impl Counter {
-    /// 创建 `Counter` 指标。
+    /// Create a `Counter` metric.
     ///
-    /// `name` 须满足正则 `^[a-zA-Z_:][a-zA-Z0-9_:]*$`；`tag_keys` 中每个键须非空、无内部
-    /// NUL 字节且互不重复。
+    /// `name` must match `^[a-zA-Z_:][a-zA-Z0-9_:]*$`; every key in `tag_keys` must be non-empty,
+    /// free of interior NUL bytes, and unique.
     pub fn new(
         name: &str,
         description: &str,
@@ -277,12 +280,12 @@ impl Counter {
         Ok(Self { inner })
     }
 
-    /// 返回指标名称。
+    /// Return the metric name.
     pub fn name(&self) -> &str {
         self.inner.name()
     }
 
-    /// 递增计数器，`value` 须为有限且非负（`>= 0.0`）的 `f64`。
+    /// Increment the counter by a finite non-negative `value` (`>= 0.0`).
     pub fn inc(&self, value: f64, tags: &[(&str, &str)]) -> Result<(), RayError> {
         let rc = unsafe {
             with_raw_tags(tags, |tags_ptr, tags_len| {
@@ -296,7 +299,7 @@ impl Counter {
         }
     }
 
-    /// 通过基类 `ray::Metric::Record` 录制增量，`value` 须有限且 `>= 0.0`。
+    /// Record a finite non-negative delta (`>= 0.0`) through `ray::Metric::Record`.
     pub fn record(&self, value: f64, tags: &[(&str, &str)]) -> Result<(), RayError> {
         self.inner.record(value, tags, "Counter::record")
     }
@@ -310,17 +313,17 @@ impl fmt::Debug for Counter {
     }
 }
 
-/// 分桶分布直方图指标（对应 `ray::Histogram`）。
+/// Bucketed distribution histogram metric (wraps `ray::Histogram`).
 pub struct Histogram {
     inner: MetricInner,
 }
 
 impl Histogram {
-    /// 创建 `Histogram` 指标。
+    /// Create a `Histogram` metric.
     ///
-    /// `name` 须满足正则 `^[a-zA-Z_:][a-zA-Z0-9_:]*$`；`boundaries` 须非空、所有元素为有限
-    /// `f64` 且严格单调递增（`boundaries[i - 1] < boundaries[i]`）；`tag_keys` 中每个键须非空、
-    /// 无内部 NUL 字节且互不重复。
+    /// `name` must match `^[a-zA-Z_:][a-zA-Z0-9_:]*$`; `boundaries` must be non-empty, finite,
+    /// and strictly increasing (`boundaries[i - 1] < boundaries[i]`); every key in `tag_keys` must
+    /// be non-empty, free of interior NUL bytes, and unique.
     pub fn new(
         name: &str,
         description: &str,
@@ -354,12 +357,12 @@ impl Histogram {
         Ok(Self { inner })
     }
 
-    /// 返回指标名称。
+    /// Return the metric name.
     pub fn name(&self) -> &str {
         self.inner.name()
     }
 
-    /// 记录一次直方图观测值 `value`（须为有限 `f64`）。
+    /// Observe a finite `f64` sample value.
     pub fn observe(&self, value: f64, tags: &[(&str, &str)]) -> Result<(), RayError> {
         let rc = unsafe {
             with_raw_tags(tags, |tags_ptr, tags_len| {
@@ -378,7 +381,7 @@ impl Histogram {
         }
     }
 
-    /// 通过基类 `ray::Metric::Record` 录制观测值 `value`（须为有限 `f64`）。
+    /// Record a finite `f64` observation through `ray::Metric::Record`.
     pub fn record(&self, value: f64, tags: &[(&str, &str)]) -> Result<(), RayError> {
         self.inner.record(value, tags, "Histogram::record")
     }
@@ -392,19 +395,19 @@ impl fmt::Debug for Histogram {
     }
 }
 
-/// 数值累加和指标（对应 `ray::Sum`）。
+/// Cumulative sum metric (wraps `ray::Sum`).
 ///
-/// OpenCensus 路径使用 `Aggregation::Sum()` 按传入的 `f64` 数值累加求和，OpenTelemetry 路径使用
-/// `RegisterSumMetric` 注册 `DoubleUpDownCounter`，支持正数、零与负数。
+/// OpenCensus aggregates via `Aggregation::Sum()`; OpenTelemetry registers a
+/// `DoubleUpDownCounter` via `RegisterSumMetric`, accepting positive, zero, and negative values.
 pub struct Sum {
     inner: MetricInner,
 }
 
 impl Sum {
-    /// 创建 `Sum` 指标。
+    /// Create a `Sum` metric.
     ///
-    /// `name` 须满足正则 `^[a-zA-Z_:][a-zA-Z0-9_:]*$`；`tag_keys` 中每个键须非空、无内部
-    /// NUL 字节且互不重复。
+    /// `name` must match `^[a-zA-Z_:][a-zA-Z0-9_:]*$`; every key in `tag_keys` must be non-empty,
+    /// free of interior NUL bytes, and unique.
     pub fn new(
         name: &str,
         description: &str,
@@ -430,12 +433,12 @@ impl Sum {
         Ok(Self { inner })
     }
 
-    /// 返回指标名称。
+    /// Return the metric name.
     pub fn name(&self) -> &str {
         self.inner.name()
     }
 
-    /// 录制一次求和点 `value`（须为有限 `f64`）。
+    /// Record a finite `f64` delta.
     pub fn record(&self, value: f64, tags: &[(&str, &str)]) -> Result<(), RayError> {
         self.inner.record(value, tags, "Sum::record")
     }

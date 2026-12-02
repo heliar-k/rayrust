@@ -23,76 +23,77 @@
 //!
 //! ## Runtime generation
 //!
-//! 运行时初始化成功时发布一个代次，关闭时把它撤掉；没有活着的运行时的时候
-//! 代次是 0。每个引用记下创建时的代次（没有活着的运行时就是 0）。最后一个
-//! `Ray` 句柄 drop 之后运行时关闭，但它创建的引用还能被持有：这些引用上的
-//! `get`/`get_async`/`wait`/批量取在进入 FFI 之前就返回 `RayError::Runtime`，
-//! 消息里带引用自己的代次与活着的运行时的代次。
+//! Each successful runtime initialization publishes a generation (epoch), and shutdown revokes
+//! it (`0` when no runtime is active). Every `ObjectRef` records the generation active at
+//! creation time. After the last `Ray` handle is dropped and the runtime shuts down, any
+//! surviving `ObjectRef` rejects `get`, `get_async`, `wait`, and batch-get calls with
+//! `RayError::Runtime` before crossing FFI.
 //!
-//! ## id 宽度
+//! ## Object ID width
 //!
-//! 引用里存的就是 28 字节的 ObjectID。`ObjectRef::from`（走 `from_id`）接受任意长度
-//! 的字节，因为 `From` 不能失败；宽度在每个使用点检查：所有读取入口（`get`、
-//! `get_timeout`、`get_value*`、`get_raw_bytes`、`get_*_async`、`get_many*`、`wait`、
-//! `wait_async`）与作为引用参数提交时，不是 28 字节的 id 一律返回 `RayError::Ffi`，
-//! 进程不终止。上游的 `ObjectID::FromBinary` 对长度不符的输入直接 RAY_CHECK 终止进程
-//! （`src/ray/common/id.h:430-441`），0 字节则变成永不就绪的 nil id。
+//! Ray object IDs are 28 bytes wide. `ObjectRef::from(Vec<u8>)` accepts arbitrary lengths
+//! because `From` is infallible, and every read or submission entry point (`get`, `get_timeout`,
+//! `get_value*`, `get_raw_bytes`, `get_*_async`, `get_many*`, `wait`, `wait_async`, and
+//! reference arguments) validates the 28-byte width and returns `RayError::Ffi` on mismatch
+//! instead of letting `ObjectID::FromBinary` abort the process.
 //!
-//! ## 引用计数
+//! ## Reference counting
 //!
-//! 调用结果（`put`、`put_xlang`、`put_async`、`task_call*`、`actor_call*`）持有
-//! core worker 给每个返回 id 加的那个初始引用（`task_manager.cc` 的
-//! `AddOwnedObject(..., add_local_ref=true)`、`core_worker.cc` 的
-//! `CoreWorker::Put`）。构造时既不加也不减，`Clone` 加一个、`Drop` 减一个，
-//! 与 C++ 前端在 `ray/api/object_ref.h:42-49` 做的事相同。净计数也相同
-//! （core worker 初始 1 → C++ 构造 `ObjectRef` 加到 2 再去掉初始引用 → 1；
-//! 这里保持 1），省掉两次 FFI 调用。
+//! Handles returned by `put`, `put_xlang`, `put_async`, `task_call*`, and `actor_call*` own
+//! the initial CoreWorker local reference added by Ray: construction keeps that reference count
+//! at 1, `Clone` adds one, and `Drop` removes one.
 //!
-//! 从 id 字节重建的引用（`from_id`，`impl From<Vec<u8>>` 走这条）不持有 Ray 的
-//! 本地引用：构造时不加、`Clone` 时不加、`Drop` 时不减，与 Python 前端的
-//! `ray.ObjectRef(id_bytes)` 一致。对象能不能活到你读它的时候，取决于别处是否
-//! 还有引用。已释放的 id 在本地 core worker 的引用表里不存在，读取会立即返回
-//! `RayError::Ray`（`ObjectUnknownOwner`，Ray 接口层的 `RayException` 基类）；对可能已释放的
-//! 对象用 `get_timeout`，没有期限的 `get` 只在对象迟迟不就绪时不返回。
+//! Handles reconstructed from raw ID bytes (`ObjectRef::from(id_bytes)`) hold no Ray local
+//! reference (`Clone` and `Drop` do not adjust reference counts). By contrast, Python's
+//! `ray.ObjectRef(id_bytes)` adds a local reference by default when CoreWorker is active
+//! (`skip_adding_local_ref=False`), though raw ID bytes alone never populate owner information in
+//! either language. In cluster mode, reading an ID that has no owner entry in the local
+//! CoreWorker's reference table returns `RayError::Ray` (`ObjectUnknownOwner`); prefer
+//! `get_timeout` when liveness is uncertain.
 //!
-//! 转成字节（`impl From<ObjectRef<T>> for Vec<u8>`）之后引用不再由 Rust 管理，
-//! 计数保持不变、对象活到作业结束：调用方拿着 id 提交任务时，靠这一个引用保证
-//! 对象不会被提前释放。
+//! Converting an `ObjectRef<T>` into `Vec<u8>` (`Vec::from(obj)`) transfers the ID out of Rust
+//! management without dropping the local reference, keeping the object alive for the job.
 //!
-//! 只有属于当前活着的运行时、且 id 长度是 28 字节的引用才计数。运行时关闭
-//! （代次撤掉）之后 drop 引用只是跳过：core worker 已经关掉，引用表不存在，
-//! 没有可减的引用。这个跳过省掉一次进入 C++ 的调用；进入 C++ 的引用计数调用
-//! 与关闭之间的互斥在 C 包装层（`crates/rayrust-sys/wrapper/ray_c.cc` 的引用
-//! 计数闸门）：关闭开始时闸门拒绝新的调用，并等已经进入的那些退出（微秒级），
-//! 所以关闭一定能推进。闸门不覆盖 `get`/`put`/`wait` 这些阻塞调用。
-//! 工人进程不经过 `Ray::connect`，代次恒为 0，工人侧的引用不参与引用计数。
+//! Reference counting only updates CoreWorker's reference table for 28-byte IDs belonging to a
+//! live cluster runtime: handles dropped after shutdown or inside worker processes skip the FFI
+//! call, and in local mode the SDK has no CoreWorker reference table to update.
 //!
-//! 嵌套引用（返回的对象里装着别的对象引用）在 Rust 侧不可见：Ray 的
-//! `RayObject::GetNestedRefs()` 不在 wheel 附带的头文件里，`RayRuntime::Get`
-//! 也只交回载荷本身。Python 返回这样的值时，引用位于 pickle5 段里，Rust 解不开
-//! （`RayError::Serialization`）；它们既不会因为这个句柄而保持存活，也没有公开
-//! 途径读到那份列表（#19）。
+//! Nested object references inside returned objects are not exposed by the public C++ SDK. When
+//! Python returns a structure containing `ObjectRef`s, Ray places it in a pickle5 section and
+//! Rust reports `RayError::Pickle5Section` / `RayError::Serialization`.
 //!
-//! ## 作为参数
+//! ## Passing as task or actor arguments
 //!
-//! 引用可以顶替一个值参数传给 Rust 任务或 actor 方法（`ObjectRef<T>` 或
-//! `&ObjectRef<T>`，见 [`crate::TaskArg`]）：驱动不必先读出来，集群模式下 core
-//! worker 把对象的值投递给工人，本地模式下提交前取成值。调用器自己持有一份引用
-//! 直到提交的 FFI 调用返回，调用方不需要保证句柄活到某个时刻。传进来的句柄必须是
-//! 本进程当前持有的非跨语言引用（[`crate::TaskArg`] 检查 28 字节宽度、持有权以及
-//! `!obj.is_xlang()`；跨语言引用取 `.id()` 传给 `task_call_python` / `actor_call_python`）。
+//! An `ObjectRef<T>` or `&ObjectRef<T>` can be passed in place of a value parameter to a Rust
+//! task or actor method (see [`crate::TaskArg`]): CoreWorker resolves the object for the worker
+//! in cluster mode, and local mode fetches the value before submission. The handle must hold a
+//! live local reference in this process and must not be an XLANG handle (`!obj.is_xlang()`; pass
+//! `obj.id()` to `task_call_python` / `actor_call_python` for Python).
 //!
-//! Rust 任务不能把可用的引用交回来。`TaskExecutor` 给 `AllocateReturnObject` 传
-//! 的是空的嵌套引用表（`cpp/src/ray/runtime/task/task_executor.cc:251-258`），
-//! 所以 Rust 任务交回的 id 没有附带的嵌套引用；驱动侧的 core worker 只在它的引用
-//! 表里有这个 id 的 owner 时才能读（`core_worker.cc` 的 `GetObjects` 先查
-//! `HasOwner`，没有就 `ObjectUnknownOwner`，与对象是否还活着无关）。任务想把对象
-//! 交给驱动，就在驱动侧 put，或者让任务把值本身交回。Python 任务不受这条限制：
-//! 它返回的嵌套引用由 Ray 保活（`nested_inlined_refs`），只是 Rust 侧读不出那份
-//! 列表（见上一段）。
+//! Returning raw ID bytes from a Rust task does not transfer owner metadata because
+//! `TaskExecutor` passes an empty nested-reference table to `AllocateReturnObject`. If the driver
+//! already knows the owner (for example it still holds the original `ObjectRef`), reading the
+//! returned ID still succeeds; otherwise, in cluster mode, reading an ID whose owner is unknown
+//! to the local CoreWorker returns `ObjectUnknownOwner`. Put shared objects on the driver or
+//! return the value itself.
 //!
 //! For cross-language (Python) results, the data has a 9-byte XLANG header
 //! that is stripped before deserialization.
+//!
+//! ## Example
+//!
+//! ```
+//! use rayrust::ObjectRef;
+//!
+//! let raw_id = vec![0xab; 28];
+//! let obj: ObjectRef<i32> = ObjectRef::from(raw_id);
+//! assert_eq!(obj.id().len(), 28);
+//! assert_eq!(obj.id_hex(), "ab".repeat(28));
+//! assert!(!obj.is_xlang());
+//!
+//! let cast_obj: ObjectRef<String> = obj.cast();
+//! assert_eq!(cast_obj.id().len(), 28);
+//! ```
 
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -211,30 +212,22 @@ pub(crate) fn check_epoch(epoch: u64) -> Result<(), RayError> {
 /// a borrow on `Ray`. The underlying C++ SDK is a global singleton, so
 /// there is no ambiguity about which runtime instance is used.
 ///
-/// 引用带创建时的运行时代次。运行时只在最后一个 `Ray` 句柄 drop 时关闭，
-/// 引用可以活过它：这样的引用上调用 `get`/`get_async`/`get_timeout`/
-/// `wait`/批量取会返回 `RayError::Runtime`，消息里带引用自己的代次与活着的
-/// 运行时的代次，不会把调用交给已经关闭的 C++ 运行时。关闭之后从 id 字节
-/// 重建的引用（`impl From<Vec<u8>>` 走 `from_id`）拿到代次 0，同样被拒。
-/// 调用已经开始、另一个线程随后 drop 最后一个句柄时，那次已经进入 Ray SDK 的调用
-/// 仍然会与关闭竞争，可能让进程以退出码 1 终止：关闭里的 `CoreWorker::Disconnect()`
-/// （`src/ray/core_worker/core_worker.cc:563-596`）先关掉与 raylet 的 IPC 连接，在途
-/// `Get` 析构 `ipc::ScopedResponse`（`src/ray/raylet_ipc_client/raylet_ipc_client_interface.h:67-72`）
-/// 时在 `:70` 对 `Broken pipe` 执行 `RAY_CHECK`。这条风险覆盖 `get`、`get_timeout`
-/// 与 `get_async`（`get_async` 在 `spawn_blocking` 里调同一个
-/// `runtime::get_raw_timeout`）；这次调用也可能以错误返回（实测到过
-/// `Get object error: IOError: Broken pipe`）。关闭开始之后的新调用由代次与关闭闸门
-/// 挡成 `RayError::Runtime`。
+/// Each handle captures the runtime generation active at creation time. After the last `Ray`
+/// handle drops and the runtime shuts down, calls on surviving handles (`get`, `get_async`,
+/// `get_timeout`, `wait`, batch get) return `RayError::Runtime` before reaching FFI. Calls that
+/// already entered Ray's C++ `Get` before shutdown started may race with `CoreWorker::Disconnect`
+/// (either returning an IO error or aborting on a broken IPC pipe).
 ///
-/// 调用结果构造的引用同时持有 Ray 的一个本地引用：clone 时加一个，drop 时减一个。
-/// 集群模式（core worker 已初始化）下最后一个引用 drop 之后对象可能被释放，要按
-/// id 继续读取就得持有引用；本地模式与工人进程不参与引用计数，对象不会被释放。
-/// 从 id 字节重建的引用（`impl From<Vec<u8>>`）不持有引用，见 `from_id`。
+/// Handles produced by `put`, `task_call*`, or `actor_call*` own one Ray local reference:
+/// `Clone` increments it and `Drop` decrements it in cluster mode, while local mode and worker
+/// processes skip reference counting. Handles rebuilt from raw bytes (`ObjectRef::from(Vec<u8>)`)
+/// hold no local reference.
 ///
-/// 引用可以顶替一个值参数传给任务或 actor 方法（`ObjectRef<T>` 或
-/// `&ObjectRef<T>`，见 [`crate::TaskArg`]），任务拿到的是那个引用的值；传进来的
-/// 句柄必须是本进程当前持有的引用。Rust 任务不能把可用的引用交回来：交回的 id
-/// 没有嵌套引用，驱动侧也没有它的 owner 路径，详见模块文档的「作为参数」。
+/// A handle holding a live local non-XLANG reference can be passed in place of a value argument
+/// to a Rust task or actor method (see [`crate::TaskArg`]). Returning raw ID bytes from a Rust
+/// task does not transfer owner metadata to the driver (reading still succeeds if the driver
+/// already knows the owner, and fails with `ObjectUnknownOwner` in cluster mode otherwise); see
+/// the module documentation for details.
 #[derive(Debug)]
 pub struct ObjectRef<T> {
     pub(crate) id: Vec<u8>,
@@ -247,9 +240,10 @@ pub struct ObjectRef<T> {
     _marker: PhantomData<T>,
 }
 
-/// 手写 Clone：派生版本会额外要求 `T: Clone`，而引用本身只需要复制 id。
+/// Manual `Clone` implementation so cloning does not require `T: Clone`.
 ///
-/// 持有 Ray 本地引用的引用复制之后再加一个，不持有的复制也不加。
+/// Increments the Ray local reference count when this handle owns one; reconstructed handles
+/// clone without touching Ray's reference table.
 impl<T> Clone for ObjectRef<T> {
     fn clone(&self) -> Self {
         // 先加后建：`add_local_reference` 失败时会 panic，此时还没有 `cloned`，
@@ -268,11 +262,8 @@ impl<T> Clone for ObjectRef<T> {
     }
 }
 
-/// 减掉这个引用持有的那一个本地引用；最后一个引用 drop 之后对象可能被 Ray 释放。
-/// 从 id 字节重建的引用不持有引用，什么都不做。
-///
-/// 引用计数调用失败时就地崩溃。在 unwinding 过程中 drop 引用而 panic 会终止
-/// 进程，这条不变量被破坏时就是这样的结果。
+/// Releases the Ray local reference owned by this handle (no-op for handles reconstructed from
+/// raw bytes, after shutdown, in local mode, or inside worker processes).
 impl<T> Drop for ObjectRef<T> {
     fn drop(&mut self) {
         if self.counts_reference() {
@@ -323,11 +314,12 @@ impl<T> ObjectRef<T> {
 
     /// 从 id 字节重建引用（`impl From<Vec<u8>>` 走这条）。
     ///
-    /// 不持有 Ray 的本地引用：构造时不加、`Clone` 时不加、`Drop` 时不减，与 Python
-    /// 前端的 `ray.ObjectRef(id_bytes)` 一致。对象能不能活到你读它的时候取决于别处
-    /// 是否还有引用。已释放的 id 在本地 core worker 的引用表里不存在，读取立即返回
-    /// `RayError::Ffi`；对可能已释放的对象用 `get_timeout`，没有期限的 `get` 只在
-    /// 对象迟迟不就绪时不返回。
+    /// 不持有 Ray 的本地引用：构造时不加、`Clone` 时不加、`Drop` 时不减（与 Python 的
+    /// `ray.ObjectRef(id_bytes)` 不同，后者在 CoreWorker 活跃时默认增加本地引用，除非
+    /// 设 `skip_adding_local_ref=True`；两者仅凭 ID 都不会补齐 owner 信息）。对象能不能
+    /// 活到你读它的时候取决于别处是否还有引用。集群模式下本地 CoreWorker 引用表缺少
+    /// 该 id 的 owner 时，读取立即返回 `RayError::Ray`（`ObjectUnknownOwner`）；对可能
+    /// 已释放的对象用 `get_timeout`，没有期限的 `get` 只在对象迟迟不就绪时不返回。
     ///
     /// 任意长度的字节都接受（`From` 不能失败），宽度在使用时检查：所有读取入口与
     /// 作为引用参数提交时，不是 28 字节的 id 返回 `RayError::Ffi`，进程不终止。
@@ -375,10 +367,10 @@ impl<T> ObjectRef<T> {
 
     /// Get the raw object ID as bytes.
     ///
-    /// 字节本身不持有引用：引用 drop 之后对象可能被 Ray 释放，之后拿这些字节
-    /// 重建的引用（`impl From<Vec<u8>>`）同样不持有 Ray 的本地引用，对象能不能活到
-    /// 你读它的时候取决于别处是否还有引用。对可能已经释放的对象用 `get_timeout`；
-    /// 要在别处继续按 id 读取并保住对象，把 `ObjectRef` 一起交出去。
+    /// Raw bytes do not hold a Ray local reference: once the `ObjectRef` drops, Ray may evict the
+    /// object, and rebuilding via `ObjectRef::from(bytes)` does not re-acquire a reference. Keep
+    /// the `ObjectRef` alive if the object must stay pinned, or read reconstructed IDs with
+    /// `get_timeout`.
     pub fn id(&self) -> &[u8] {
         &self.id
     }
@@ -408,9 +400,9 @@ impl<T> ObjectRef<T> {
 
     /// Retrieve the object value (blocks until ready).
     ///
-    /// 没有期限：`get` 走 `get_raw`（`timeout = -1`），对象永远不会就绪时它不返回。
-    /// 需要期限用 `get_timeout` 或 `get_timeout_async`。id 不是 28 字节时返回
-    /// `RayError::Ffi`，见模块文档的「id 宽度」。
+    /// Has no deadline (`timeout = -1`); use [`ObjectRef::get_timeout`] or
+    /// [`ObjectRef::get_timeout_async`] for bounded waits. Returns `RayError::Ffi` if the ID is
+    /// not 28 bytes wide.
     pub fn get(&self) -> Result<T, RayError>
     where
         T: serde::de::DeserializeOwned,
@@ -426,8 +418,8 @@ impl<T> ObjectRef<T> {
     /// calling a Python function that returns a complex/nested structure.
     /// The `is_xlang` flag is respected automatically.
     ///
-    /// 没有期限，与 `get` 共用 `get_raw`（`timeout = -1`）。需要期限用
-    /// `get_value_timeout_async`。
+    /// Has no deadline (`timeout = -1`); use [`ObjectRef::get_value_timeout_async`] for a
+    /// bounded wait.
     pub fn get_value(&self) -> Result<rmpv::Value, RayError> {
         check_epoch(self.epoch)?;
         let guard = crate::runtime::get_raw(&self.id)?;
@@ -518,21 +510,19 @@ impl<T> ObjectRef<T> {
         .map_err(|e| RayError::Runtime(format!("spawn_blocking join error: {}", e)))?
     }
 
-    /// Get raw bytes from the object store (for debugging).
+    /// Get raw bytes from the object store (useful for debugging or handling
+    /// [`RayError::Pickle5Section`]).
     ///
-    /// 没有期限，与 `get` 共用 `get_raw`（`timeout = -1`），对象永远不会就绪时它
-    /// 不返回。要原始字节同时要期限，用 `get_timeout` / `get_value_timeout_async`，
-    /// 或者先用 `wait(..., timeout_ms)` 确认就绪再读。
+    /// Has no deadline (`timeout = -1`); wait with `Ray::wait` first or use a timed getter if the
+    /// object might never become ready.
     pub fn get_raw_bytes(&self) -> Result<Vec<u8>, RayError> {
         check_epoch(self.epoch)?;
         let guard = crate::runtime::get_raw(&self.id)?;
         Ok(guard.as_slice().to_vec())
     }
 
-    /// Cast the phantom type parameter.
-    ///
-    /// 引用计数随引用一起转移：原引用不执行 `Drop`，计数不变；「是否持有引用」
-    /// 一并带到新的引用上。
+    /// Cast the phantom type parameter without altering the local reference count or ownership
+    /// flag.
     pub fn cast<U>(self) -> ObjectRef<U> {
         let mut this = std::mem::ManuallyDrop::new(self);
         ObjectRef {
@@ -546,18 +536,18 @@ impl<T> ObjectRef<T> {
 }
 
 impl<T> From<Vec<u8>> for ObjectRef<T> {
-    /// 从 id 字节重建引用。不持有 Ray 的本地引用，见 `ObjectRef::from_id`。
-    /// 任意长度的字节都接受，宽度在用到时检查：所有读取入口与作为引用参数提交时，
-    /// 不是 28 字节的 id 返回 `RayError::Ffi`，进程不终止（模块文档的「id 宽度」）。
+    /// Reconstruct an `ObjectRef` from raw ID bytes without acquiring a Ray local reference.
+    ///
+    /// Any byte length is accepted here; every read and submission entry point validates the
+    /// 28-byte width and returns `RayError::Ffi` on mismatch.
     fn from(id: Vec<u8>) -> Self {
         ObjectRef::from_id(id)
     }
 }
 
 impl<T> From<ObjectRef<T>> for Vec<u8> {
-    /// 字节交出去之后引用不再由 Rust 管理，计数保持不变、对象活到作业结束。
-    /// 这是有意的保留：调用方拿着 id 去提交任务时，靠这一个引用保证对象不会被
-    /// 提前释放；这个引用没有任何 API 可以交还。
+    /// Extract the raw ID bytes and relinquish Rust-managed dropping, keeping any owned Ray local
+    /// reference intact for the rest of the job.
     fn from(obj: ObjectRef<T>) -> Vec<u8> {
         let mut obj = std::mem::ManuallyDrop::new(obj);
         std::mem::take(&mut obj.id)

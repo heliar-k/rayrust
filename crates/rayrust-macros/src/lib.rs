@@ -13,11 +13,12 @@
 //! - A `{name}_remote_async_with_options()` async caller taking `&TaskOptions`
 //! - A `#[ctor]` auto-registration that runs when the .so is loaded by the Ray worker
 //!
-//! 四个调用器的参数都是泛型的：值参数按 `Serialize` 序列化，`ObjectRef<T>` 与
-//! `&ObjectRef<T>` 按引用传（任务拿到的是那个引用的值）。调用器自己持有一份引用
-//! 直到提交的 FFI 调用返回。序列化与提交错误都从返回的 `Result` 回到调用方。
-//! 带 options 的两个入口把 `&TaskOptions` 放在 `ray` 之后、参数之前；不带
-//! options 的两个是它们的薄封装，传 `&TaskOptions::new()`。
+//! All four callers accept generic arguments: values are serialized with `Serialize`, while
+//! `ObjectRef<T>` and `&ObjectRef<T>` are passed by reference so the task receives the
+//! resolved value. Each caller holds a local reference until the submission FFI call returns.
+//! Serialization and submission errors are returned in the `Result`. The `*_with_options`
+//! variants take `&TaskOptions` after `ray` and before the task arguments; the shorter
+//! callers forward `&TaskOptions::new()`.
 //!
 //! ## `#[rayrust::actor]`
 //!
@@ -31,25 +32,25 @@
 //! - `{Type}_{method}()` async caller to call methods
 //! - `{Type}_{method}_sync()` sync caller to call methods
 //!
-//! 成员方法回调在获取互斥锁之前完成参数解包与反序列化，因此参数解码失败不会使
-//! actor 互斥锁中毒；带 `&self` 或 `&mut self` 接收者的方法通过 `Mutex::lock()`
-//! 串行借用状态并在方法返回后、返回值序列化前释放锁；无 `self` 接收者的关联函数
-//! 不访问实例指针、不取锁。方法体内发生 `panic!` 时会被 `catch_unwind` 捕获并
-//! 通过 `RAY_CALLBACK_ERROR` 传回；后续调用遇到中毒的互斥锁时会输出诊断信息并
-//! 通过 `into_inner()` 恢复锁继续执行。
+//! Member callbacks unpack and deserialize arguments before acquiring the mutex, so a bad
+//! argument payload cannot poison the actor's mutex. Methods with `&self` or `&mut self`
+//! borrow the state serially via `Mutex::lock()` and release the lock before serializing the
+//! return value; associated functions without `self` do not touch the instance pointer or
+//! lock. Panics inside a method are caught by `catch_unwind` and reported through
+//! `RAY_CALLBACK_ERROR`; later calls that encounter a poisoned mutex log a diagnostic and
+//! recover via `into_inner()`.
 //!
-//! ## 命名要求
+//! ## Naming requirements
 //!
-//! 宏生成的 `#[no_mangle]` 符号、FunctionManager 注册键与调用器名都来自未限定名：
-//! `#[remote]` 用函数本身的标识符（`util::hash` 与 `crypto::hash` 都生成
-//! `__rayrust_callback_hash`），`#[actor]` 用 self 类型的最后一段并转小写
-//! （`a::Counter` 与 `b::Counter` 相撞）。两个不同项推导出同一个名字时，报错是链接期的
-//! 「duplicate symbol」，不带源位置。**远程函数名与 actor 类型名必须在整个程序内
-//! 唯一**（仅大小写不同的名字也算相撞），在同一个模块里用不同名字，或者给重名的
-//! 项放在同名模块之外。
+//! Generated `#[no_mangle]` symbols, `FunctionManager` registration keys, and caller names are
+//! derived from unqualified identifiers: `#[remote]` uses the function name (`util::hash` and
+//! `crypto::hash` both produce `__rayrust_callback_hash`), and `#[actor]` uses the lowercased
+//! last path segment of the self type (`a::Counter` and `b::Counter` collide). Colliding items
+//! fail at link time with a duplicate-symbol error and no source location. **Remote function
+//! names and lowercased actor type names must be unique across the whole program.**
 //!
-//! 方法调用器的参数与 `#[remote]` 相同：值或 `ObjectRef<T>`/`&ObjectRef<T>`，错误
-//! 都在 `Result` 里。构造参数只接受值。
+//! Method callers accept values or `ObjectRef<T>` / `&ObjectRef<T>` just like `#[remote]`,
+//! returning errors in `Result`. Constructor arguments accept values only.
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
@@ -77,6 +78,21 @@ fn generic_arg_ident(index: usize) -> syn::Ident {
 /// Rejects `unsafe fn`, generic functions, methods with a `self` receiver, and
 /// `Self` in argument or return types. Unqualified function names must be unique
 /// across the program because they determine the exported callback symbol.
+///
+/// # Example
+///
+/// ```ignore
+/// use rayrust::prelude::*;
+///
+/// #[rayrust::remote]
+/// fn add(a: i32, b: i32) -> i32 {
+///     a + b
+/// }
+///
+/// let ray = Ray::local()?;
+/// let res = add_remote(&ray, 20, 22)?.get()?;
+/// assert_eq!(res, 42);
+/// ```
 #[proc_macro_attribute]
 pub fn remote(attr: TokenStream, item: TokenStream) -> TokenStream {
     if !attr.is_empty() {
@@ -304,11 +320,11 @@ pub fn remote(attr: TokenStream, item: TokenStream) -> TokenStream {
 
         /// Submit this function as a remote task (sync).
         ///
-        /// 值参数照原样的类型传入；引用参数按 `ObjectRef<T>` 或 `&ObjectRef<T>`
-        /// 传入，任务拿到的是那个引用的值，驱动不必先 `get`。调用器自己持有一份
-        /// 引用直到提交返回，调用方不需要保证句柄活到某个时刻。序列化与提交错误
-        /// 都在返回的 `Result` 里。任务不设任何选项，等价于
-        /// [`#remote_fn_name_with_options`] 传 `&TaskOptions::new()`。
+        /// Pass value arguments as their normal types, or pass an `ObjectRef<T>` /
+        /// `&ObjectRef<T>` by reference so the task receives the resolved object without
+        /// calling `get` on the driver. The caller retains a reference until the submission
+        /// FFI call returns; serialization and submission errors are returned in `Result`.
+        /// Equivalent to calling [`#remote_fn_name_with_options`] with `&TaskOptions::new()`.
         #[allow(clippy::too_many_arguments)]
         pub fn #remote_fn_name #arg_generic_list(
             ray: &::rayrust::Ray,
@@ -317,9 +333,8 @@ pub fn remote(attr: TokenStream, item: TokenStream) -> TokenStream {
             #remote_fn_name_with_options(ray, &::rayrust::TaskOptions::new(), #(#arg_idents),*)
         }
 
-        /// [`#remote_fn_name`] 带 [`::rayrust::TaskOptions`] 的版本：任务名、
-        /// 资源需求、placement group 绑定与 runtime env 都由 `opts` 给出，
-        /// 位置在 `ray` 之后、参数之前。
+        /// Variant of [`#remote_fn_name`] taking [`::rayrust::TaskOptions`] (task name,
+        /// resources, placement group binding, and runtime env) right after `ray`.
         #[allow(clippy::too_many_arguments)]
         pub fn #remote_fn_name_with_options #arg_generic_list(
             ray: &::rayrust::Ray,
@@ -347,10 +362,10 @@ pub fn remote(attr: TokenStream, item: TokenStream) -> TokenStream {
 
         /// Submit this function as a remote task (async).
         ///
-        /// 参数与同步入口相同。返回的 future 是 `'static` 的：`&Ray` 只用来提交，
-        /// 轮询结果不再借用它；参数引用的保活随 future 一起走，调用方在轮询之前
-        /// drop 掉自己的句柄也不会让对象在提交时失去 owner。任务不设任何选项，
-        /// 等价于 [`#remote_async_fn_name_with_options`] 传 `&TaskOptions::new()`。
+        /// Accepts the same value and `ObjectRef<T>` / `&ObjectRef<T>` arguments as the sync
+        /// caller. The returned future is `'static`: `&Ray` is borrowed only during submission,
+        /// and any argument references stay alive with the future until submission completes.
+        /// Equivalent to calling [`#remote_async_fn_name_with_options`] with `&TaskOptions::new()`.
         #[allow(clippy::too_many_arguments)]
         pub fn #remote_async_fn_name #arg_generic_list(
             ray: &::rayrust::Ray,
@@ -359,8 +374,8 @@ pub fn remote(attr: TokenStream, item: TokenStream) -> TokenStream {
             #remote_async_fn_name_with_options(ray, &::rayrust::TaskOptions::new(), #(#arg_idents),*)
         }
 
-        /// [`#remote_async_fn_name`] 带 [`::rayrust::TaskOptions`] 的版本：`opts`
-        /// 在 `ray` 之后、参数之前，语义与同步版相同。
+        /// Variant of [`#remote_async_fn_name`] taking [`::rayrust::TaskOptions`] right after
+        /// `ray`, with the same semantics as the sync options caller.
         #[allow(clippy::too_many_arguments)]
         pub fn #remote_async_fn_name_with_options #arg_generic_list(
             ray: &::rayrust::Ray,
@@ -412,6 +427,32 @@ fn factory_name(type_name: &str) -> String {
 /// Rejects generic `impl` blocks and methods taking `self` by value. Unqualified
 /// lowercased type names must be unique across the program because they
 /// determine the exported factory and member callback symbols.
+///
+/// # Example
+///
+/// ```ignore
+/// use rayrust::prelude::*;
+///
+/// struct Counter {
+///     value: i64,
+/// }
+///
+/// #[rayrust::actor]
+/// impl Counter {
+///     fn new(start: i64) -> Self {
+///         Self { value: start }
+///     }
+///     fn increment(&mut self, delta: i64) -> i64 {
+///         self.value += delta;
+///         self.value
+///     }
+/// }
+///
+/// let ray = Ray::local()?;
+/// let handle = counter_actor_create(&ray, &ActorOptions::new(), 10)?;
+/// let next = counter_increment_sync(&ray, &handle, 5)?.get()?;
+/// assert_eq!(next, 15);
+/// ```
 #[proc_macro_attribute]
 pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     if !attr.is_empty() {
@@ -824,9 +865,10 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
             quote! {
                 /// Async actor method caller.
                 ///
-                /// 值参数照原样的类型传入；引用参数按 `ObjectRef<T>` 或
-                /// `&ObjectRef<T>` 传入。返回的 future 是 `'static` 的：`&Ray` 只
-                /// 用来提交，参数引用的保活随 future 一起走。
+                /// Pass value arguments as their normal types, or pass `ObjectRef<T>` /
+                /// `&ObjectRef<T>` by reference. The returned future is `'static`: `&Ray` is
+                /// borrowed only during submission, and argument references stay alive with
+                /// the future.
                 #[allow(clippy::too_many_arguments)]
                 pub fn #caller_name #m_generic_list(
                     ray: &::rayrust::Ray,
@@ -845,8 +887,8 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
 
                 /// Sync actor method caller.
                 ///
-                /// 调用器自己持有一份引用直到提交返回；序列化与提交错误都在返回的
-                /// `Result` 里。
+                /// Retains any argument references until submission returns; serialization and
+                /// submission errors are returned in `Result`.
                 #[allow(clippy::too_many_arguments)]
                 pub fn #caller_sync_name #m_generic_list(
                     ray: &::rayrust::Ray,

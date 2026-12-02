@@ -43,6 +43,17 @@ pub const MIN_SUPPORTED_RAY_VERSION: &str = "2.56.1";
 pub const MIN_SUPPORTED_RAY_VERSION_TUPLE: (u32, u32, u32) = (2, 56, 1);
 
 /// Parse a Ray version string (`<major>.<minor>.<patch>[...]`) into numeric components.
+///
+/// # Example
+///
+/// ```
+/// use rayrust_build::{check_minimum_ray_version, is_prerelease, parse_ray_version};
+///
+/// assert_eq!(parse_ray_version("2.56.1").unwrap(), (2, 56, 1));
+/// assert!(is_prerelease("2.56.1rc0"));
+/// assert!(check_minimum_ray_version("2.56.1").is_ok());
+/// assert!(check_minimum_ray_version("2.51.1").is_err());
+/// ```
 pub fn parse_ray_version(raw: &str) -> Result<(u32, u32, u32), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
@@ -91,7 +102,7 @@ pub fn parse_ray_version(raw: &str) -> Result<(u32, u32, u32), String> {
     Ok((major, minor, patch))
 }
 
-/// `2.56.1rc0`、`2.56.1.dev0` 这类预发布版本不是正式版。
+/// Returns `true` for pre-release version strings such as `2.56.1rc0` or `2.56.1.dev0`.
 pub fn is_prerelease(raw: &str) -> bool {
     let trimmed = raw.trim();
     let Some(dot) = trimmed.match_indices('.').nth(1).map(|(i, _)| i) else {
@@ -201,8 +212,8 @@ pub struct Args {
     pub ray_cpp_dir: Option<PathBuf>,
     /// Target Ray version (from `RAY_VERSION`, defaulting to [`DEFAULT_RAY_VERSION`]).
     pub ray_version: String,
-    /// 缓存根目录。`RAYRUST_CACHE_DIR`/`HOME`/`USERPROFILE` 都没有时为 `None`：
-    /// 只用 `RAY_CPP_DIR` 或 pip 安装的构建不需要它，用到时再向用户要。
+    /// Cache root directory. `None` when none of `RAYRUST_CACHE_DIR`, `HOME`, or `USERPROFILE`
+    /// is set; builds satisfied by `RAY_CPP_DIR` or an installed `ray[cpp]` package do not need it.
     pub cache_root: Option<PathBuf>,
     /// `python3` executable path used to probe an installed `ray[cpp]` package.
     pub python3: Option<PathBuf>,
@@ -687,11 +698,9 @@ fn probe_parent_version_py(cpp_dir: &Path) -> Option<String> {
 /// 2. `cpp_dir/../_version.py` (`version = "..."` or `version = '...'`).
 ///
 /// Unreadable, non-ELF, or stripped files without `../_version.py` return `None`.
-/// 探测 SDK 的 Ray 版本：先读 `lib/libray_api.so` 的 ELF 符号表里的
-/// `kRayVersion`，读不到再退回 `../_version.py`。
-///
-/// ELF 探测只对 Linux 有效：macOS 的 `.dylib` 与 Windows 的 `.lib` 没有 ELF `.symtab`，
-/// 那边直接走 `_version.py`。两边都读不到时返回 `None`，由调用方决定用请求的版本号。
+/// ELF probing only applies on Linux; macOS `.dylib` and Windows `.lib` files have no ELF
+/// `.symtab` and fall through to `../_version.py`. Returns `None` when neither source yields a
+/// version so the caller can decide whether to fall back to the requested version.
 pub fn probe_sdk_version(cpp_dir: &Path) -> Option<String> {
     let so_path = cpp_dir.join("lib").join("libray_api.so");
     if so_path.is_file() {
@@ -1246,10 +1255,10 @@ pub fn select_wheel(json: &str, version: &str, platform: &str) -> Result<Wheel, 
     ))
 }
 
-/// 把影响 SDK 解析的环境变量告诉 cargo。
+/// Emit `cargo:rerun-if-env-changed` directives for every environment variable that affects SDK resolution.
 ///
-/// 三个 `build.rs` 都依赖同一组变量，各写一份时只要有一处忘了加，改那个变量就不会
-/// 触发重新跑构建脚本。
+/// Centralizes the list shared across the workspace build scripts so changing any tracked variable
+/// reliably triggers a rebuild.
 pub fn emit_rerun_directives() {
     for var in [
         "RAY_CPP_DIR",

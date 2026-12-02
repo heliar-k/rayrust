@@ -1,20 +1,20 @@
-//! 解码 Ray 失败对象的二进制错误载荷。
+//! Decode binary error payloads carried by failed Ray objects.
 //!
-//! 跨语言任务失败与系统级错误对象经 `MakeSerializedErrorBuffer`
-//! （`src/ray/common/ray_object.cc:56-91`）或跨语言执行器
-//! （`cpp/src/ray/runtime/task/task_executor.cc:226-233`、`:264-273`）封装成：
-//! `[msgpack 整数 N + 填充字节][N 字节 msgpack bin（内含 protobuf）]`。
-//! 其中：
-//! - `rpc.RayException`（`src/ray/protobuf/common.proto:318-325`）在字段 3
-//!   （`formatted_exception_string`）存放格式化异常文本；
-//! - `rpc.RayErrorInfo`（`src/ray/protobuf/common.proto:273-286`）在字段 5
-//!   （`error_message`）存放错误原因文本。
+//! Cross-language task failures and system error objects are framed by
+//! `MakeSerializedErrorBuffer` (`src/ray/common/ray_object.cc:56-91`) or the
+//! cross-language task executor (`cpp/src/ray/runtime/task/task_executor.cc:226-233`,
+//! `:264-273`) as `[msgpack uint N + padding][N-byte msgpack bin containing protobuf]`:
+//! - `rpc.RayException` (`src/ray/protobuf/common.proto:318-325`) stores the formatted
+//!   exception text in field 3 (`formatted_exception_string`).
+//! - `rpc.RayErrorInfo` (`src/ray/protobuf/common.proto:273-286`) stores the error reason
+//!   in field 5 (`error_message`).
 //!
-//! 解析成功且文本为非空合法 UTF-8 时返回去除尾部空白后的文本；其余情况一律按
-//! `String::from_utf8_lossy` 原样呈现全部字节。
+//! When decoding succeeds with non-empty valid UTF-8, trailing whitespace is trimmed;
+//! otherwise all raw bytes are rendered via `String::from_utf8_lossy`.
 
-/// 载荷是 C++ SDK 未翻译的错误对象的帧（`[9 字节头][bin][protobuf]`）时返回其中
-/// 的文本；任何不满足帧规则或字段规则的字节都返回 `None`。
+/// Extract formatted error text from a C++ SDK untranslated error object frame
+/// (`[9-byte header][msgpack bin][protobuf]`), returning `None` if any frame or
+/// field invariant does not hold.
 pub fn extract(payload: &[u8]) -> Option<String> {
     let (body_len, int_len) = read_msgpack_uint(payload)?;
     if body_len == 0 || int_len > K_MESSAGEPACK_OFFSET {
@@ -28,10 +28,20 @@ pub fn extract(payload: &[u8]) -> Option<String> {
     scan_protobuf_error_text(pb).map(|text| text.to_string())
 }
 
-/// 将错误通道记录的载荷字节渲染为可读字符串。
+/// Render raw error-channel payload bytes as a human-readable string.
 ///
-/// 若载荷符合 Ray 序列化错误缓冲格式且能提取出非空 UTF-8 格式化文本，返回去除尾部
-/// 空白后的该文本；否则按 `String::from_utf8_lossy` 转换全部原始字节。
+/// Extracts the formatted UTF-8 text (trimmed of trailing whitespace) when `payload`
+/// matches Ray's serialized error buffer format; otherwise falls back to
+/// `String::from_utf8_lossy` over the original bytes.
+///
+/// # Example
+///
+/// ```no_run
+/// use rayrust_sys::error_payload;
+///
+/// assert_eq!(error_payload::render(b"plain error text"), "plain error text");
+/// assert!(error_payload::extract(b"plain error text").is_none());
+/// ```
 pub fn render(payload: &[u8]) -> String {
     extract(payload).unwrap_or_else(|| String::from_utf8_lossy(payload).into_owned())
 }

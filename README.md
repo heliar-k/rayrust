@@ -1,6 +1,6 @@
 # rayrust
 
-[English](README.md) | [中文](README_CN.md)
+[English](README.md) | [中文](README_CN.md) | [Python & C++ API Comparison](docs/api-comparison.md)
 
 A Rust SDK for [Ray](https://ray.io) — the distributed computing framework for scaling AI and Python applications.
 
@@ -311,6 +311,10 @@ sum.record(256.0, &[])?;
 ```
 
 Metric handles can be constructed before `Ray::connect` or inside tasks and actors, and reused across runtime shutdown and re-initialization cycles. Recording calls validate arguments first and are protected by the shutdown gate on an active runtime: local mode starts no `CoreWorker` and returns `Ok(())` as a no-op, while cluster mode registers and aggregates views in-process because upstream `ProcessHelper::RayStart` fixes `CoreWorkerOptions::metrics_agent_port` to `-1`.
+
+### API Comparison with Python and C++ SDK
+
+See [`docs/api-comparison.md`](docs/api-comparison.md) for a side-by-side mapping between `rayrust`, Ray Python (`ray`), and the Ray C++ SDK (`<ray/api.h>`), including error mappings, intentional semantic differences, local-mode limits, and unexposed features.
 
 ## Architecture
 

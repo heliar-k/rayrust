@@ -48,40 +48,41 @@ pub async fn async_sum(a: i64, b: i64) -> i64 {
     a + b
 }
 
-/// 把收到的 id 字节原样交回。交回的是 28 个字节，不是引用：驱动侧没有这个 id 的
-/// owner 路径，读它得到 `ObjectUnknownOwner`，与对象是否还活着无关。
+/// Return the received byte vector unchanged.
+///
+/// The returned bytes carry no nested-reference owner metadata: in cluster mode, reading a
+/// returned object ID on the driver yields `ObjectUnknownOwner` when the driver's CoreWorker
+/// has no owner entry for it (it still succeeds if the driver already holds the owner reference).
 #[remote]
 pub fn return_id_bytes(id: Vec<u8>) -> Vec<u8> {
     id
 }
 
-/// 读进程环境变量；任务级 runtime_env 的 env_vars 是否真的到了工人进程，
-/// 由这个任务交回的值判定。
+/// Read an environment variable in the worker process to verify task-level `runtime_env.env_vars`.
 #[remote]
 pub fn env_check(name: String) -> Option<String> {
     std::env::var(&name).ok()
 }
 
-/// 睡眠任务：占住 CPU，用来验证 placement group 绑定与资源需求是否真的承重。
+/// Sleep for `seconds` to hold a CPU slot when testing placement group and resource scheduling.
 #[remote]
 pub fn sleep_for(seconds: f64) -> i64 {
     std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
     0
 }
 
-/// 任务里调用 `exit_actor()`：退出语义只在 actor 方法里成立，这次调用必须失败。
+/// Call `exit_actor()` from a regular task; this must fail in cluster mode because intentional
+/// actor exit is only valid inside an actor method.
 #[remote]
 pub fn exit_from_task() -> i64 {
     rayrust::exit_actor();
     1
 }
 
-/// actor handle 交接：收下序列化 handle 与裸 actor id，把两段字节原样交回，并报告
-/// 在工人进程里复原 handle 与按裸 id 提交方法调用的结果。
+/// Exercise actor handle handoff inside a worker process.
 ///
-/// `ActorHandle::from_serialized` 先把 handle 登记进工人进程的 `ActorManager`，
-/// 随后的 `ray_actor_call` 按同一个 actor id 提交 `Counter::get` 调用并返回 28 字节
-/// object id，两条路径都返回 `Ok(...)`。
+/// Restores the serialized handle via `ActorHandle::from_serialized` and invokes `Counter::get`
+/// via `ray_actor_call` using the raw actor ID, returning both inputs and both outcome strings.
 #[remote]
 pub fn handle_handoff(serialized: Vec<u8>, raw_id: Vec<u8>) -> (Vec<u8>, Vec<u8>, String, String) {
     let restored = match rayrust::ActorHandle::from_serialized(&serialized) {
@@ -117,13 +118,10 @@ fn call_actor_by_raw_id(actor_id: &[u8]) -> String {
     format!("Ok({}-byte object id)", len)
 }
 
-/// 在工人进程里经 `ObjectRef::from(id).get()` 读取驱动写入的对象。
-/// `_pinned` 按引用传入同一对象：`CoreWorker::GetAndPinArgsForExecutor`
-/// （`src/ray/core_worker/core_worker.cc:3257-3350`）在 `:3283-3284` 为该 `ObjectID`
-/// 登记 borrowed owner 地址，并在 `:3341-3346` 取出对象载荷交给
-/// `TaskExecutor::ExecuteTask`（`cpp/src/ray/runtime/task/task_executor.cc:120-291`，
-/// `:160-189` 写入参数字节），因此生成的回调把第 0 个参数按 msgpack `i64` 解码；函数体
-/// 忽略 `_pinned`，由 `ObjectRef::from(id).get()` 经 `ray_get` 读取对象值。
+/// Read a driver-created object from inside a worker via `ObjectRef::from(id).get()`.
+///
+/// `_pinned` passes the same object by reference so Ray registers a borrowed owner address for
+/// `id` on this worker before `get()` runs.
 #[remote]
 pub fn read_driver_object(_pinned: i64, id: Vec<u8>) -> Result<i64, String> {
     rayrust::ObjectRef::<i64>::from(id)
@@ -131,7 +129,7 @@ pub fn read_driver_object(_pinned: i64, id: Vec<u8>) -> Result<i64, String> {
         .map_err(|e| format!("{:?}", e))
 }
 
-/// 在工人进程里调用 `ray_put` 写入 `i64`，并用返回的 28 字节 object id 读回该值。
+/// Store an `i64` in the object store from inside a worker via `ray_put` and read it back.
 #[remote]
 pub fn put_in_worker(value: i64) -> Result<(Vec<u8>, i64), String> {
     let data = rayrust::serialize(&value).map_err(|e| format!("{:?}", e))?;
@@ -149,8 +147,7 @@ pub fn put_in_worker(value: i64) -> Result<(Vec<u8>, i64), String> {
     Ok((id, read_back))
 }
 
-/// 在工人进程里调用 `ray_put_xlang` 写入带 9 字节 XLANG 头与 `"XLANG"` metadata 的对象，
-/// 再用 `ray_get` 与 `deserialize_xlang::<i64>` 读回该值。
+/// Store an XLANG-framed `i64` from inside a worker via `ray_put_xlang` and decode it back.
 #[remote]
 pub fn put_xlang_in_worker(value: i64) -> Result<(Vec<u8>, i64), String> {
     let data = rayrust::serialize_xlang(&value).map_err(|e| format!("{:?}", e))?;
@@ -176,8 +173,7 @@ pub fn put_xlang_in_worker(value: i64) -> Result<(Vec<u8>, i64), String> {
     Ok((id, read_back))
 }
 
-/// 在工人进程里调用 `ray_task_call_with_options` 提交已注册的 `multiply(value, 7)`，
-/// 并用返回的 28 字节 object id 读出乘积。
+/// Submit a nested `multiply(value, 7)` task from inside a worker and return its object ID and value.
 #[remote]
 pub fn submit_nested(value: i64) -> Result<(Vec<u8>, i64), String> {
     let arg_a = rayrust::serialize(&value).map_err(|e| format!("{:?}", e))?;
@@ -206,8 +202,8 @@ pub fn submit_nested(value: i64) -> Result<(Vec<u8>, i64), String> {
     Ok((id, product))
 }
 
-/// 在工人进程里复原 `Counter` 的序列化 handle，调用 `ray_actor_call` 执行
-/// `Counter::increment`，并用返回的 28 字节 object id 读出更新后的计数值。
+/// Restore a serialized `Counter` handle inside a worker, invoke `Counter::increment(n)`,
+/// and return the result object ID and updated value.
 #[remote]
 pub fn call_actor_in_worker(serialized_handle: Vec<u8>, n: i64) -> Result<(Vec<u8>, i64), String> {
     let handle = rayrust::ActorHandle::from_serialized(&serialized_handle)
@@ -239,8 +235,8 @@ pub fn call_actor_in_worker(serialized_handle: Vec<u8>, n: i64) -> Result<(Vec<u
     Ok((id, updated))
 }
 
-/// 在工人进程里验证 `Ray::local()`、`Ray::connect(...)` 与 C 入口 `ray_init` 均被拒绝，
-/// 不会构造驱动句柄，也不会在析构时触发 `ShutdownDriver` 终止工人进程。
+/// Verify that `Ray::local()`, `Ray::connect(...)`, and `ray_init` are all rejected inside a
+/// Ray worker process without tearing down the worker runtime.
 #[remote]
 pub fn verify_worker_connect_refused() -> Result<String, String> {
     if unsafe { rayrust::sys::ray_runtime_is_borrowed() } == 0 {
@@ -294,9 +290,8 @@ pub fn verify_worker_connect_refused() -> Result<String, String> {
     Ok("worker_connect_refused_ok".to_string())
 }
 
-/// 在工人进程里通过安全 API `ActorHandle::from_serialized` 反序列化句柄后，直接调用
-/// `ActorHandle::serialize`（经 `check_registered_actor` 查 `ACTOR_REGISTRATIONS`），
-/// 验证借用运行时下 actor 登记表正常工作。
+/// Verify that `ActorHandle::from_serialized` followed by `ActorHandle::serialize` works
+/// under a borrowed worker runtime.
 #[remote]
 pub fn verify_worker_actor_registry(serialized_handle: Vec<u8>) -> Result<Vec<u8>, String> {
     let handle = rayrust::ActorHandle::from_serialized(&serialized_handle)
@@ -312,26 +307,26 @@ pub fn verify_worker_actor_registry(serialized_handle: Vec<u8>) -> Result<Vec<u8
 
 // ─── 健全性与回调错误通道测试用任务与 actor ──────────────────
 
-/// 在同步 `#[remote]` 任务体内触发 `panic!`，验证错误回传且工人进程存活。
+/// Trigger a panic inside a sync `#[remote]` task to verify error propagation and worker survival.
 #[remote]
 pub fn soundness_panic_sync(msg: String) -> i64 {
     panic!("{}", msg);
 }
 
-/// 在返回单元类型 `()` 的同步 `#[remote]` 任务体内触发 `panic!`。
+/// Trigger a panic inside a sync `#[remote]` task returning `()`.
 #[remote]
 pub fn soundness_panic_unit(msg: String) {
     panic!("{}", msg);
 }
 
-/// 在异步 `#[remote] async fn` 跨越 `.await` 之后触发 `panic!`。
+/// Trigger a panic after an `.await` inside an `async` `#[remote]` task.
 #[remote]
 pub async fn soundness_panic_async(msg: String) -> i64 {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     panic!("{}", msg);
 }
 
-/// 回显 `i32`：用于测试错误参数类型/个数与验证工人进程在错误后仍然存活。
+/// Echo an `i32`; used to verify argument validation errors and worker liveness after failures.
 #[remote]
 pub fn soundness_echo_i32(x: i32) -> i32 {
     x
@@ -527,7 +522,7 @@ static WORKER_METRIC_COUNTER: std::sync::LazyLock<rayrust::Counter> =
         .expect("LazyLock Counter::new in worker")
     });
 
-/// 在工人进程中验证非法指标名与负增量被干净拦截，并上报四种指标。
+/// Verify metric validation and record all four metric types from inside a worker task.
 #[remote]
 pub fn record_worker_metrics(val: f64) -> String {
     match rayrust::Gauge::new("1invalid_worker_metric", "bad", "u", &[]) {

@@ -1,37 +1,37 @@
-//! 任务参数的准备：值参数是序列化后的字节，引用参数是那个对象的 28 字节 id 加上
-//! 一份替调用方持有的句柄。
+//! Task and actor argument preparation: value arguments are serialized to msgpack bytes, and
+//! reference arguments carry a 28-byte object ID together with a kept-alive handle.
 //!
-//! [`TaskArg`] 描述一个参数位置上的类型：值按 `Serialize` 走，引用按
-//! `ObjectRef<T>`（转移句柄）或 `&ObjectRef<T>`（克隆一份）走。宏生成的调用器把
-//! 每个参数交给 [`TaskArgs`]，提交之前取出三段：字节、按引用标记、保活集合。
+//! [`TaskArg`] describes the types accepted at a single parameter position: values implementing
+//! `Serialize`, or references passed as `ObjectRef<T>` (ownership transfer) or `&ObjectRef<T>`
+//! (cloned local reference). Macro-generated callers push each argument into [`TaskArgs`] and
+//! extract three aligned components before submission: byte payloads, pass-by-reference flags,
+//! and the kept-alive handle set.
 //!
-//! 保活集合在提交的 FFI 调用返回之前替调用方持有这些引用。所以引用参数只需要活到
-//! 调用器返回（同步）或 future 被丢弃（异步），调用方不必知道提交发生在哪一刻：
-//! 异步调用器是 `'static` 的 future，提交发生在第一次轮询，调用方在这之前 drop
-//! 掉自己的句柄也不会让对象在提交时失去 owner。序列化、id 长度、来路不明的 id
-//! 这些错误先记在 [`TaskArgs`] 里，到提交时统一交给调用方。
+//! The kept-alive set holds those references until the submission FFI call returns. For sync
+//! callers the reference only needs to live until submission returns; for `'static` async
+//! callers, the kept-alive set travels inside the future so dropping the original handle before
+//! polling cannot release the owner early. Serialization, ID length, and unowned-ID errors are
+//! recorded lazily in [`TaskArgs`] so [`TaskArgs::into_parts`] returns the first recorded error
+//! at submission time.
 //!
-//! ## 两种引用参数
+//! ## Reference argument forms
 //!
-//! `ObjectRef<T>` 按值传：句柄连同它的本地引用一起转移进保活集合，不额外加减。
-//! `&ObjectRef<T>` 按借用传：`Clone` 加一个本地引用，随保活集合一起释放，调用方
-//! 原句柄的计数不受影响。
+//! - `ObjectRef<T>` by value moves the handle and its local reference into the kept-alive set
+//!   without changing the reference count.
+//! - `&ObjectRef<T>` by borrow clones one local reference into the kept-alive set and releases it
+//!   after submission, leaving the caller's handle intact.
 //!
-//! 两种形状过同一道守卫：id 必须是 28 字节，必须是本进程当前持有的引用
-//! （`ObjectRef::counts_reference`），且必须是非跨语言载荷（`!obj.is_xlang()`）。
-//! 第二个条件拦住「保存 id 字节再重建」「自己拼的 28 字节」「工人交回的 id」这几类
-//! 句柄：集群模式下把这样的 id 当引用参数交给 Ray，`TransformArgs` 的
-//! `GetOwnerAddressOrDie` 会用 `RAY_LOG(FATAL)` 终止进程（无 owner 的 id），本地模式
-//! 下同一个 id 则永久等待。第三个条件拒绝跨语言对象引用并返回
-//! [`RayError::Serialization`]：C++ 工人的 `TaskExecutor::ExecuteTask`
-//! （`cpp/src/ray/runtime/task/task_executor.cc:120-291`，`:151` 与 `:174-186`）对
-//! C++ 调用方不会剥离前 9 字节 XLANG 头，放行会让工人把头部长度整数当成参数值。
+//! Both forms pass the same guard: the ID must be 28 bytes long, must be owned by this process
+//! (`ObjectRef::counts_reference`), and must be a non-XLANG object (`!obj.is_xlang()`). Unowned
+//! or reconstructed IDs are rejected with [`RayError::Runtime`] (handing them to Ray would abort
+//! in `GetOwnerAddressOrDie` in cluster mode or hang in local mode). XLANG handles are rejected
+//! with [`RayError::Serialization`] because C++ workers do not strip the 9-byte XLANG header for
+//! C++/Rust callers.
 //!
-//! ## 不支持的形状
+//! ## Unsupported shapes
 //!
-//! 工人侧把参数声明成 `ObjectRef<T>`：工人拿到的是那个引用的值（集群模式下
-//! core worker 投递值，本地模式下驱动侧先取成值），而 `ObjectRef` 没有
-//! `Deserialize`。
+//! Declaring `ObjectRef<T>` as a parameter on the worker side is rejected at compile time:
+//! workers receive the resolved value, and `ObjectRef` does not implement `Deserialize`.
 //!
 //! ```compile_fail
 //! use rayrust::prelude::*;
@@ -43,9 +43,8 @@
 //! # fn main() {}
 //! ```
 //!
-//! 容器里放引用（用 `Vec<ObjectRef<i32>>` 顶替 `Vec<i32>` 参数）：一个参数位置
-//! 要么是值 `Vec<i32>`、要么是单个 `ObjectRef<i32>`，`Vec<ObjectRef<i32>>` 两种
-//! 形状都不满足，编译停在 `TaskArg` 边界。
+//! Passing a container of references (`Vec<ObjectRef<i32>>`) for a `Vec<i32>` parameter is also
+//! rejected at the [`TaskArg`] boundary:
 //!
 //! ```compile_fail
 //! use rayrust::prelude::*;
@@ -64,7 +63,7 @@
 //! }
 //! ```
 //!
-//! ## 用引用顶替一个值参数
+//! ## Passing an `ObjectRef` for a value parameter
 //!
 //! ```no_run
 //! use rayrust::prelude::*;
@@ -77,11 +76,11 @@
 //! fn main() -> Result<(), RayError> {
 //!     let ray = Ray::connect(&RayConfig::new("127.0.0.1:6379"))?;
 //!     let b = ray.put(&40i32)?;
-//!     // 借用：句柄仍归调用方，调用器克隆一份进保活集合
+//!     // Borrow: caller keeps `b`; the caller clones one local reference until submission returns.
 //!     let sum: ObjectRef<i32> = add_remote(&ray, 2, &b)?;
 //!     println!("add(2, put(40)) = {}", sum.get()?);
 //!
-//!     // 按值：句柄转移进保活集合，调用之后不能再使用 `b`
+//!     // Move: transfers `b` into the kept-alive set for submission.
 //!     let sum: ObjectRef<i32> = add_remote(&ray, 2, b)?;
 //!     println!("add(2, b) = {}", sum.get()?);
 //!     Ok(())
@@ -94,12 +93,11 @@ use crate::error::RayError;
 use crate::object_ref::{ObjectRef, OBJECT_ID_LEN};
 use crate::serialize::serialize;
 
-/// 一次调用里已经准备好的参数。
+/// Prepared argument list for a single remote task or actor method call.
 ///
-/// 三个位置一一对应：`data[i]` 是第 `i` 个参数交给 C 侧的字节，`is_ref[i]` 说明
-/// 它是不是一个对象 id，`held` 是替调用方持有到提交完成的那些引用。值参数可以
-/// 序列化失败，引用参数可以带一个长度不对或者来路不明的 id；这些错误先记下来，
-/// `into_parts` 时一起交给调用方。
+/// `data[i]` holds the bytes passed across C for argument `i`, `is_ref[i]` marks whether it is
+/// an object ID, and `held` retains local references until submission completes. Serialization or
+/// reference-guard errors are recorded lazily and [`TaskArgs::into_parts`] returns the first one.
 #[derive(Debug, Default)]
 pub struct TaskArgs {
     data: Vec<Vec<u8>>,
@@ -109,26 +107,24 @@ pub struct TaskArgs {
 }
 
 impl TaskArgs {
-    /// 空参数表。
+    /// Create an empty argument list.
     pub fn new() -> Self {
         TaskArgs::default()
     }
 
-    /// 已经成功准备好的参数个数。
+    /// Number of successfully prepared arguments.
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
-    /// 还没有成功准备好的参数。
+    /// Returns `true` if no arguments have been prepared yet.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
-    /// 分成提交通道要的三段（字节、按引用标记、保活集合）；有记下的错误时返回它。
+    /// Split into `(data, is_ref, held)` for submission, or return the first recorded error.
     ///
-    /// 错误只交回第一个：后面的参数在第一个错误之后照常准备，但一个调用失败就
-    /// 够了，提交也不应该发生。保活集合随返回值移动，调用方负责让它活到提交的
-    /// FFI 调用返回。
+    /// Callers must keep the returned `held` vector alive until the submission FFI call returns.
     pub fn into_parts(mut self) -> Result<(Vec<Vec<u8>>, Vec<bool>, Vec<ObjectRef<()>>), RayError> {
         self.check_layout();
         match self.error {
@@ -180,27 +176,23 @@ impl TaskArgs {
     }
 }
 
-/// 参数位置上的类型：要么是一个值，要么是一个引用（按值或借用）。
+/// Type accepted at a parameter position of type `T`: either a `Serialize` value or an
+/// `ObjectRef<T>` / `&ObjectRef<T>`.
 ///
-/// 值参数要求 `Serialize`；引用参数要求 `ObjectRef<T>` 或 `&ObjectRef<T>`。三条
-/// 限制：
+/// Reference arguments must satisfy three rules:
+/// 1. The object ID must be exactly 28 bytes wide (otherwise [`RayError::Ffi`]).
+/// 2. The handle must hold a live local reference in this process (`put`, task call, or actor
+///    call); reconstructed, fabricated, or worker-returned 28-byte IDs are rejected with
+///    [`RayError::Runtime`].
+/// 3. The handle must not be an XLANG object (`!obj.is_xlang()`), because C++ workers do not
+///    strip the 9-byte XLANG header for C++/Rust tasks (`RayError::Serialization`). To pass an
+///    object reference to Python, pass `obj.id()` with `is_ref = true` to
+///    `Ray::task_call_python` / `Ray::actor_call_python`.
 ///
-/// 1. 引用必须是本进程当前持有的引用（`put`、任务调用、actor 调用返回的句柄）。
-///    从 id 字节重建的、自己拼的、别的进程交回的 28 字节 id 都会被拒成
-///    `RayError::Runtime`：这样的 id 交给 Ray 会在 `TransformArgs` 的
-///    `GetOwnerAddressOrDie` 里终止进程，本地模式下则永久等待。
-/// 2. 引用必须是非跨语言对象（`!obj.is_xlang()`）。`put_xlang`、`task_call_python*`
-///    与 `actor_call_python` 返回的句柄带 9 字节 XLANG 头，而 C++ 工人执行 Rust 任务
-///    与 actor 方法时不会剥离该头部（`cpp/src/ray/runtime/task/task_executor.cc:120-291`，
-///    `:151` 与 `:174-186`），所以这类句柄在这里被拒成 `RayError::Serialization`；向
-///    Python 传递引用请取 `.id()` 传给 `task_call_python` / `actor_call_python`。
-/// 3. Rust 任务不能把可用的引用交回来：任务返回的 id 没有嵌套引用，驱动侧也没有
-///    这个 id 的 owner 路径，`get_timeout` 得到 `ObjectUnknownOwner`，对象活着
-///    也一样。详见 [`crate::ObjectRef`] 模块文档的「作为参数」。
-///
-/// 拒绝的形状（工人侧声明 `ObjectRef<T>`、容器里放引用）在模块文档里。
+/// Separately, returning raw ID bytes from a Rust task does not transfer nested-reference owner
+/// metadata to the driver; see the [`crate::object_ref`] module documentation for details.
 pub trait TaskArg<T> {
-    /// 把 `self` 作为一个 `T` 类型的参数放进 `args`。
+    /// Push `self` as an argument of type `T` into `args`.
     fn push_arg(self, args: &mut TaskArgs);
 }
 

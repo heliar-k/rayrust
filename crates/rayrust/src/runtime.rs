@@ -168,6 +168,23 @@ pub enum ActorLifetime {
 /// in both cluster and local modes: an interior NUL byte makes [`Ray::connect`]
 /// return [`RayError::Ffi`] naming the field and the first NUL byte index before
 /// entering the C++ SDK.
+///
+/// # Example
+///
+/// ```
+/// use rayrust::{ActorLifetime, RayConfig};
+///
+/// let cfg = RayConfig::new("127.0.0.1:6379")
+///     .namespace("prod")
+///     .default_actor_lifetime(ActorLifetime::Detached)
+///     .runtime_env(r#"{"env_vars":{"FOO":"bar"}}"#);
+/// assert!(!cfg.local_mode);
+/// assert_eq!(cfg.namespace, "prod");
+/// assert_eq!(cfg.default_actor_lifetime, ActorLifetime::Detached);
+///
+/// let local = RayConfig::local();
+/// assert!(local.local_mode);
+/// ```
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RayConfig {
     /// Address of the head node, e.g. "192.168.42.141:6379".
@@ -257,10 +274,10 @@ impl RayConfig {
         self
     }
 
-    /// Set the code search path (directories or .so files for the worker).
+    /// Set the code search path (directories or `.so` files for the worker).
     ///
-    /// 该路径随任务与 Actor 提交给 Ray，worker 进程由执行该任务的节点上的 raylet 启动，
-    /// 因此库文件必须在该节点的相同路径下存在。
+    /// This path is forwarded to Ray with tasks and actors; worker processes are spawned by the
+    /// raylet on the executing node, so the library files must exist at the same path on that node.
     pub fn code_search_path(mut self, paths: Vec<String>) -> Self {
         self.code_search_path = paths;
         self
@@ -533,11 +550,12 @@ impl Ray {
     /// `libray_api.so` `kRayVersion` matches [`Ray::sdk_version`], returning
     /// [`RayError::Ffi`] on mismatch in both local and cluster modes (if the
     /// loaded library has no readable `kRayVersion` symbol, this check is
-    /// skipped). In cluster mode, `connect` also verifies `ray_version` in GCS
-    /// internal KV `("cluster", "CLUSTER_METADATA")` against
-    /// [`Ray::sdk_version`] when that metadata entry is present; when an
-    /// explicit `address` or `RAY_ADDRESS` is set, this GCS query runs before
-    /// `ray::Init` so a mismatch leaves `ray_is_initialized()` as `false`.
+    /// skipped). In cluster mode, `connect` also requires GCS internal KV
+    /// `("cluster", "CLUSTER_METADATA")` to provide a valid `ray_version` string
+    /// matching [`Ray::sdk_version`] and `>= 2.56.1`, returning [`RayError::Ffi`]
+    /// if the metadata is missing, malformed, or mismatched; when an explicit
+    /// `address` or `RAY_ADDRESS` is set, this GCS query runs before `ray::Init`
+    /// so a failure leaves `ray_is_initialized()` as `false`.
     ///
     /// # Worker processes
     ///
@@ -735,23 +753,16 @@ impl Ray {
 
     /// Wait for objects to be locally available.
     ///
-    /// `timeout_ms` 是 `-1`（永久等待）或非负的毫秒数，其他值返回
-    /// `RayError::Ffi`。每个 id 必须正好 28 字节，其他长度（包括 0 字节）同样返回
-    /// `RayError::Ffi`，进程存活：这种 id 进入 `ObjectID::FromBinary` 会触发
-    /// RAY_CHECK 终止进程，而 0 字节会变成永不就绪的 nil id。
+    /// `timeout_ms` must be `-1` (wait forever) or a non-negative number of milliseconds; other
+    /// negative values return `RayError::Ffi`. Every object ID must be exactly 28 bytes wide; any
+    /// other length (including 0) returns `RayError::Ffi` without terminating the process.
     ///
-    /// `num_objects` 必须在 `1..=object_refs.len()`，且 `object_refs` 里的 id 必须
-    /// 两两不同。集群模式的 `CoreWorker::Wait` 不看对象是否就绪，两类参数一律拒绝
-    /// （`src/ray/core_worker/core_worker.cc:1475-1483`）；`ray_wait` 在碰 runtime 之前按同样
-    /// 的规则拒掉，返回 `RayError::Ffi`，两种模式给出同一句话。本地模式没有 core worker，
-    /// 它的 `Wait` 把 id 收进集合去重却把原数量传下去
-    /// （`cpp/src/ray/runtime/object/local_mode_object_store.cc:82-97`）：数量大于去重后的
-    /// 集合大小、且还有 id 没进本地存储时，构造出的 `GetRequest` 撞上
-    /// `src/ray/core_worker/store_provider/memory_store/memory_store.cc:89` 的 RAY_CHECK，
-    /// 整个进程终止；全部 id 已经在本地存储里时它在构造 `GetRequest` 之前就返回
-    /// `Status::OK`，同一个输入得到的是 `Ok`。
-    /// 返回的 `ready` 最多 `num_objects` 个：两个引用都
-    /// 已就绪而 `num_objects` 为 1 时，另一个在 `unready` 里。
+    /// `num_objects` must be within `1..=object_refs.len()` and all IDs in `object_refs` must be
+    /// unique. Violations return `RayError::Ffi` with the same message in both cluster and local
+    /// modes before reaching the SDK.
+    ///
+    /// The returned `ready` list holds at most `num_objects` elements; additional ready references
+    /// remain in `unready`.
     pub fn wait<T>(
         &self,
         object_refs: &[ObjectRef<T>],
@@ -761,13 +772,11 @@ impl Ray {
         wait(object_refs, num_objects, timeout_ms)
     }
 
-    /// 异步等待一组引用在本地就绪。
+    /// Asynchronously wait for objects to become locally available.
     ///
-    /// 一次 `ray_wait` 跑在 tokio blocking pool 上，等待的 tokio 工作线程不被占用。
-    /// `timeout` 限制整次等待。每个 id 必须正好 28 字节，其他长度（包括 0 字节）
-    /// 返回 `RayError::Ffi`。`num_objects` 必须在 `1..=object_refs.len()`，id 必须
-    /// 两两不同，违反时同样返回 `RayError::Ffi`；这两种拒绝由同一次 `ray_wait` 做出，
-    /// 与 [`Ray::wait`] 相同，两种模式一致。
+    /// Runs a single `ray_wait` on the tokio blocking pool so awaiting worker threads are not
+    /// blocked. Enforces the same 28-byte ID width, `num_objects` bounds (`1..=object_refs.len()`),
+    /// and uniqueness rules as [`Ray::wait`], returning `RayError::Ffi` on violation.
     pub async fn wait_async<T>(
         &self,
         object_refs: &[ObjectRef<T>],
@@ -786,8 +795,8 @@ impl Ray {
 
     /// Get multiple objects from the object store (blocks until all ready).
     ///
-    /// 每个引用必须正好 28 字节，其他长度（包括 0 字节）返回 `RayError::Ffi`，
-    /// 进程存活。
+    /// Every reference must carry a 28-byte object ID; any other length (including 0) returns
+    /// `RayError::Ffi` without terminating the process.
     ///
     /// Every non-empty batch deduplicates IDs for one `Wait` call and then issues one
     /// single-object `Get` per ready element (at most one per input slot), because
@@ -814,19 +823,19 @@ impl Ray {
         get_many(refs)
     }
 
-    /// 批量取，超过 `timeout_ms` 毫秒就返回。
+    /// Get multiple objects from the object store with a timeout in milliseconds.
     ///
-    /// `timeout_ms` 是 `-1`（永久等待）或非负的毫秒数，其他值返回
-    /// `RayError::Ffi`。每个引用必须正好 28 字节，其他长度（包括 0 字节）同样返回
-    /// `RayError::Ffi`，进程存活。非空批次先按去重后的 ID 调用一次 `Wait` 确定整批
-    /// 截止时间，再对每个就绪元素执行一次单对象 `Get`（最多每个输入槽位一次，因上游
-    /// 批量 `Get` 在含异常对象的混合批次上会触发 SIGSEGV）。`Wait` 不会因为批次里已有
-    /// 失败对象而提前返回，所以整批等到全部就绪或期限到期才报告首个失败元素；期限到期
-    /// 仍不就绪的元素报带下标的 `RayError::Timeout`。
-    /// 批里任一元素的载荷带 pickle5 段时整批返回 [`RayError::Pickle5Section`]，任一元素
-    /// 属于 C++ SDK 未翻译的错误类型（零长度对象或未翻译错误帧，帧的判定在解码之前
-    /// 完成）时整批返回带下标的 `RayError::Unclassified`，同一批里已经取到的普通值也
-    /// 拿不到（`get_many_with_timeout` 用 `?` 直接返回）。
+    /// `timeout_ms` must be `-1` (wait forever) or non-negative; other negative values and
+    /// non-28-byte IDs return `RayError::Ffi`. Non-empty batches run one deduplicated `Wait` for
+    /// the whole deadline and then one single-object `Get` per ready element (avoiding upstream's
+    /// mixed-batch SIGSEGV). If that batch-level `Wait` itself fails (for example, an unowned
+    /// 28-byte ID triggers `ObjectUnknownOwner` during `Wait`), that error is returned immediately
+    /// without an element index. Once `Wait` succeeds, `Wait` does not abort early on failed
+    /// elements, so the batch waits until all elements are ready or the deadline expires, and the
+    /// per-element fetch stage then reports the first error in input order without returning
+    /// partial results: `RayError::Timeout`, `RayError::Unclassified`, and per-element Ray/FFI
+    /// fetch errors carry the element index, while deserialization errors and
+    /// [`RayError::Pickle5Section`] are propagated directly without an index.
     pub fn get_many_timeout<T: serde::de::DeserializeOwned>(
         &self,
         refs: &[ObjectRef<T>],
@@ -835,16 +844,10 @@ impl Ray {
         get_many_with_timeout(refs, timeout_ms)
     }
 
-    /// 异步批量取。
+    /// Asynchronously get multiple objects from the object store (300-second default timeout).
     ///
-    /// 默认期限 300 秒，自定义期限用 `get_many_timeout_async`。整批在 blocking
-    /// pool 上先经一次去重 `Wait` 确定截止时间，再对每个就绪元素执行一次单对象 `Get`
-    /// （最多每个输入槽位一次，因上游批量 `Get` 在含异常对象的混合批次上会触发
-    /// SIGSEGV）。`Wait` 不会因为批次里已有失败对象而提前返回，所以整批等到全部就绪或
-    /// 300 秒到期才报告首个失败元素；到期仍不就绪的元素报带下标的 `RayError::Timeout`。
-    /// 批里任一元素的载荷带 pickle5 段时整批返回 [`RayError::Pickle5Section`]，属于未翻译
-    /// 错误类型时返回带下标的 `RayError::Unclassified`，同一批里已经取到的普通值也拿
-    /// 不到。
+    /// For a custom deadline, use [`Ray::get_many_timeout_async`]. Follows the same deduplicated
+    /// `Wait` plus per-element `Get` behavior and error semantics as [`Ray::get_many_timeout`].
     pub async fn get_many_async<T>(&self, refs: &[ObjectRef<T>]) -> Result<Vec<T>, RayError>
     where
         T: serde::de::DeserializeOwned + Send + 'static,
@@ -853,17 +856,15 @@ impl Ray {
             .await
     }
 
-    /// 异步批量取，带自定义期限。
+    /// Asynchronously get multiple objects from the object store with a custom timeout.
     ///
-    /// 非空批次先经一次去重 `Wait` 确定整批截止时间，再对每个就绪元素执行一次单对象
-    /// `Get`（最多每个输入槽位一次，因上游批量 `Get` 在含异常对象的混合批次上会触发
-    /// SIGSEGV），期限覆盖每一个元素；`Wait` 不会因为批次里已有失败对象而提前返回，
-    /// 所以整批等到全部就绪或期限到期才报告首个失败元素，到期仍不就绪的元素报带下标的
-    /// `RayError::Timeout`。与 `get_timeout_async` 一样，期限从 blocking pool 的线程
-    /// 接到这次调用时开始计时。每个引用必须正好 28 字节，其他长度（包括 0 字节）返回
-    /// `RayError::Ffi`。批里任一元素的载荷带 pickle5 段时整批返回
-    /// [`RayError::Pickle5Section`]，属于未翻译错误类型时返回带下标的
-    /// `RayError::Unclassified`，同一批里已经取到的普通值也拿不到。
+    /// Runs the deduplicated `Wait` and per-element `Get` sequence on tokio's blocking pool; the
+    /// deadline begins when a pool thread picks up the call (same as
+    /// [`ObjectRef::get_timeout_async`]). Enforces 28-byte IDs (`RayError::Ffi`); if the
+    /// batch-level `Wait` fails it returns that unindexed error immediately, and once `Wait`
+    /// succeeds the per-element fetch stage reports the first error in input order with no partial
+    /// results, following the same indexing and [`RayError::Pickle5Section`] /
+    /// [`RayError::Unclassified`] rules as [`Ray::get_many_timeout`].
     pub async fn get_many_timeout_async<T>(
         &self,
         refs: &[ObjectRef<T>],
@@ -934,11 +935,15 @@ impl Ray {
     /// for it forever. Its length must be exactly 28 bytes; any other length
     /// returns [`RayError::Ffi`] before submission, with the process still alive.
     ///
-    /// 这个入口绕过 [`crate::TaskArg::push_arg`] 的引用校验（所有权、XLANG 头检查都不跑）：
-    /// 调用方自己保证每个标记为引用的 id 来自本进程持有的句柄、且不是 XLANG 引用，
-    /// 并在 future 首次 poll 之前保活这些对象——参数表里没有保活集合，对象在提交前
-    /// 被释放时，就绪等待会失败并报对象丢失。需要这些校验时用
-    /// [`Ray::task_call_async_with_args`] 配 [`TaskArgs`] 与 [`crate::TaskArg::push_arg`]。
+    /// This entry point bypasses [`crate::TaskArg::push_arg`] ownership and XLANG checks: callers
+    /// must ensure every referenced ID is owned by this process, is non-XLANG, and stays alive
+    /// until the FFI submission actually completes on the blocking-pool thread (first poll only
+    /// schedules `spawn_blocking`, and dropping the future after first poll does not cancel that
+    /// blocking submission; dropping the last reference before the FFI call finishes can abort in
+    /// `GetOwnerAddressOrDie` in cluster mode or hang in local mode). If the future might be
+    /// dropped before completion, or for automatic validation and reference keep-alive, use the
+    /// macro-generated callers or [`Ray::task_call_async_with_args`] with [`TaskArgs`] and
+    /// [`crate::TaskArg::push_arg`].
     ///
     /// Returns an untyped [`ObjectRef<()>`]: call [`ObjectRef::cast`] with the
     /// actual return type before calling `get()`, or use [`ObjectRef::get_value`].
@@ -952,10 +957,7 @@ impl Ray {
         submit_task_async(func_name, TaskArgs::from_raw(args, is_ref), opts)
     }
 
-    /// [`Ray::task_call_async`]，参数由 [`TaskArgs`] 收好。
-    ///
-    /// 参数准备过程中的错误（值参数序列化失败、引用参数的 id 长度不对）在返回的
-    /// future 首次轮询时返回，任务不会被提交。宏生成的异步调用用它。
+    /// Async task submission backed by a prepared [`TaskArgs`] (used by macro-generated callers).
     #[doc(hidden)]
     pub fn task_call_async_with_args(
         &self,
@@ -1298,9 +1300,7 @@ impl Ray {
         submit_actor_call_async(actor_id, func_name, TaskArgs::from_raw(args, is_ref))
     }
 
-    /// [`Ray::actor_call_async`]，参数由 [`TaskArgs`] 收好。
-    ///
-    /// 参数准备过程中的错误在返回的 future 首次轮询时返回，方法不会被调用。宏生成的异步调用用它。
+    /// Async actor method submission backed by a prepared [`TaskArgs`] (used by macro-generated callers).
     #[doc(hidden)]
     pub fn actor_call_async_with_args(
         &self,
@@ -1454,59 +1454,35 @@ impl Ray {
         placement_group_create_inner(name, bundles_json, strategy)
     }
 
-    /// 移除一个 placement group。
+    /// Remove a placement group.
     ///
-    /// `group_id` 是 [`Ray::placement_group_create`] 返回的二进制 id，必须正好 18
-    /// 字节；其他长度（包括空字节）返回 [`RayError::Ffi`]，进程存活。这个宽度在 crate
-    /// 内侧与 C 入口各查一次：`PlacementGroupID::FromBinary` 对非空且长度不符的输入
-    /// `RAY_CHECK` 终止进程（`src/ray/common/id.h:435`），`RAY_CATCH` 抓不到。
+    /// `group_id` must be the 18-byte binary ID returned by [`Ray::placement_group_create`]; any
+    /// other length (including empty) returns [`RayError::Ffi`] without terminating the process.
     ///
-    /// 移除一个不存在或已经移除的组返回 `Ok(())`，两个模式实测都如此：上游按「已经
-    /// 移除」处理，什么也不做。集群模式的判断在 GCS（表里没有这个 id 时直接回
-    /// `Status::OK()`，`src/ray/gcs/gcs_placement_group_manager.cc:404-408`），本地模式是
-    /// 自己 map 的 `erase`（`cpp/src/ray/runtime/task/local_mode_task_submitter.cc:182-184`，
-    /// 未知 id 不命中任何表项）。
-    ///
-    /// 本地模式不拒绝这个调用：`CreatePlacementGroup` 把组插进自己的 map
-    /// （`local_mode_task_submitter.cc:170-180`，`PlacementGroupID::Of(job_id)`，18 字节），
-    /// 移除就是从这个 map 里删掉那一项。这个 map 在本地模式下没有读取方——三个查询都抛
-    /// 异常，`wait_ready` 用接口默认实现，任务与 actor 直接丢掉组绑定——所以删除与否在外
-    /// 部看不到，`Ok(())` 是这里全部可观察的结果。`wait_ready` 被拒绝是因为它会报「任何
-    /// id 都已就绪」，那是一个看得见的假答案。
-    ///
-    /// [`RayError::Ffi`] 的另一条来路是上游真的失败：
-    /// `CoreWorker::RemovePlacementGroup` 把 GCS 调用的 status 交回
-    /// （超时被改写成带 id 的文本，`src/ray/core_worker/core_worker.cc:2293-2306`），
-    /// `NativeTaskSubmitter::RemovePlacementGroup` 在 status 非 OK 时抛出 `RayException`
-    /// （`cpp/src/ray/runtime/task/native_task_submitter.cc:219-226`）。实测：把 GCS 挂起
-    /// （`SIGSTOP`）并把 `RAY_gcs_server_request_timeout_seconds` 调到 2 秒，调用返回
-    /// `Ffi`，消息为 `ray_placement_group_remove (<id 的 hex>): There was timeout in removing
-    /// the placement group of id <...>`；直接把 GCS 杀掉则走不到这里，驱动会先在上游
-    /// `rpc_client.h:202-214` 的 `_Exit` 终止。
-    /// C 入口在 runtime 未初始化时也返回 `-1`，但本方法拿 `&self`，拿到 `&self` 就已经
-    /// `connect` 过，所以这条只在 C 调用方与尚未 `ray_init` 的工人进程里出现。
-    ///
-    /// 调用返回时 GCS 的表项已经是 `REMOVED`：`SyncRemovePlacementGroup` 是同步 RPC，
-    /// GCS 先删名字映射、把状态改成 `REMOVED`、写回表项，回调里才回复
-    /// （`src/ray/gcs/gcs_placement_group_manager.cc:411-469`）。表项不会消失（GCS 保留历史
-    /// 行），节点上预留的那份资源晚一些才归还——[`Ray::placement_groups`] 与
-    /// [`Ray::placement_group_by_id`] 的文档写了表项保留这件事。
+    /// Removing a non-existent or already-removed group returns `Ok(())` in both cluster and local
+    /// modes. On return in cluster mode, GCS has already removed the name mapping and marked the
+    /// entry `REMOVED` (`state == 3`); the historical row stays visible in [`Ray::placement_groups`]
+    /// and [`Ray::placement_group_by_id`], while reserved node resources are released asynchronously.
+    /// Upstream GCS RPC failures and timeouts throw `RayException` and surface as [`RayError::Ray`],
+    /// while invalid ID lengths return [`RayError::Ffi`].
     pub fn placement_group_remove(&self, group_id: &[u8]) -> Result<(), RayError> {
         placement_group_remove_inner(group_id)
     }
 
-    /// 等一个 placement group 就绪。
+    /// Wait for a placement group to become ready.
     ///
-    /// `group_id` 是 [`Ray::placement_group_create`] 返回的二进制 id，必须正好 18
-    /// 字节；其他长度（包括空字节）返回 [`RayError::Ffi`]，进程存活。
+    /// `group_id` must be an 18-byte binary ID returned by [`Ray::placement_group_create`]; any
+    /// other length returns [`RayError::Ffi`].
     ///
-    /// `timeout_seconds` 原样交给 GCS，换算成 RPC 的截止时间：正数等这么久，`0` 把截止
-    /// 时间设成现在，负数的截止时间已经过期。实测（已就绪的组上三跑一致）：`0` 仍然
-    /// 返回 `Ok(true)`（应答在毫秒级内到达），**负数即使组已就绪也返回 `Ok(false)`**
-    /// （不查现状）。未就绪的组在期限内返回 `Ok(false)`。
+    /// `timeout_seconds` is forwarded to GCS: positive values wait up to that duration and return
+    /// `Ok(false)` on timeout, `0` uses an immediate deadline (observed to return `Ok(true)` in
+    /// tests for an already-ready group when the RPC completes in time, though not guaranteed under
+    /// load), and negative values expire immediately (returning `Ok(false)` even if the group is
+    /// already ready). If GCS reports that the group has already been removed, this returns
+    /// `Err(RayError::Ray(_))`.
     ///
-    /// 本地模式返回 [`RayError::Ffi`]：本地模式的等待实现没有覆盖接口默认值，上游
-    /// 会对任何 id 都答「ready」。
+    /// Returns [`RayError::Ffi`] in local mode because upstream's local-mode runtime does not
+    /// implement placement group readiness checks.
     pub fn placement_group_wait_ready(
         &self,
         group_id: &[u8],
@@ -1515,41 +1491,31 @@ impl Ray {
         placement_group_wait_ready_inner(group_id, timeout_seconds)
     }
 
-    /// 列出集群里的全部 placement group。
+    /// List all placement groups known to the cluster GCS.
     ///
-    /// 列表是 GCS 的表项，包含 `state == 3`（`REMOVED`）的历史条目：上游
-    /// `RemovePlacementGroup` 把行改成 `REMOVED` 之后继续写回去
-    /// （`src/ray/gcs/gcs_placement_group_manager.cc:458-469`），不删行。所以「全部组」
-    /// 不等于「全部存活的组」，判断存活要看 [`PlacementGroupInfo::state`]。
-    ///
-    /// 本地模式返回 [`RayError::Ffi`]：这三个查询直接解引用 GCS accessor，本地模式
-    /// 里它是空指针。
+    /// Returned entries include historical rows with `state == 3` (`REMOVED`); inspect
+    /// [`PlacementGroupInfo::state`] to filter live groups. Returns [`RayError::Ffi`] in local
+    /// mode (no GCS accessor is initialized).
     pub fn placement_groups(&self) -> Result<Vec<PlacementGroupInfo>, RayError> {
         placement_groups_inner()
     }
 
-    /// 按二进制 id 查一个 placement group。
+    /// Look up a placement group by its 18-byte binary ID.
     ///
-    /// `group_id` 必须正好 18 字节。已移除的组**仍然返回**，`state` 是 3（`REMOVED`）
-    /// —— GCS 保留表项（同 [`Ray::placement_groups`] 的理由）；只有从未存在过的 id
-    /// 才返回 [`RayError::Ffi`]，消息里带查询用的 id。本地模式同
-    /// [`Ray::placement_groups`]。
+    /// `group_id` must be exactly 18 bytes (any other length returns [`RayError::Ffi`]). In
+    /// cluster mode, a valid 18-byte ID for a removed group is still returned with `state == 3`
+    /// (`REMOVED`), whereas an ID that has never existed returns [`RayError::Ffi`]. Returns
+    /// [`RayError::Ffi`] in local mode.
     pub fn placement_group_by_id(&self, group_id: &[u8]) -> Result<PlacementGroupInfo, RayError> {
         placement_group_by_id_inner(group_id)
     }
 
-    /// 按名字查一个 placement group。
+    /// Look up a placement group by name within the current job's namespace.
     ///
-    /// 只在**本 job 的 namespace 里**找：上游用
-    /// `GetPlacementGroupByName(name, GetJobConfig().ray_namespace())`
-    /// （`cpp/src/ray/runtime/abstract_ray_runtime.cc:363-372`），所以别的 namespace
-    /// 里建的同名组会得到「not found」。这是查询范围，不是错误条件。
-    ///
-    /// 移除一个组时名字映射立刻被删（`gcs_placement_group_manager.cc:414-427`），所以
-    /// 移除之后本方法马上报 [`RayError::Ffi`]，比按 id 的查询早（后者仍然成功、
-    /// `state` 是 `REMOVED`）。查不到时消息里带查询用的名字。`name` 含内部 NUL 字节时
-    /// 在 Rust FFI 边界返回点名 `"name"` 的 [`RayError::Ffi`]。本地模式同
-    /// [`Ray::placement_groups`]。
+    /// Groups created in other namespaces are not visible here. Because GCS deletes the name
+    /// mapping immediately on [`Ray::placement_group_remove`], lookups after removal return
+    /// [`RayError::Ffi`] even though [`Ray::placement_group_by_id`] still returns the `REMOVED`
+    /// entry. Interior NUL bytes in `name` and local-mode calls return [`RayError::Ffi`].
     pub fn placement_group_by_name(&self, name: &str) -> Result<PlacementGroupInfo, RayError> {
         placement_group_by_name_inner(name)
     }
@@ -1637,7 +1603,7 @@ impl Ray {
         is_initialized()
     }
 
-    /// 这个进程是不是以本地模式初始化的（`RayConfig::local_mode`）。
+    /// Return whether this process was initialized in local mode (`RayConfig::local_mode`).
     pub fn is_local_mode(&self) -> bool {
         is_local_mode()
     }
@@ -2243,114 +2209,41 @@ impl ActorHandle {
         &self.id
     }
 
-    /// 把 handle 序列化成可以跨进程传递的字节。
+    /// Serialize this handle into bytes that can be passed to another process or worker.
     ///
-    /// 返回的是 core worker 的 `rpc::ActorHandle` protobuf：actor id、owner id 与 owner
-    /// 地址、创建 job id、actor 语言、创建任务的函数描述符、actor cursor、
-    /// `max_task_retries`、名字、namespace、`max_pending_calls` 等。带着 owner 地址
-    /// 与函数描述符，所以拿到字节的进程不必自己查 GCS 就能向这个 actor 提交方法调用。
-    /// [`ActorHandle::from_serialized`] 是它的逆操作。
+    /// Produces CoreWorker's `rpc::ActorHandle` protobuf (actor ID, owner address, creation job
+    /// ID, language, creation function descriptor, name, namespace, retry settings, etc.), which
+    /// can be restored with [`ActorHandle::from_serialized`].
     ///
-    /// 只对「这个进程登记过的 handle」成立：[`Ray::actor_create`]、
-    /// [`Ray::actor_create_python`]、[`Ray::get_actor`]、
-    /// [`ActorHandle::from_serialized`] 都会在 core worker 的 actor manager 里登记。
-    /// 本方法在进 SDK 之前查登记表：SDK 的 `ActorManager::GetActorHandle` 对查不到的 id
-    /// 直接 RAY_CHECK 终止进程、没有错误可以返回，那条终止因此不可达。
-    ///
-    /// 本地模式返回 [`RayError::Ffi`]：`AbstractRayRuntime::SerializeActorHandle` 的第一句
-    /// 就是 `CoreWorkerProcess::GetCoreWorker()`，本地模式从不启动 core worker 进程，
-    /// 那里直接 `QuickExit()`（`_Exit(1)`，`src/ray/util/process.cc`）。
-    ///
-    /// 上一个运行时留下的 handle（同一个进程里 `drop` 掉 `Ray` 之后重新 `connect`）
-    /// 返回 [`RayError::Ffi`]，消息里带这个 id 并说明它没有登记：登记表随运行时清空，
-    /// 它在新的运行时里查不到，两个模式下都在进 SDK 之前被拒掉。[`Ray::actor_call`] 与
-    /// [`Ray::kill_actor`] 拿同一个陈旧 handle 时报同一个错。
+    /// Only handles registered in the current runtime (`actor_create`, `actor_create_python`,
+    /// `get_actor`, or `from_serialized`) can be serialized; stale handles from a previous runtime
+    /// session and local-mode calls return [`RayError::Ffi`] before reaching the SDK.
     pub fn serialize(&self) -> Result<Vec<u8>, RayError> {
         actor_handle_serialize_inner(&self.id)
     }
 
-    /// 从一个 handle 字节复原并登记 handle。
+    /// Restore and register an actor handle from bytes produced by [`ActorHandle::serialize`].
     ///
-    /// 空字节返回 [`RayError::Ffi`]。字节必须是一段结构良好的 `rpc::ActorHandle`
-    /// protobuf（`src/ray/protobuf/core_worker.proto:27-79`），且 `actor_id`（字段 1）
-    /// 正好 16 字节、`creation_job_id`（字段 4）正好 4 字节。已知字段按 Ray 2.51.1 的
-    /// schema 校验内容：嵌套消息（`owner_address`、
-    /// `actor_creation_task_function_descriptor`、`labels` 的每个 entry）逐层递归，
-    /// proto3 的 `string` 字段校验 UTF-8；未知字段与 wire type 与 schema 不符的字段按
-    /// wire type 跳过，与上游一致。同一字段出现多次时按最后一次。载荷畸形、缺字段、
-    /// 字段长度不对都先在这里报 [`RayError::Ffi`]，错误文本能区分这三种情形。
+    /// Validates the `rpc::ActorHandle` protobuf payload before entering the SDK in the following
+    /// order:
+    /// 1. In both cluster and local modes, rejects empty buffers, malformed protobuf framing,
+    ///    invalid nested messages or non-UTF-8 strings, non-canonical field tag or length-prefix
+    ///    varints, tags exceeding `u32::MAX` or length prefixes exceeding `i32::MAX`, missing or
+    ///    wrong-width `actor_id` (must be 16 bytes), and missing or wrong-width `creation_job_id`
+    ///    (must be 4 bytes), returning [`RayError::Ffi`].
+    /// 2. Rejects local mode with [`RayError::Ffi`] (no CoreWorker is initialized).
+    /// 3. In cluster mode, rejects both the all-`0xff` nil `actor_id` and the all-`0x00`
+    ///    `actor_id` with [`RayError::Ffi`] before registering the handle. Passing structural
+    ///    validation does not prove that the actor actually exists in the cluster (upstream does
+    ///    not verify actor existence on registration).
     ///
-    /// 嵌套消息与 `string` 的内容必须校验，否则两个长度都不可信：上游的
-    /// `ParseFromString` 在第一条损坏的嵌套消息或非法 UTF-8 的 `string` 处中止，
-    /// `CreateInnerActorHandleFromString` 丢弃这个结果
-    /// （`src/ray/core_worker/actor_handle.cc:66`），登记进去的是中止之前写入的那些
-    /// 字段。所以「3 字节 `actor_id` + 损坏的 `owner_address` + 16 字节 `actor_id`」
-    /// 在上游登记的仍是那个 3 字节值，登记阶段在 `id.h:435` 终止进程；排在损坏内容
-    /// 之后的 `creation_job_id` 上游从未写入，登记出 nil job id 的 handle。两类载荷
-    /// 都由这里拒掉。递归按 schema 的树走，最深三层（`rpc.ActorHandle` →
-    /// `rpc.FunctionDescriptor` → `rpc.PythonFunctionDescriptor`）；超过 8 层的走法
-    /// 按载荷畸形拒绝，构造出来的载荷进不到更深处。
-    ///
-    /// 字段 key 与长度前缀还要求最短编码且能放进 32 位：上游把 tag 读成 `uint32`、把
-    /// 长度前缀读成 `int32`，5 字节但超过 32 位的 key 会被截成别的字段（实测
-    /// `0x10000000a` 被当成 `actor_id`，随后的短内容终止进程），超过 5 字节的 key、
-    /// 达到 2^31 的长度与超过 5 字节的长度前缀都让上游的 `ParseFromString` 失败；
-    /// 5 字节以内但非最短编码的 key 与长度上游会接受，这里当载荷畸形拒掉。这套校验
-    /// 比上游严的地方正好是这三类编码：wire type 3/4/6/7、非最短编码、超过 32 位的
-    /// key 与长度前缀；protobuf 自己的序列化不会产生它们，所以
-    /// [`ActorHandle::serialize`] 交出来的 handle 不会被拒。
-    ///
-    /// 上面那张 schema 表按 Ray 2.51.1 固定：新增字段两侧都当未知字段跳过，不需要改；
-    /// 若某个已有字段的类型变了，表要跟着改，否则新类型的损坏内容会重新变成「只按
-    /// wire type 跳过」。
-    /// 上游丢弃 `ParseFromString` 的返回值，所以「合法字段后面跟损坏字节」的载荷原本
-    /// 能登记成 handle，现在直接报 [`RayError::Ffi`]。
-    /// 三个长度问题都在上游终止进程或让调用失败：`actor_id` 在登记阶段被读成
-    /// `ActorID`（`src/ray/core_worker/actor_manager.cc:33`
-    /// → `src/ray/common/id.h:430-441`）、`creation_job_id` 在第一次调用时被读成
-    /// `JobID`（`src/ray/core_worker/core_worker.cc:2374`，`JobID::kLength` 是 4）。
-    /// 缺 `creation_job_id` 时 nil job id 让 actor 的 worker 在
-    /// `WorkerContext::SetCurrentTask` 的 job id 检查处终止
-    /// （`src/ray/core_worker/context.cc:295`，调用方收到 `ActorError`；实测：一个进程
-    /// 建 detached actor 并写出载荷，另一个进程删掉字段 4 后登记并调用）。载荷校验在
-    /// 本地模式判定之前，所以两种模式下畸形载荷都报载荷错误。
-    ///
-    /// 载荷校验同时检查 `actor_id` 的 16 个字节内容：全 `0xff` 是 nil id、
-    /// 全 `0x00` 是不属于任何 actor 的字节（合法 actor id 是散列），两者都在 C 侧校验阶段
-    /// （登记之前）被拒成 [`RayError::Ffi`]。这种 handle 在调用方手里没有任何明确的失败：调用提交成功
-    /// 但永远不就绪（`get` 要等到期限才报超时），`serialize()` 把登记的那份 protobuf 再
-    /// 交出来（长度与登记时相同，protobuf 重新序列化可能改写长度前缀；重新序列化结果为
-    /// 空时报错），所以 C 侧在校验阶段看到这两种内容就直接报 [`RayError::Ffi`]。
-    ///
-    /// 结构良好的（`actor_id` 16 字节、`creation_job_id` 4 字节）载荷即使 `actor_id`
-    /// 是 16 个 `0x11` 也会被收下并返回 16 字节 id：上游不验证 id 是否属于真实 actor。
-    /// 这个 id 进本 crate 的 actor 登记表，语言就是载荷的 `actor_language` 字段
-    /// （`src/ray/protobuf/core_worker.proto:42`；字段缺席时是 proto3 的默认值
-    /// `PYTHON = 0`），创建描述符类型是字段 6 里那个 oneof 成员的字段号（`java` 1、
-    /// `python` 2、`cpp` 3，字段 6 缺席时是「没有」）。两个调用入口按这两项判定，实测
-    /// 的四种形态（集群上的运行；「提交成功」指进了队，`get` 到期报超时，因为 actor id
-    /// 不属于任何真实 actor）：
-    ///
-    /// | 载荷 | [`Ray::actor_call`] | [`Ray::actor_call_python`] |
-    /// | --- | --- | --- |
-    /// | 字段 1 + 4 | 语言不符而拒（`is a Python actor`） | 没有 Python 创建描述符而拒 |
-    /// | 字段 1 + 4 + 字段 5 = `CPP` | 提交成功，`get` 到期报超时 | 语言不符而拒 |
-    /// | 字段 1 + 4 + 字段 6 = `python_function_descriptor` | 语言不符而拒 | 提交成功，`get` 到期报超时 |
-    /// | 字段 1 + 4 + 字段 5 = `PYTHON` + 字段 6 = `cpp_function_descriptor` | 语言不符而拒 | 没有 Python 创建描述符而拒 |
-    ///
-    /// 第二行提交成功是因为 C++ 分支不读创建描述符
-    /// （`cpp/src/ray/runtime/task/native_task_submitter.cc:81-82` 只读
-    /// `MaxTaskRetries`）。第一、四行被 Python 入口拒掉，是因为字段 6 缺席或放的是 cpp
-    /// 描述符，而 Python 分支会把它按 `PythonFunctionDescriptor` 读
-    /// （`cpp/src/ray/runtime/abstract_ray_runtime.cc:202-211`，`As` 是
-    /// `reinterpret_cast`）；两行都停在 crate 的守卫里，没有进 SDK。
-    ///
-    /// 同一个 id 已经登记过时保留首次登记的语言与创建描述符类型，载荷里的语言字段只在
-    /// 首次登记时生效，与上游 actor manager 的 `emplace` 一致
-    /// （`src/ray/core_worker/actor_manager.cc:179`）。
-    ///
-    /// 本地模式返回 [`RayError::Ffi`]：登记要读 `CoreWorkerProcess::GetCoreWorker()`，
-    /// 本地模式从不启动 core worker 进程，那里直接 `QuickExit()`（`_Exit(1)`）。
+    /// After the C registration call succeeds, records the handle's `actor_language` and creation
+    /// `FunctionDescriptor` type in this crate's actor registry so subsequent calls are validated
+    /// before crossing FFI: [`Ray::actor_call`] requires a C++/Rust actor language, and
+    /// [`Ray::actor_call_python`] requires both `PYTHON` language and a Python creation
+    /// `FunctionDescriptor` (a missing or non-Python creation descriptor is rejected before
+    /// entering the SDK). Re-registering an already-known ID keeps the metadata from the first
+    /// registration, matching CoreWorker's `ActorManager`.
     pub fn from_serialized(bytes: &[u8]) -> Result<ActorHandle, RayError> {
         actor_handle_from_serialized_inner(bytes)
     }
@@ -2402,45 +2295,35 @@ fn resources_to_json(resources: &[(String, f64)]) -> String {
 
 // ─── Task Options (builder) ────────────────────────────────────
 
-/// Builder for Ray `CallOptions`，与 C++ SDK 的 `internal::CallOptions` 五个字段
-/// 一一对应：
-/// - `name` — 任务名，空字符串表示不设，默认由函数名生成。名字进入任务规格；
-///   任务失败或被取消时，驱动进程的 core worker 日志里会以 `task_name=<名字>`
-///   打出这一行（`task_manager.cc`）。
-/// - `resources` — 资源需求，例如 `[("CPU", 2.0), ("GPU", 0.5)]`。空表表示用
-///   Ray 的默认值：任务要 1 个 CPU（与 Python `@ray.remote` 一致），所以
-///   `--num-cpus` 限制同时运行的任务数。零需求必须显式写 `("CPU", 0.0)`；给了
-///   别的资源而没给 `CPU` 时 1.0 会合并进资源表。
-/// - `placement_group_id` — 绑定到 placement group 的二进制 id
-///   （[`Ray::placement_group_create`] 返回的字节），空表示不绑。非空时必须
-///   正好 18 字节（`PlacementGroupID` 的长度）；查不到的 group 报
-///   [`RayError::Ffi`]，不会退回默认调度。
-/// - `bundle_index` — 绑定到 group 内哪个 bundle；-1（默认）表示该 group 内任意
-///   bundle 都可。必须是 -1 或非负值；只设 bundle_index 而不设 group 是错误（两者
-///   都报 [`RayError::Ffi`]）。
-/// - `runtime_env` — runtime env 对象的 JSON 文本，接受 Python
-///   `ray.runtime_env.RuntimeEnv` 那种对象 JSON，例如
-///   `{"env_vars":{"FOO":"bar"}}` 或 `{"pip":["..."],"env_vars":{...}}`；
-///   空字符串表示不设。必须是 JSON 对象，非法 JSON 或非对象报
-///   [`RayError::Ffi`]。底层由 SDK 的
-///   `ray::RuntimeEnv::Deserialize(...).SerializeToRuntimeEnvInfo()` 转成 Ray 的
-///   runtime env info。
+/// Builder for Ray `CallOptions`, mirroring the five fields of the C++ SDK's
+/// `internal::CallOptions`:
+/// - `name` — optional task name (empty = derived from function name).
+/// - `resources` — resource requirements such as `[("CPU", 2.0), ("GPU", 0.5)]`. Empty applies
+///   Ray's default of one CPU (matching Python `@ray.remote`). Request zero CPU explicitly with
+///   `("CPU", 0.0)`; specifying other resources without `CPU` still merges in `CPU: 1.0`.
+/// - `placement_group_id` — 18-byte binary placement group ID returned by
+///   [`Ray::placement_group_create`], or empty for default scheduling.
+/// - `bundle_index` — bundle index inside the placement group: `-1` (default) means any bundle,
+///   otherwise non-negative. Setting `bundle_index >= 0` without `placement_group_id` returns
+///   [`RayError::Ffi`].
+/// - `runtime_env` — JSON object string matching Python's `ray.runtime_env.RuntimeEnv`
+///   (for example `{"env_vars":{"FOO":"bar"}}`), or empty for none. Malformed JSON or non-object
+///   JSON returns [`RayError::Ffi`].
 ///
-/// 本地模式（[`RayConfig::local`]）下这些选项基本无效：
-/// `LocalModeTaskSubmitter::SubmitTask` 把 `CallOptions` 整个丢弃
-/// （`Submit(invocation, {})`），所以 `name`、`resources`、`runtime_env` 都不生效；
-/// `placement_group_id` 则直接报 [`RayError::Ffi`]（本地模式没有 GCS accessor，
-/// SDK 的 `GetPlacementGroupById` 在那里解引用空指针）。
+/// In local mode ([`RayConfig::local`]), `name`, `resources`, and `runtime_env` are dropped by
+/// upstream's `LocalModeTaskSubmitter`, and setting `placement_group_id` returns [`RayError::Ffi`].
 ///
 /// # Example
-/// ```no_run
-/// use rayrust::prelude::*;
-/// # let ray = Ray::local().unwrap();
+/// ```
+/// use rayrust::TaskOptions;
+///
 /// let opts = TaskOptions::new()
 ///     .name("my_task")
 ///     .resource("CPU", 2.0)
 ///     .runtime_env(r#"{"env_vars":{"FOO":"bar"}}"#);
-/// let obj = ray.task_call("my_task", &[], &[], &opts).unwrap();
+/// assert_eq!(opts.name, "my_task");
+/// assert!(opts.has_resources());
+/// assert_eq!(opts.bundle_index, -1);
 /// ```
 #[derive(Debug, Clone)]
 pub struct TaskOptions {
@@ -2463,9 +2346,7 @@ pub struct TaskOptions {
 }
 
 impl Default for TaskOptions {
-    /// `bundle_index` 的值是 -1（group 内任意 bundle），与 [`TaskOptions::new`]
-    /// 相同。派生实现会给 0，则 `TaskOptions { placement_group_id, ..Default::default() }`
-    /// 会把任务固定到第 0 个 bundle。
+    /// Initializes `bundle_index` to `-1` (any bundle in the group), matching [`TaskOptions::new`].
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -2656,13 +2537,20 @@ fn check_task_options(opts: &TaskOptions) -> Result<(), RayError> {
 /// approximated by reserving nothing, which is what this builder does.
 ///
 /// # Example
-/// ```no_run
+/// ```
 /// use rayrust::ActorOptions;
+///
 /// let opts = ActorOptions::new()
 ///     .name("my_actor")
+///     .ray_namespace("prod")
 ///     .max_restarts(3)
 ///     .max_concurrency(10)
 ///     .resource("CPU", 2.0);
+/// assert_eq!(opts.name, "my_actor");
+/// assert_eq!(opts.ray_namespace, "prod");
+/// assert_eq!(opts.max_restarts, 3);
+/// assert_eq!(opts.max_concurrency, 10);
+/// assert_eq!(opts.bundle_index, -1);
 /// ```
 #[derive(Debug, Clone)]
 pub struct ActorOptions {
@@ -3330,31 +3218,27 @@ pub(crate) fn actor_handle_from_serialized_inner(bytes: &[u8]) -> Result<ActorHa
 /// 不符的输入 RAY_CHECK 终止进程，所以带 id 的三个入口在进 FFI 之前就按它检查。
 const PLACEMENT_GROUP_ID_LEN: usize = 18;
 
-/// 一个 placement group 的查询结果。
+/// Placement group metadata returned by cluster GCS queries.
 ///
-/// `state` 与 `strategy` 保持上游的整数编码
-/// （`cpp/include/ray/api/task_options.h:44-58`）：
-/// - `state`：`PENDING` 0、`PREPARED` 1、`CREATED` 2、`REMOVED` 3、
-///   `RESCHEDULING` 4、`UNRECOGNIZED` -1；
-/// - `strategy`：`PACK` 0、`SPREAD` 1、`STRICT_PACK` 2、`STRICT_SPREAD` 3。
+/// `state` and `strategy` preserve upstream's integer encodings
+/// (`cpp/include/ray/api/task_options.h:44-58`):
+/// - `state`: `PENDING = 0`, `PREPARED = 1`, `CREATED = 2`, `REMOVED = 3`,
+///   `RESCHEDULING = 4`, `UNRECOGNIZED = -1`.
+/// - `strategy`: `PACK = 0`, `SPREAD = 1`, `STRICT_PACK = 2`, `STRICT_SPREAD = 3`.
 ///
-/// `state == 3`（`REMOVED`）的条目会一直留在 [`Ray::placement_groups`] 与
-/// [`Ray::placement_group_by_id`] 的结果里：GCS 把表行改成 `REMOVED` 之后保留
-/// （`src/ray/gcs/gcs_placement_group_manager.cc:458-469`）。只有按名字的查询会在
-/// 移除之后报错（名字映射在同一函数前面被删）。
-///
-/// 没有 `bundles` 字段：上游 `GeneratePlacementGroup` 迭代的是刚建的空 vector
-/// （`cpp/src/ray/runtime/abstract_ray_runtime.cc:326-340`），查询回来的组
-/// `GetBundles()` 永远是空的，读不到建组时传的 bundle。
+/// Entries with `state == 3` (`REMOVED`) remain in [`Ray::placement_groups`] and
+/// [`Ray::placement_group_by_id`] because GCS retains historical rows, whereas
+/// [`Ray::placement_group_by_name`] returns an error once removed. Bundle specs are omitted
+/// because upstream's `GeneratePlacementGroup` leaves `GetBundles()` empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacementGroupInfo {
-    /// 二进制 id，18 字节。
+    /// Binary placement group ID (18 bytes).
     pub id: Vec<u8>,
-    /// 建组时给的名字；没给就是空字符串。
+    /// Placement group name, or empty if unnamed.
     pub name: String,
-    /// `PlacementGroupState` 的整数值。
+    /// Upstream `PlacementGroupState` integer value.
     pub state: i32,
-    /// `PlacementStrategy` 的整数值。
+    /// Upstream `PlacementStrategy` integer value.
     pub strategy: i32,
 }
 

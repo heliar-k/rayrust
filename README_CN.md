@@ -1,6 +1,6 @@
 # rayrust
 
-[English](README.md) | [中文](README_CN.md)
+[English](README.md) | [中文](README_CN.md) | [Python 与 C++ API 对照](docs/api-comparison_CN.md)
 
 Ray 的 Rust SDK —— 通过 FFI 封装 Ray C++ SDK，提供地道的 Rust API 来使用 Ray 的核心分布式原语：对象存储、远程任务、Actor、Placement Group 和跨语言调用。
 
@@ -290,6 +290,10 @@ sum.record(256.0, &[])?;
 ```
 
 指标句柄可在 `Ray::connect` 之前或任务与 actor 内部构造，并可跨越运行时关闭与重建周期复用。录制调用在参数校验之后受活跃运行时的关闭闸门保护：本地模式不启动 `CoreWorker` 且作为空操作返回 `Ok(())`，集群模式受上游 `ProcessHelper::RayStart` 将 `CoreWorkerOptions::metrics_agent_port` 固定设为 `-1` 的限制只在进程内完成注册与聚合。
+
+### 与 Python / C++ SDK 的 API 对照
+
+详见 [`docs/api-comparison_CN.md`](docs/api-comparison_CN.md)，包含 `rayrust`、Ray Python（`ray`）与 Ray C++ SDK（`<ray/api.h>`）的逐项接口对照、错误类型映射、语义差异、本地模式限制以及当前未提供的能力。
 
 ## 架构
 

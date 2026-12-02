@@ -22,9 +22,11 @@ pub struct RayBytes {
     pub len: usize,
 }
 
-/// 一个 actor handle 的语言与创建描述符类型（`wrapper/ray_c.h` 的
-/// `ray_actor_handle_meta_t`）。`creation_descriptor` 是 `rpc.FunctionDescriptor`
-/// 那个 oneof 成员的字段号：0 没有、java 1、python 2、cpp 3。
+/// Language and creation descriptor metadata for an actor handle
+/// (`wrapper/ray_c.h` `ray_actor_handle_meta_t`).
+///
+/// `creation_descriptor` is the protobuf oneof field number on `rpc.FunctionDescriptor`:
+/// `0` = none, `1` = Java, `2` = Python, `3` = C++.
 #[repr(C)]
 pub struct RayActorHandleMeta {
     /// Actor language (`PYTHON = 0`, `JAVA = 1`, `CPP = 2`).
@@ -50,11 +52,12 @@ pub struct RayMetricTag {
 
 // ─── Rust 回调状态与结果结构体 ────────────────────────────────
 
-/// 与 `wrapper/ray_c.h` 的 `ray_callback_status_t` 及 `ray_callback_result_t` 一致。
-/// 正常返回时 `data`/`len` 为 msgpack 序列化的返回值；失败时为不含内部 NUL 字节的
-/// UTF-8 错误文本；两种退出状态传 `data = NULL, len = 0`。所有非空 `data` 缓冲区
-/// 由回调方通过 `libc::malloc` 分配（独立于 `#[global_allocator]`），由 C 侧
-/// 调用 `free()` 释放。
+/// Matches `ray_callback_status_t` and `ray_callback_result_t` in `wrapper/ray_c.h`.
+///
+/// On normal completion, `data`/`len` holds the msgpack-serialized return value; on failure,
+/// it holds UTF-8 error text with no interior NUL bytes; for the two exit statuses,
+/// `data = NULL, len = 0`. Every non-null `data` buffer is allocated via `libc::malloc`
+/// (independent of `#[global_allocator]`) and freed on the C side with `free()`.
 #[repr(C)]
 pub struct RayCallbackResult {
     /// Callback status code (`RAY_CALLBACK_*`).
@@ -245,8 +248,10 @@ extern "C" {
     pub fn ray_was_current_actor_restarted() -> bool;
     /// Return whether the active runtime is running in local mode.
     pub fn ray_is_local_mode() -> bool;
-    /// 运行时是不是由别的 DSO 建的（`wrapper/ray_c.h` 的 `ray_runtime_is_borrowed`）。
-    /// 1 表示本 .so 内联的 holder 为空而进程里已有别人建的运行时，也就是工人进程。
+    /// Return whether the runtime was initialized by another DSO (`wrapper/ray_c.h` `ray_runtime_is_borrowed`).
+    ///
+    /// `1` means this DSO's inline holder is empty while another runtime instance is already active
+    /// in the process (the Ray worker process case).
     pub fn ray_runtime_is_borrowed() -> c_int;
     /// Return the Ray SDK version string compiled into `ray_c.cc`.
     pub fn ray_build_sdk_version() -> RayBytes;
@@ -379,10 +384,10 @@ pub enum ErrorKind {
     Unreconstructable = 6,
     /// `RayTimeoutException` — wait or get deadline expired.
     Timeout = 7,
-    /// 运行时正在关闭：`ray_shutdown` 已经开始或已经结束，等下一次 `ray_init`。
+    /// Runtime is shutting down: `ray_shutdown` has started or finished; wait for the next `ray_init`.
     Runtime = 8,
-    /// Ray 判定该对象失败，且错误类型不在 C++ SDK 翻译的七种之内；由 `ray_get` 与
-    /// `ray_get_many` 在收到零长度缓冲区时写入。
+    /// Ray marked the object as failed with an error type outside the seven classes translated by
+    /// the C++ SDK; recorded by `ray_get` and `ray_get_many` on a zero-length error buffer.
     Unclassified = 9,
 }
 
@@ -411,26 +416,27 @@ impl ErrorKind {
 /// RAII guard for a C-allocated single-value byte buffer (`ray_bytes_t`).
 /// Frees the underlying memory on Drop through `ray_free_bytes`.
 ///
-/// 只配对单值结果：`ray_put`、`ray_get`、`ray_get_namespace`、actor 与 placement group
-/// 的查询、`ray_metric_get_name` 等。`ray_get_many` 返回的数组与其中每个元素由
-/// `ray_free_bytes_array` 一起释放，`ray_wait` 的结果由 `ray_free_bools` —— 把一个
-/// 从数组里复制出来的元素包进这里，再用 `ray_free_bytes_array` 释放数组，每个被包过的
-/// 元素都会被释放两次。
+/// Only pair this with single-value FFI returns (`ray_put`, `ray_get`, `ray_get_namespace`,
+/// actor and placement group lookups, `ray_metric_get_name`, etc.). Arrays returned by
+/// `ray_get_many` and their elements are freed together by `ray_free_bytes_array`, and `ray_wait`
+/// results are freed by `ray_free_bools`; wrapping an element copied out of such an array and
+/// also freeing the array causes a double free.
 ///
-/// `from` 依赖 C 侧的契约：空指针一定配上 `len == 0`。
+/// Relies on the C-side guarantee that a null pointer always has `len == 0`.
 pub struct CBytesGuard {
     inner: RayBytes,
 }
 
 impl CBytesGuard {
+    /// Wrap an owned single-value `RayBytes` returned from a `ray_*` FFI function.
+    ///
     /// # Safety
     ///
-    /// `inner` 必须是一个尚未释放的、由单个返回值的 `ray_*` 接口（`ray_put`、
-    /// `ray_get`、`ray_get_namespace` 等）交出的 C 分配缓冲区。`RayBytes` 的字段是
-    /// 公开的，安全代码可以伪造指向栈或 Rust 堆的指针，而 `Drop` 会无条件调用
-    /// `ray_free_bytes`（即 `std::free`）——那是对从未 malloc 过的指针的未定义行为。
-    /// 从 `ray_get_many` 返回的数组里复制出来的元素也不行：那批内存归
-    /// `ray_free_bytes_array` 管，包进这里再用数组接口释放会双重释放。
+    /// `inner` must be an unfreed C-allocated buffer returned by a single-value `ray_*` function
+    /// (`ray_put`, `ray_get`, `ray_get_namespace`, etc.). Because `RayBytes` fields are public,
+    /// passing a pointer to stack or Rust-heap memory would cause `Drop` to pass a non-`malloc`
+    /// pointer to `ray_free_bytes` (`std::free`), which is undefined behavior. Elements copied out
+    /// of a `ray_get_many` array are owned by `ray_free_bytes_array` and must not be wrapped here.
     pub unsafe fn from_owned_ffi(inner: RayBytes) -> Option<Self> {
         if inner.data.is_null() {
             None
@@ -453,14 +459,24 @@ impl Drop for CBytesGuard {
 
 /// Convert a Rust string slice into a `CString`, returning `Err(NulError)`
 /// if `s` contains an interior NUL byte.
+///
+/// # Example
+///
+/// ```no_run
+/// use rayrust_sys::to_cstring;
+///
+/// assert_eq!(to_cstring("127.0.0.1:6379").unwrap().as_bytes(), b"127.0.0.1:6379");
+/// assert!(to_cstring("bad\0str").is_err());
+/// ```
 pub fn to_cstring(s: &str) -> Result<CString, std::ffi::NulError> {
     CString::new(s)
 }
 
-/// 读取当前线程在 C 包装层记录的最后一条错误消息。
+/// Read the last error message recorded by the C wrapper on the current thread.
 ///
-/// 能从 Ray 二进制错误载荷中提取出格式化异常文本时直接返回该文本，否则按 UTF-8
-/// lossy 呈现全部原始字节；只有当前线程没有记录错误时才返回 `None`。
+/// Returns extracted formatted exception text when the payload is a Ray serialized error buffer,
+/// or lossy UTF-8 over the raw bytes otherwise. Returns `None` only when no error is recorded on
+/// the current thread.
 pub fn last_error() -> Option<String> {
     let mut data: *const c_char = std::ptr::null();
     let mut len: usize = 0;
@@ -484,20 +500,21 @@ pub fn last_error_kind() -> ErrorKind {
 
 /// Build a `Vec<RayBytes>` from a slice of byte slices.
 ///
-/// 返回的 `Vec<RayBytes>` 里存的是**指向调用方输入切片的裸指针**，`RayBytes` 本身不带
-/// 生命周期，所以这里的借用关系编译器看不到。
+/// The returned `Vec<RayBytes>` stores **raw pointers into the caller's input slices**; because
+/// `RayBytes` carries no lifetime parameter, the compiler cannot enforce the borrow.
 ///
-/// # 调用方契约
+/// # Caller requirements
 ///
-/// 每一个输入缓冲区都必须活到 FFI 调用结束。下面的代码能编译、能把悬垂指针交给 C：
+/// Every input buffer must remain alive until the FFI call completes. The following compiles but
+/// hands a dangling pointer to C:
 ///
 /// ```ignore
 /// let args = build_args_array(&[&buf]);
 /// drop(buf);
-/// // 此时 args 里的指针已经失效
+/// // pointers inside `args` are now dangling
 /// ```
 ///
-/// 除输入缓冲区外，返回的 vector 本身也要活到调用结束。
+/// The returned `Vec<RayBytes>` itself must also remain alive for the duration of the FFI call.
 pub fn build_args_array(args: &[&[u8]]) -> Vec<RayBytes> {
     args.iter()
         .map(|b| RayBytes {

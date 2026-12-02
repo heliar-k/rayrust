@@ -1,13 +1,15 @@
-//! Rust 侧 `extern "C"` 回调运行时支撑：参数解包、反序列化、Actor 状态互斥与异常捕获。
+//! Runtime support for Rust `extern "C"` callbacks: argument unpacking, deserialization,
+//! actor state locking, and panic catching.
 //!
-//! 本模块把过程宏生成的回调逻辑收敛成普通 Rust 函数：
-//! - 回调返回缓冲区通过 `libc::malloc` 分配并与 C 侧 `std::free` 配对，独立于 Rust 的
-//!   `#[global_allocator]`；
-//! - `unpack_args` 与 `deserialize_arg` 将空指针、参数个数不符与解码失败转为 `Err(String)`；
-//! - `into_actor_ptr` / `with_actor_ref` / `with_actor_mut` 将 actor 状态包在
-//!   `Box<std::sync::Mutex<T>>` 内，约束 `T: Send + 'static` 并串行借用；
-//! - `run_task_callback`、`run_factory_callback` 与 `run_member_callback` 以 `catch_unwind`
-//!   包裹整个执行与序列化过程，确保任何 `panic!` 都不会跨越 `extern "C"` 边界展开。
+//! This module centralizes the logic called by `#[remote]` and `#[actor]` generated callbacks:
+//! - Return buffers are allocated with `libc::malloc` and paired with C's `std::free`,
+//!   independent of Rust's `#[global_allocator]`.
+//! - [`unpack_args`] and [`deserialize_arg`] turn null pointers, wrong argument counts, and
+//!   decoding errors into `Err(String)`.
+//! - [`into_actor_ptr`], [`with_actor_ref`], and [`with_actor_mut`] store actor state in
+//!   `Box<std::sync::Mutex<T>>` (enforcing `T: Send + 'static`) and serialize access.
+//! - [`run_task_callback`], [`run_factory_callback`], and [`run_member_callback`] wrap execution
+//!   and serialization in `catch_unwind` so panics never unwind across `extern "C"`.
 
 use std::os::raw::{c_char, c_int};
 
@@ -77,13 +79,13 @@ fn error_result(message: &str) -> RayCallbackResult {
     }
 }
 
-/// 校验参数数组指针、参数个数及各元素数据指针，返回借用自输入缓冲区的切片列表。
+/// Validate the argument array pointer, count, and element pointers, returning borrowed slices.
 ///
 /// # Safety
 ///
-/// 当 `arg_count > 0` 且 `args` 非空时，`args` 必须指向至少 `arg_count` 个有效的
-/// `RayBytes` 元素；其中 `len > 0` 且 `data` 非空的元素必须指向至少 `len` 字节的可读内存，
-/// 且生命周期覆盖返回的切片。
+/// When `arg_count > 0` and `args` is non-null, `args` must point to at least `arg_count` valid
+/// `RayBytes` entries; every entry with `len > 0` and a non-null `data` pointer must point to at
+/// least `len` readable bytes valid for `'a`.
 pub unsafe fn unpack_args<'a>(
     args: *const RayBytes,
     arg_count: usize,
@@ -132,7 +134,7 @@ pub unsafe fn unpack_args<'a>(
     Ok(out)
 }
 
-/// 反序列化单个参数字节切片，失败时返回带参数下标与调用上下文的错误文本。
+/// Deserialize a single argument slice, attaching the argument index and call context on error.
 pub fn deserialize_arg<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     index: usize,
@@ -157,11 +159,12 @@ unsafe fn drop_actor_box<T: Send + 'static>(actor_ptr: u64) {
     drop(Box::from_raw(actor_ptr as *mut std::sync::Mutex<T>));
 }
 
-/// 将新构造的 actor 实例包装进 `Box<std::sync::Mutex<T>>` 并返回裸指针整数值。
+/// Box a newly constructed actor instance in `Box<std::sync::Mutex<T>>` and return its raw
+/// pointer as a `u64`.
 ///
-/// `T: Send + 'static` 在编译期阻止 `!Send` 类型跨线程共享。
-/// 指针与类型无关的析构函数一起登记，供 [`release_actor_ptr`] 与
-/// [`release_all_actor_ptrs`] 重建 `Box` 并执行 `T::drop`。
+/// The `T: Send + 'static` bound rejects `!Send` types at compile time. The pointer is recorded
+/// alongside a type-erased dropper so [`release_actor_ptr`] and [`release_all_actor_ptrs`] can
+/// reclaim the `Box` and run `T::drop`.
 pub fn into_actor_ptr<T: Send + 'static>(instance: T) -> u64 {
     let ptr = Box::into_raw(Box::new(std::sync::Mutex::new(instance))) as u64;
     let mut map = actor_droppers()
@@ -192,14 +195,13 @@ fn run_actor_dropper(drop_fn: ActorDropper, ptr: u64) {
     }
 }
 
-/// 释放一个由 [`into_actor_ptr`] 产生的 actor 状态，返回是否确实释放过。
+/// Drop an actor state created by [`into_actor_ptr`], returning whether an entry was freed.
 ///
-/// 重复调用安全：第一次拿走了登记项，后续调用找不到就什么也不做。
+/// Repeated calls are safe: the first call removes the registry entry and subsequent calls are
+/// no-ops.
 ///
-/// 先决条件：此时不再有该 actor 的在途回调。运行时关闭路径在 `shutdown()` 排空后才
-/// 调用本函数（见 `Drop for RayInner`），满足这个条件；绕过运行时直接调用的代码
-/// 自己保证同步——释放与 `with_actor_ref`/`with_actor_mut` 持锁并发进行的话，
-/// 析构会与还在运行的回调竞争同一块内存。
+/// Callers must ensure no callbacks for this actor are still in flight (runtime shutdown drains
+/// callbacks before calling this).
 pub fn release_actor_ptr(actor_ptr: u64) -> bool {
     let dropper = {
         let mut map = actor_droppers()
@@ -216,13 +218,14 @@ pub fn release_actor_ptr(actor_ptr: u64) -> bool {
     }
 }
 
-/// 释放本进程内所有仍登记的 actor 状态。
+/// Drop every actor state still registered in this process.
 ///
-/// 由 `Ray` 运行时关闭时调用，是 actor 终止到不了这里时唯一能确定性运行 `T::drop` 的
-/// 位置（Ray 的 actor 句柄没有销毁回调可挂）。
+/// Invoked during `Ray` runtime shutdown after in-flight callbacks have drained so `T::drop` runs
+/// deterministically even when Ray does not provide an actor destructor callback.
 ///
-/// 同 [`release_actor_ptr`] 的先决条件：所有 actor 回调已经排空，调用方（运行时
-/// 关闭流程）已经保证这一点。
+/// Direct callers must ensure the same synchronization precondition as [`release_actor_ptr`]:
+/// wait for all in-flight actor callbacks to finish and ensure no new callbacks start while
+/// states are being dropped, or destruction will race with live mutex borrows.
 pub fn release_all_actor_ptrs() {
     let entries: Vec<(u64, ActorDropper)> = {
         let mut map = actor_droppers()
@@ -281,23 +284,18 @@ unsafe fn actor_mutex<'a, T: Send + 'static>(
     Ok(&*ptr)
 }
 
-/// 持互斥锁以共享引用借用 actor 实例并执行 `f`，锁在 `f` 返回后立即释放。
+/// Lock the actor mutex, borrow the instance as `&T`, and run `f`, releasing the lock as soon as
+/// `f` returns.
 ///
-/// 同一线程上重入同一 actor 返回 `Err`：`std::sync::Mutex` 不可重入，std 文档把同线程
-/// 二次 `lock()` 定义为未定义的（可能 panic，可能永久死锁），而本地模式的同步提交路径
-/// 能真实地走到这种调用。
-///
-/// 跨线程的循环调用（A 持有 actor X 等待 Y，B 持有 Y 等待 X）只能靠调用方避免：
-/// 记录是线程局部的，看不到别的线程持有什么。
-///
-/// 上一次调用在持锁期间 panic 时，锁中毒会被就地恢复（打一行诊断），不会让这个
-/// actor 的后续调用永久失败。
+/// Re-entering the same actor on the same thread returns `Err` instead of deadlocking (for
+/// example under local-mode synchronous calls). Cross-thread cycles remain the caller's
+/// responsibility. A mutex poisoned by an earlier panic is recovered via `into_inner()` with a
+/// diagnostic on stderr so subsequent calls can proceed.
 ///
 /// # Safety
 ///
-/// `actor_ptr` 若非空且满足对齐要求，必须是由 [`into_actor_ptr::<T>`] 产生且尚未释放的
-/// `Box<std::sync::Mutex<T>>` 指针，且 `T` 必须与产生它时用的是**同一个类型**：指针以
-/// `u64` 往返，类型信息不随指针传递，对不上的 `T` 会把同一块内存静默地错误解释。
+/// When non-null and properly aligned, `actor_ptr` must be a live `Box<std::sync::Mutex<T>>`
+/// pointer produced by [`into_actor_ptr::<T>`] with the **exact same type `T`**.
 pub unsafe fn with_actor_ref<T: Send + 'static, R>(
     actor_ptr: u64,
     context: &str,
@@ -320,14 +318,16 @@ pub unsafe fn with_actor_ref<T: Send + 'static, R>(
     Ok(f(&*guard))
 }
 
-/// 持互斥锁以独占引用借用 actor 实例并执行 `f`，锁在 `f` 返回后立即释放。
+/// Lock the actor mutex, borrow the instance as `&mut T`, and run `f`, releasing the lock as
+/// soon as `f` returns.
 ///
-/// 同一线程上重入同一 actor 返回 `Err`，理由同 [`with_actor_ref`]。
+/// Same-thread reentrancy returns `Err` and poisoned mutexes are recovered, as in
+/// [`with_actor_ref`].
 ///
 /// # Safety
 ///
-/// `actor_ptr` 若非空且满足对齐要求，必须是由 [`into_actor_ptr::<T>`] 产生且尚未释放的
-/// `Box<std::sync::Mutex<T>>` 指针，且 `T` 必须与产生它时用的是**同一个类型**。
+/// When non-null and properly aligned, `actor_ptr` must be a live `Box<std::sync::Mutex<T>>`
+/// pointer produced by [`into_actor_ptr::<T>`] with the **exact same type `T`**.
 pub unsafe fn with_actor_mut<T: Send + 'static, R>(
     actor_ptr: u64,
     context: &str,
@@ -454,9 +454,9 @@ fn run_callback_with<T, R: serde::Serialize>(
     }
 }
 
-/// 在 `catch_unwind` 边界内执行 `#[remote]` 任务回调。
+/// Execute a `#[remote]` task callback inside a `catch_unwind` boundary.
 ///
-/// 若函数体内部调用了 [`crate::exit_actor`]，返回 `RAY_CALLBACK_EXIT_OUTSIDE_ACTOR`。
+/// Returns `RAY_CALLBACK_EXIT_OUTSIDE_ACTOR` if the task body called [`crate::exit_actor`].
 pub fn run_task_callback<R: serde::Serialize>(
     context: &str,
     body: impl FnOnce() -> Result<R, String>,
@@ -469,11 +469,11 @@ pub fn run_task_callback<R: serde::Serialize>(
     )
 }
 
-/// 在 `catch_unwind` 边界内执行 `#[actor]` 构造函数回调。
+/// Execute a `#[actor]` constructor callback inside a `catch_unwind` boundary.
 ///
-/// 在检测到 [`crate::exit_actor`] 时直接析构新构造的实例并返回
-/// `RAY_CALLBACK_EXIT_OUTSIDE_ACTOR`，不会将其包装为裸指针而泄漏；仅在未请求退出时
-/// 调用 [`into_actor_ptr`] 并序列化 `u64`。
+/// If the constructor called [`crate::exit_actor`], the newly created instance is dropped
+/// immediately and `RAY_CALLBACK_EXIT_OUTSIDE_ACTOR` is returned without leaking a raw pointer;
+/// otherwise [`into_actor_ptr`] stores the instance and its `u64` address is serialized.
 pub fn run_factory_callback<T: Send + 'static>(
     context: &str,
     body: impl FnOnce() -> Result<T, String>,
@@ -486,9 +486,9 @@ pub fn run_factory_callback<T: Send + 'static>(
     )
 }
 
-/// 在 `catch_unwind` 边界内执行 `#[actor]` 成员方法回调。
+/// Execute a `#[actor]` member method callback inside a `catch_unwind` boundary.
 ///
-/// 若方法体内部调用了 [`crate::exit_actor`]，返回 `RAY_CALLBACK_INTENTIONAL_EXIT`。
+/// Returns `RAY_CALLBACK_INTENTIONAL_EXIT` if the method body called [`crate::exit_actor`].
 pub fn run_member_callback<R: serde::Serialize>(
     context: &str,
     body: impl FnOnce() -> Result<R, String>,
