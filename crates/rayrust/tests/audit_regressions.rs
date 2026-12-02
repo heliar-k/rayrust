@@ -1,25 +1,15 @@
-//! 审查修复回归测试：覆盖 protobuf last-wins 校验、本地模式 actor 同步调用不阻塞并发任务、
-//! 本地模式 placement group 并发互斥、`register_member_function` 初始化后拦截、宏路径/泛型/
-//! raw identifier/`self: &Self` 接收者支持与 `ActorOptions` 范围校验。
+//! 审查修复回归测试：覆盖本地模式 actor 同步调用不阻塞并发任务、本地模式 placement group
+//! 并发互斥、`register_member_function` 初始化后拦截、宏路径/泛型/raw identifier/`self: &Self`
+//! 接收者支持与 `ActorOptions` 范围校验。
+//!
+//! `ray_actor_handle_deserialize` 的载荷校验用例要求进程里从未建立过运行时，放在单独的
+//! 测试二进制 `actor_handle_payload.rs` 里。
 
 #![deny(missing_docs, clippy::too_many_arguments)]
 
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rayrust::prelude::*;
-
-fn test_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn push_len_delimited(buf: &mut Vec<u8>, field_number: u64, bytes: &[u8]) {
-    buf.push(((field_number << 3) | 2) as u8);
-    assert!(bytes.len() < 128);
-    buf.push(bytes.len() as u8);
-    buf.extend_from_slice(bytes);
-}
 
 #[rayrust::remote]
 fn helper_add_ten(x: i32) -> i32 {
@@ -104,89 +94,7 @@ impl TaskSubmittingActor {
 }
 
 #[test]
-fn actor_handle_deserialize_uses_protobuf_last_wins_for_repeated_singular_bytes() {
-    let _guard = test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    assert!(
-        !unsafe { rayrust::sys::ray_is_initialized() },
-        "this test expects no active runtime"
-    );
-
-    let call_raw = |payload: &[u8]| -> String {
-        let mut meta = rayrust::sys::RayActorHandleMeta {
-            language: 0,
-            creation_descriptor: 0,
-        };
-        rayrust::sys::clear_error();
-        let out = unsafe {
-            rayrust::sys::ray_actor_handle_deserialize(
-                payload.as_ptr() as *const std::os::raw::c_char,
-                payload.len(),
-                &mut meta,
-            )
-        };
-        assert!(out.data.is_null(), "expected failure without runtime");
-        rayrust::sys::last_error().expect("expected error message")
-    };
-
-    // 1. 两次 8 字节 actor_id：last-wins 长度为 8，必须在载荷校验阶段拒绝，不得累加为 16
-    let mut dup_8 = Vec::new();
-    push_len_delimited(&mut dup_8, 1, &[0x11; 8]);
-    push_len_delimited(&mut dup_8, 1, &[0x22; 8]);
-    push_len_delimited(&mut dup_8, 4, &[0x33; 4]);
-    let err = call_raw(&dup_8);
-    assert!(
-        err.contains("is 8 bytes, must be 16 bytes"),
-        "expected 8-byte actor_id error, got: {err}"
-    );
-
-    // 2. 16 字节后跟 0 字节 actor_id：last-wins 长度为 0，必须拒绝
-    let mut sixteen_then_zero = Vec::new();
-    push_len_delimited(&mut sixteen_then_zero, 1, &[0x11; 16]);
-    push_len_delimited(&mut sixteen_then_zero, 1, &[]);
-    push_len_delimited(&mut sixteen_then_zero, 4, &[0x33; 4]);
-    let err = call_raw(&sixteen_then_zero);
-    assert!(
-        err.contains("is 0 bytes, must be 16 bytes"),
-        "expected 0-byte actor_id error, got: {err}"
-    );
-
-    // 3. 3 字节后跟 16 字节 actor_id：last-wins 长度为 16，应通过载荷校验并到达未初始化检查
-    let mut three_then_sixteen = Vec::new();
-    push_len_delimited(&mut three_then_sixteen, 1, &[0x11; 3]);
-    push_len_delimited(&mut three_then_sixteen, 1, &[0x22; 16]);
-    push_len_delimited(&mut three_then_sixteen, 4, &[0x33; 4]);
-    let err = call_raw(&three_then_sixteen);
-    assert!(
-        err.contains("Ray runtime is not initialized"),
-        "expected payload check to pass and reach runtime check, got: {err}"
-    );
-
-    // 4. 两次 2 字节 creation_job_id：last-wins 长度为 2，必须拒绝
-    let mut dup_job_2 = Vec::new();
-    push_len_delimited(&mut dup_job_2, 1, &[0x11; 16]);
-    push_len_delimited(&mut dup_job_2, 4, &[0x44; 2]);
-    push_len_delimited(&mut dup_job_2, 4, &[0x55; 2]);
-    let err = call_raw(&dup_job_2);
-    assert!(
-        err.contains("is 2 bytes, must be 4 bytes"),
-        "expected 2-byte creation_job_id error, got: {err}"
-    );
-
-    // 5. 1 字节后跟 4 字节 creation_job_id：last-wins 长度为 4，应通过载荷校验
-    let mut one_then_four_job = Vec::new();
-    push_len_delimited(&mut one_then_four_job, 1, &[0x11; 16]);
-    push_len_delimited(&mut one_then_four_job, 4, &[0x44; 1]);
-    push_len_delimited(&mut one_then_four_job, 4, &[0x55; 4]);
-    let err = call_raw(&one_then_four_job);
-    assert!(
-        err.contains("Ray runtime is not initialized"),
-        "expected payload check to pass and reach runtime check, got: {err}"
-    );
-}
-
-#[test]
 fn local_mode_audit_regressions() {
-    let _guard = test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let ray = Ray::local().expect("Ray::local");
 
     // 1. H3：本地模式 actor 方法内跨线程提交任务不与 CallActor 互锁

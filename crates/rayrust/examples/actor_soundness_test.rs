@@ -346,7 +346,7 @@ async fn run_cluster(worker_so: String) {
         .cast::<i64>()
         .get_timeout(GET_TIMEOUT_MS)
         .expect("get_value after panic should recover mutex");
-    assert_eq!(val_after_panic, final_val);
+    assert_eq!(val_after_panic, v_after);
     println!("  get_value after panic → {val_after_panic} (mutex recovered)");
 
     let pid_after_panic: u32 = ray
