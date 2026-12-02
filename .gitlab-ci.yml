@@ -1,0 +1,121 @@
+# rayrust 的 CI，与 .github/workflows/ci.yml 对应：三个 Ray 版本的构建与测试矩阵，
+# 加一个真实 Ray 集群的 E2E 作业。
+#
+# 宿主是一台 shell executor 的 runner，单条作业最长 1800 秒。容器里没有 docker daemon，
+# 所以不写 image:（写了会被忽略并打一条 warning），容器本身就是隔离边界。它提供
+# python3.10、g++ 与 git，没有 Rust 工具链，所以工具链用 rustup 现装；ray-cpp 轮子用
+# Python 标准库解包。
+
+stages: [build, cluster]
+
+variables:
+  # 工具链与 cargo 注册表放进工程目录，交给 GitLab 缓存在流水线之间复用。
+  CARGO_HOME: "$CI_PROJECT_DIR/.ci/cargo-home"
+  RUSTUP_HOME: "$CI_PROJECT_DIR/.ci/rustup-home"
+  CARGO_TERM_COLOR: always
+  # ray 的 Python 层在启动与退出时会上报使用统计，CI 不需要这份遥测，关掉它。
+  RAY_USAGE_STATS_ENABLED: '0'
+
+workflow:
+  # 与 GitHub Actions 的 concurrency 一致：只取消被新提交顶替的 MR 流水线。
+  # 推到 main 的流水线是发布前的最后一道门槛，不能被下一次推送掐掉。
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      auto_cancel:
+        on_new_commit: none
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+default:
+  interruptible: true
+  # 两条作业用的是同一套工具链，构建产物不进缓存（全量 release 构建不到一分钟，
+  # 为 target/ 存几个 GB 不划算），所以共用一份缓存键。
+  cache:
+    key: rust-toolchain
+    paths:
+      - .ci/cargo-home
+      - .ci/rustup-home
+  before_script:
+    - set -eo pipefail
+    # 缓存命中的工具链可能比当前 stable 旧，每次跑一次 update 让它跟上。
+    - |
+      if [ -x "$CARGO_HOME/bin/rustup" ]; then
+        "$CARGO_HOME/bin/rustup" update stable
+      else
+        mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
+        curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+      fi
+    - export PATH="$CARGO_HOME/bin:$PATH"
+    - rustc --version
+
+build:
+  stage: build
+  timeout: 30 minutes
+  parallel:
+    matrix:
+      - RAY_VERSION: ["2.56.1", "2.58.2", "2.60.1"]
+  script:
+    # Ray C++ SDK：从 PyPI 取 ray-cpp 轮子，用标准库解出 ray/cpp
+    # `:all:` 这种整词两端带冒号的写法会被 CI Lint 判成非字符串，所以给它加上引号
+    - mkdir -p "$CI_PROJECT_DIR/.ci"
+    - python3 -m pip download --no-deps --no-cache-dir --only-binary=":all:" -d "$CI_PROJECT_DIR/.ci" "ray-cpp==$RAY_VERSION"
+    - python3 -m zipfile -e "$CI_PROJECT_DIR"/.ci/ray_cpp-*.whl "$CI_PROJECT_DIR/.ci/ray-sdk"
+    - export RAY_CPP_DIR="$CI_PROJECT_DIR/.ci/ray-sdk/ray/cpp"
+    - cargo build --release --all-targets
+    - cargo test
+    - cargo test --release
+    - cargo test --doc
+    - RUSTDOCFLAGS="-D missing_docs -D rustdoc::broken_intra_doc_links" cargo doc --no-deps --workspace
+    # 只在 2.60.1 上验证 build.rs 的可选下载分支：空缓存先下载，清掉构建产物后再建一次读缓存。
+    # 赋值语句里的命令失败会让 `set -e` 直接终止脚本、输出全丢，所以用 `|| true` 让后面的
+    # grep 判定成败并打印错误。
+    - |
+      if [ "$RAY_VERSION" = "2.60.1" ]; then
+        export RAYRUST_CACHE_DIR="$CI_PROJECT_DIR/.ci/sdk-cache"
+        export RAYRUST_DOWNLOAD=1
+        rm -rf "$RAYRUST_CACHE_DIR"
+        cargo clean -p rayrust-sys
+        first="$(env -u RAY_CPP_DIR cargo build -p rayrust-sys -v 2>&1)" || true
+        printf '%s\n' "$first"
+        grep -q '(from download, Ray 2.60.1, sha256 ' <<< "$first"
+        cargo clean -p rayrust-sys
+        second="$(env -u RAY_CPP_DIR cargo build -p rayrust-sys -v 2>&1)" || true
+        printf '%s\n' "$second"
+        grep -q '(from cache, Ray 2.60.1, sha256 ' <<< "$second"
+      fi
+
+cluster:
+  # 集群 E2E 只跑 2.56.1：它需要真实 Ray 集群与 ray[cpp]，耗时比构建矩阵大得多。
+  # build 作业已经在 2.58.2 / 2.60.1 上编译了全部目标，那两个版本是编译验证，
+  # 运行期行为只有 2.56.1 覆盖。
+  stage: cluster
+  timeout: 30 minutes
+  variables:
+    PYTHONPATH: "$CI_PROJECT_DIR/tests/python"
+    RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE: '1'
+  script:
+    # 这条作业不设 RAY_CPP_DIR：装好的 ray[cpp] 就是 build.rs 的 SDK 来源，
+    # 顺带验证 python3 探测那条路径。
+    - python3 -m pip install "ray[cpp]==2.56.1"
+    - cargo build --release --all-targets
+    - ray start --head --num-cpus=2
+    - export RAY_NODE_IP="$(python3 -c 'import ray._private.services as s; print(s.get_node_ip_address())')"
+    - export RAY_ADDRESS="$RAY_NODE_IP:6379"
+    - export RAY_WORKER_SO="$CI_PROJECT_DIR/target/release/librayrust_worker.so"
+    - cargo run --release --example full_test
+    - cargo run --release --example actor_e2e
+    - cargo run --release --example async_demo
+    - cargo run --release --example error_kinds_test
+    - cargo run --release --example mixed_batch_test
+    - cargo run --release --example worker_runtime_test
+    - cargo run --release --example actor_soundness_test
+    - cargo run --release --example actor_soundness_test -- local
+    - cargo run --release --example xlang_decode_test -- local
+    - cargo run --release --example object_ref_args_test -- cluster
+    - cargo run --release --example object_ref_args_test -- local
+    - cargo run --release --example shutdown_gate_test -- cluster
+    - cargo run --release --example shutdown_gate_test -- local
+  after_script:
+    - ray stop --force

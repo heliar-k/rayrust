@@ -2,6 +2,9 @@
 target/
 **/*.rs.bk
 
+# CI workspace (toolchain cache used by .gitlab-ci.yml)
+.ci/
+
 # IDE
 .idea/
 .vscode/
