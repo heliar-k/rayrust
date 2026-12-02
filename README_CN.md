@@ -14,7 +14,8 @@ Ray 的 Rust SDK —— 通过 FFI 封装 Ray C++ SDK，提供地道的 Rust API
 | `get_many_async` / `get_many_timeout_async` / `wait_async`（批量获取与 `Wait` 跑在 tokio blocking pool 上） | ✅ | ✅ |
 | `#[remote]` 同步任务 | ✅ | ✅ |
 | `#[remote]` 异步任务（持久化 runtime） | ✅ | ✅ |
-| `#[actor]` 宏（自动生成 factory + 方法） | ✅ | ✅ |
+| `#[actor]` / `#[actor(concurrent)]` 宏（自动生成 factory + 同步/`async fn` 方法，可选读写锁并发 `&self`） | ✅ | ✅ |
+| `ActorPool`（同步 `submit`，以及同步/异步 `get_next*`/`get_next_unordered*`/`map*`/`map_unordered*`） | ✅ | ✅ |
 | `actor_call_async`（非阻塞） | ✅ | ✅ |
 | `get_async`（带期限的 `Get` 跑在 tokio blocking pool 上） | ✅ | ✅ |
 | Python 任务（跨语言，复杂类型） | ✅ | ✅ |
@@ -164,6 +165,62 @@ async fn main() -> Result<(), RayError> {
     Ok(())
 }
 ```
+
+`#[rayrust::actor]` 还支持两种实例方法能力：
+
+- **`async fn` 方法。** `new` 与实例方法都可以写成 `async fn`。只要有一个实例方法是 `async`，Actor 状态就从 `std::sync::Mutex` 换成 `tokio::sync::Mutex`，锁可以跨 `.await` 持有；同一个 `impl` 块里的同步方法使用同一把锁。
+- **`#[rayrust::actor(concurrent)]`。** 状态换成读写锁（`std::sync::RwLock`；有 `async` 实例方法时用 `tokio::sync::RwLock`），并给 `T` 加上 `Sync` 约束：`&self` 方法持读锁并发执行，并发上限由 `ActorOptions::max_concurrency` 决定；`&mut self` 方法持写锁独占执行。
+
+两种形式生成的调用函数与默认模式一致：`{type}_{method}(&ray, &handle, 参数...)` 返回 future，`{type}_{method}_sync(...)` 同步提交。
+
+```rust
+struct SharedCounter { value: i64 }
+
+#[rayrust::actor(concurrent)]
+impl SharedCounter {
+    async fn new(start: i64) -> Self {
+        SharedCounter { value: start }
+    }
+
+    async fn get(&self) -> i64 {
+        self.value
+    }
+
+    async fn add(&mut self, n: i64) -> i64 {
+        self.value += n;
+        self.value
+    }
+}
+
+let opts = ActorOptions::new().max_concurrency(4);
+let handle = sharedcounter_actor_create(&ray, &opts, 10)?;
+let v: i64 = sharedcounter_get(&ray, &handle).await?.get_async().await?;
+```
+
+在 Tokio 执行器线程上调用同步方法、而 `std::sync` 锁正被其他任务持有时，该调用返回带方法名的错误，不会阻塞这个执行器线程；需要正常等锁时，把调用放进 `tokio::task::spawn_blocking`，并在闭包内套一层 `rayrust::with_blocking_context`。
+
+### Actor 池
+
+`ActorPool` 对应 Python 的 `ray.util.ActorPool`。池里每个 Actor 同一时刻最多跑一个任务：`submit` 遇到空闲 Actor 立即派发，全部 Actor 忙碌时按 FIFO 排队。
+
+```rust
+let actors = vec![
+    counter_actor_create(&ray, &ActorOptions::new(), 0)?,
+    counter_actor_create(&ray, &ActorOptions::new(), 0)?,
+];
+let mut pool: ActorPool<'_, i64> = ActorPool::new(&ray, actors);
+
+// 按提交顺序取回一个结果
+pool.submit(|actor| counter_increment_sync(&ray, actor, 1))?;
+let first = pool.get_next(None)?;
+
+// 带反压的 map：每个 Actor 同时只跑一个任务，结果按输入顺序返回
+let ordered = pool.map(vec![1i64, 2, 3, 4, 5], |actor, n| {
+    counter_increment_sync(&ray, actor, n)
+})?;
+```
+
+`get_next` / `get_next_unordered` 的超时参数是毫秒，与 `Ray::wait` 一致（`None` 与 `Some(-1)` 表示一直等）；`get_next_async` / `get_next_unordered_async` 收 `Option<Duration>`；`map_async` / `map_unordered_async` 是 `map` / `map_unordered` 的异步版本。`get_next*` 按提交顺序返回，`get_next_unordered*` 返回 `Ray::wait` 报告已就绪的任意一个；拿到结果时退役该条目并把 Actor 还给空闲队列，超时则任务继续在途。池成员变更与状态查询用 `push`、`pop_idle`、`has_free`、`has_next`、`idle_count`、`in_flight_count`、`pending_count`、`len`、`is_empty`、`into_actors`。池类型不是 `Send`，因为排队的提交闭包没有 `Send` 约束。
 
 ### 跨语言调用（Python）
 
@@ -549,7 +606,7 @@ fn main() {
 GitHub Actions（`.github/workflows/ci.yml`）在 `ubuntu-24.04` 上通过 `actions/setup-python@v7`（Python 3.12）运行，仅验证 `linux/x86_64` 平台（CI 未测试 macOS、Windows 与 `linux/aarch64`）：
 
 - **`build` 任务** — 按版本矩阵（`2.56.1`、`2.58.2`、`2.60.1`）逐一下载并解压 `ray-cpp` wheel，将 `RAY_CPP_DIR` 指向解压出的 `ray/cpp` 目录，依次执行 `cargo build --release --all-targets`、`cargo test`、`cargo test --release`、`cargo test --doc` 与 `RUSTDOCFLAGS="-D missing_docs -D rustdoc::broken_intra_doc_links" cargo doc --no-deps --workspace`；并在 `2.60.1` 矩阵项上清除 `RAY_CPP_DIR`、设置 `RAYRUST_DOWNLOAD=1` 与全新 `RAYRUST_CACHE_DIR` 验证显式开启的 PyPI 下载分支（首次空缓存下载的警告带有 wheel 摘要：`(from download, Ray 2.60.1, sha256 <digest>)`，再次构建复用缓存断言 `(from cache, Ray 2.60.1, sha256 <digest>)`）。
-- **`cluster` 任务** — 通过 `actions/setup-python@v7`（Python 3.12）安装 `ray[cpp]==2.56.1` 且不设置 `RAY_CPP_DIR`（验证通过 `python3` 查找已安装 SDK 的路径），设置 `RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE=1` 使对象存储大小超过 `/dev/shm` 时回退到 Ray 自己的临时目录，随后启动单节点集群（`ray start --head --num-cpus=2`），依次运行 `full_test`、`actor_e2e`、`async_demo`、`error_kinds_test`、`mixed_batch_test`、`worker_runtime_test`、`actor_soundness_test`、`xlang_decode_test`、`object_ref_args_test` 与 `shutdown_gate_test` 示例，最后执行 `ray stop --force` 停止集群。
+- **`cluster` 任务** — 通过 `actions/setup-python@v7`（Python 3.12）安装 `ray[cpp]==2.56.1` 且不设置 `RAY_CPP_DIR`（验证通过 `python3` 查找已安装 SDK 的路径），设置 `RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE=1` 使对象存储大小超过 `/dev/shm` 时回退到 Ray 自己的临时目录，随后启动单节点集群（`ray start --head --num-cpus=2`），依次运行 `full_test`、`actor_e2e`、`async_demo`、`error_kinds_test`、`mixed_batch_test`、`worker_runtime_test`、`actor_soundness_test`、`actor_async_concurrent_test`、`actor_pool_test`、`xlang_decode_test`、`object_ref_args_test` 与 `shutdown_gate_test` 示例，最后执行 `ray stop --force` 停止集群。
 
 CI 未包含 `cargo fmt --check` 与 `cargo clippy`：仓库在 `main` 分支上已存在既有的 `rustfmt` 格式差异与 `clippy` 警告，`cargo fmt --check` 在 `main` 上无法通过。
 

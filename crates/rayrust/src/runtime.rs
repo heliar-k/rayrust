@@ -407,14 +407,15 @@ impl Drop for RayInner {
         // 登记表跟着运行时清空：旧运行时的 handle 在新运行时里查不到，几个调用入口
         // 会因此在进 SDK 之前把它们拒掉。
         actor_registry::clear();
+        clear_local_actor_permits();
         // 本地模式下 `ray_shutdown` 在置位关闭闸门之后、`ray::Shutdown()` 之前等待
         // 本次运行时提交的所有任务就绪。排空可能在等一个任务，而本地模式的任务体在
         // 驱动进程里执行、任务体里可能调用 `Ray::local()`，所以这里不能持有 `LIVE`。
         shutdown();
         // Ray 的 actor 句柄没有销毁回调可挂，actor 自然终止到不了 Rust 侧；关闭之后
-        // 不会再有任何回调进来，此时释放登记过的 actor 状态是唯一能确定性执行 `T::drop`
-        // 的位置。
-        crate::callback::release_all_actor_ptrs();
+        // 不会再有任何回调进来，此时触发全进程清理钩子（覆盖主程序与所有已加载 worker .so）
+        // 是唯一能确定性执行 `T::drop` 的位置。
+        crate::callback::run_all_actor_cleanup_hooks();
         // 关闭完成之后重新拿锁：只清掉已经失效的登记，别把之后建出来的运行时抹掉。
         let mut live = LIVE.lock().expect("live runtime registry poisoned");
         if let LiveRuntime::Ready(handle) = &*live {
@@ -788,9 +789,11 @@ impl Ray {
     {
         let refs: Vec<ObjectRef<T>> = object_refs.to_vec();
         let timeout_ms = duration_to_ms(timeout);
-        tokio::task::spawn_blocking(move || wait(&refs, num_objects, timeout_ms))
-            .await
-            .map_err(|e| RayError::Runtime(format!("wait join error: {}", e)))?
+        let held_actors = crate::callback::snapshot_held_actors();
+        run_blocking_submission(held_actors, "wait", move || {
+            wait(&refs, num_objects, timeout_ms)
+        })
+        .await
     }
 
     /// Get multiple objects from the object store (blocks until all ready).
@@ -875,9 +878,11 @@ impl Ray {
     {
         let refs: Vec<ObjectRef<T>> = refs.to_vec();
         let timeout_ms = duration_to_ms(timeout);
-        tokio::task::spawn_blocking(move || get_many_with_timeout(&refs, timeout_ms))
-            .await
-            .map_err(|e| RayError::Runtime(format!("get_many join error: {}", e)))?
+        let held_actors = crate::callback::snapshot_held_actors();
+        run_blocking_submission(held_actors, "get_many", move || {
+            get_many_with_timeout(&refs, timeout_ms)
+        })
+        .await
     }
 
     // ── Tasks ─────────────────────────────────────────────────
@@ -1887,12 +1892,12 @@ pub(crate) async fn put_async<T>(value: T) -> Result<ObjectRef<T>, RayError>
 where
     T: serde::Serialize + Send + 'static,
 {
-    let bytes = tokio::task::spawn_blocking(move || serialize(&value))
-        .await
-        .map_err(|e| RayError::Runtime(format!("serialize join error: {}", e)))??;
-    let id = tokio::task::spawn_blocking(move || put_raw(&bytes))
-        .await
-        .map_err(|e| RayError::Runtime(format!("put_raw join error: {}", e)))??;
+    let held_actors = crate::callback::snapshot_held_actors();
+    let bytes = run_blocking_submission(held_actors.clone(), "serialize", move || {
+        serialize(&value)
+    })
+    .await?;
+    let id = run_blocking_submission(held_actors, "put_raw", move || put_raw(&bytes)).await?;
     Ok(ObjectRef::from_call_id(id))
 }
 
@@ -2049,6 +2054,10 @@ fn submit_task_async(
 ) -> impl std::future::Future<Output = Result<ObjectRef<()>, RayError>> + Send + 'static {
     let func_name = func_name.to_string();
     let epoch = crate::object_ref::live_epoch();
+    // 同时在构造时刻与首次轮询时刻拍下 `HELD_ACTORS` 与父回调存活令牌，兼顾「actor 内或
+    // 关联函数内构造后 `tokio::spawn` 出去轮询」与「预先构造后传入回调内轮询」两种路径。
+    let creation_held = crate::callback::snapshot_held_actors();
+    let creation_cb = snapshot_effective_callback_tokens();
     // 校验与 options JSON 都在创建 future 之前算好：字段组合不合法时连 JSON 都
     // 不生成，错误在第一次轮询时返回，任务不会被提交（与 `into_parts` 的错误同一
     // 时机）。
@@ -2056,7 +2065,19 @@ fn submit_task_async(
     async move {
         let options_json = options_json?;
         let (args, is_ref, held) = args.into_parts()?;
-        task_call_inner_async(func_name, args, is_ref, held, epoch, options_json).await
+        let mut held_actors = crate::callback::snapshot_held_actors();
+        crate::callback::merge_held_actors(&mut held_actors, creation_held);
+        task_call_inner_async(
+            func_name,
+            args,
+            is_ref,
+            held,
+            epoch,
+            options_json,
+            held_actors,
+            creation_cb,
+        )
+        .await
     }
 }
 
@@ -2128,11 +2149,746 @@ pub(crate) fn task_call_json_inner(
     Ok(ObjectRef::from_call_id(guard.as_slice().to_vec()))
 }
 
+/// 顶层本地远程任务异步提交的并发 OS 线程上限（与 actor 提交隔离，互不阻塞）。
+static LOCAL_TOP_LEVEL_TASK_SUBMISSIONS: std::sync::LazyLock<
+    std::sync::Arc<tokio::sync::Semaphore>,
+> = std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(64)));
+
+/// 每个本地 actor 独立的顶层并发槽位表与配置的 `max_concurrency`：
+/// 信号量容量严格遵守该 actor 创建时的 `ActorOptions::max_concurrency`（未指定时默认 `1`，
+/// 与集群模式一致），同时应用于本地模式下的顶层同步调用与顶层异步提交；嵌套/重入调用
+/// 本地 actor 并发许可表：按已分配桶容量计数并在达到阈值后重建新 `HashMap`，
+/// 彻底清除墓碑并把底层桶数收缩回 `O(live)`，保证突发峰值回落后后续小批次插入
+/// 与查询仍严格摊还 O(1)。
+struct LocalActorPermitTable {
+    map: std::collections::HashMap<Vec<u8>, std::sync::Weak<tokio::sync::Semaphore>>,
+    insertions_since_rebuild: usize,
+    next_rebuild_at: usize,
+}
+
+impl LocalActorPermitTable {
+    fn new() -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            insertions_since_rebuild: 0,
+            next_rebuild_at: 64,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map = std::collections::HashMap::new();
+        self.insertions_since_rebuild = 0;
+        self.next_rebuild_at = 64;
+    }
+}
+
+static LOCAL_ACTOR_PERMITS: std::sync::LazyLock<std::sync::Mutex<LocalActorPermitTable>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(LocalActorPermitTable::new()));
+
+static LOCAL_ACTOR_CONCURRENCY: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Vec<u8>, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn record_local_actor_concurrency(actor_id: &[u8], max_concurrency: i32) {
+    let slots = usize::try_from(max_concurrency).unwrap_or(1).max(1);
+    let mut map = LOCAL_ACTOR_CONCURRENCY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.insert(actor_id.to_vec(), slots);
+}
+
+fn local_actor_semaphore(actor_id: &[u8]) -> std::sync::Arc<tokio::sync::Semaphore> {
+    let slots = {
+        let cmap = LOCAL_ACTOR_CONCURRENCY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cmap.get(actor_id).copied().unwrap_or(1)
+    };
+    let mut table = LOCAL_ACTOR_PERMITS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(sem) = table.map.get(actor_id).and_then(|w| w.upgrade()) {
+        return sem;
+    }
+    if table.insertions_since_rebuild >= table.next_rebuild_at {
+        // 用全新 `HashMap` 重建以彻底消除 `retain` 遗留的墓碑与过大底层桶数组，
+        // 并将下次重建阈值设在至少 `max(new_capacity, 64)` 次插入之后，确保严格摊还 O(1)。
+        let mut live_entries = Vec::new();
+        for (k, v) in table.map.drain() {
+            if v.strong_count() > 0 {
+                live_entries.push((k, v));
+            }
+        }
+        let target_cap = live_entries.len().saturating_mul(2).max(64);
+        let mut fresh = std::collections::HashMap::with_capacity(target_cap);
+        for (k, v) in live_entries {
+            fresh.insert(k, v);
+        }
+        let next_threshold = fresh.capacity().max(64);
+        table.map = fresh;
+        table.insertions_since_rebuild = 0;
+        table.next_rebuild_at = next_threshold;
+    }
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(slots));
+    table
+        .map
+        .insert(actor_id.to_vec(), std::sync::Arc::downgrade(&sem));
+    table.insertions_since_rebuild = table.insertions_since_rebuild.saturating_add(1);
+    sem
+}
+
+/// 为本地模式顶层同步 actor 调用获取 `max_concurrency` 并发许可：
+/// - 无竞争时在所有线程上经 `try_acquire_owned` 立即拿到；
+/// - 发生竞争时：普通 OS 线程及经 `with_blocking_context` 显式标记的离线阻塞线程阻塞等待
+///   许可释放；未标记的 Tokio 执行器线程立即快速失败并引导改用生成的异步调用器或
+///   `rayrust::with_blocking_context`。
+fn acquire_local_sync_permit(
+    sem: std::sync::Arc<tokio::sync::Semaphore>,
+    label: &'static str,
+) -> Result<tokio::sync::OwnedSemaphorePermit, RayError> {
+    if let Ok(permit) = sem.clone().try_acquire_owned() {
+        return Ok(permit);
+    }
+    if crate::callback::is_on_tokio_executor_thread() {
+        return Err(RayError::Runtime(format!(
+            "synchronous {label} cannot block on a contended actor concurrency limit from a \
+             tokio executor thread; use the generated async method caller, or wrap calls made \
+             inside tokio::task::spawn_blocking with rayrust::with_blocking_context"
+        )));
+    }
+    let in_tokio = tokio::runtime::Handle::try_current().is_ok();
+    let wait_permit = move || {
+        crate::async_runtime::infra_runtime()
+            .block_on(sem.acquire_owned())
+            .map_err(|_| RayError::Runtime(format!("{label} semaphore closed")))
+    };
+    if !in_tokio {
+        wait_permit()
+    } else {
+        // `spawn_blocking` 线程已进入调用方 Tokio 上下文，直接调用 `infra_runtime().block_on`
+        // 会触发 Tokio 嵌套 runtime panic，因此经由 scoped 辅助线程等待信号量。
+        std::thread::scope(|s| {
+            let jh = std::thread::Builder::new()
+                .spawn_scoped(s, wait_permit)
+                .map_err(|e| RayError::Runtime(format!("{label} permit waiter spawn error: {e}")))?;
+            jh.join()
+                .map_err(|_| RayError::Runtime(format!("{label} permit waiter panicked")))?
+        })
+    }
+}
+
+/// 与 C 入口 `check_reference_arg_ids` 对齐的参数缓冲区前置校验（空 `is_ref` 按全值参数
+/// 处理）：在等待引用参数或排队获取并发许可之前，直接以 `RayError::Ffi` 拒绝零长度值参数
+/// 和非法引用 ID 宽度。
+fn validate_arg_buffer_slices_pre_wait(
+    label: &str,
+    args: &[&[u8]],
+    is_ref: &[bool],
+) -> Result<(), RayError> {
+    for (i, arg) in args.iter().enumerate() {
+        let flag = is_ref.get(i).copied().unwrap_or(false);
+        if flag {
+            if arg.len() != crate::object_ref::OBJECT_ID_LEN {
+                return Err(RayError::Ffi(format!(
+                    "{label}: argument {i} is passed by reference, so its id must be {} bytes, got {} bytes",
+                    crate::object_ref::OBJECT_ID_LEN,
+                    arg.len()
+                )));
+            }
+        } else if arg.is_empty() {
+            return Err(RayError::Ffi(format!(
+                "{label}: argument {i} is a zero-length value argument"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 同步路径（含嵌套与顶层调用）在进入 C 侧 `Get` 或获取顶层本地 actor 并发许可前，
+/// 先校验全部按引用传入 `ObjectRef` 参数就绪：
+/// - 在 Tokio 执行器线程上遇未就绪引用立即返回错误，绝不阻塞执行器；
+/// - 在普通 OS 线程上先不持许可等待引用就绪，避免未就绪引用占着 `max_concurrency` 槽位。
+fn wait_local_sync_ref_args_before_permit(
+    args: &[&[u8]],
+    is_ref: &[bool],
+) -> Result<(), RayError> {
+    if !is_local_mode() || is_ref.is_empty() || is_ref.len() != args.len() {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut ref_objs: Vec<ObjectRef<()>> = Vec::new();
+    for (arg, &flag) in args.iter().zip(is_ref.iter()) {
+        if flag && arg.len() == crate::object_ref::OBJECT_ID_LEN && seen.insert(*arg) {
+            ref_objs.push(ObjectRef::from(arg.to_vec()));
+        }
+    }
+    if ref_objs.is_empty() {
+        return Ok(());
+    }
+    let (_, remaining) = wait(&ref_objs, ref_objs.len(), 0)?;
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    if crate::callback::is_on_tokio_executor_thread() {
+        return Err(RayError::Runtime(
+            "synchronous actor_call cannot block waiting for an unready ObjectRef argument from \
+             a tokio executor thread; use the generated async method caller, or wrap calls made \
+             inside tokio::task::spawn_blocking with rayrust::with_blocking_context"
+                .to_string(),
+        ));
+    }
+    let _ = wait(&remaining, remaining.len(), -1)?;
+    Ok(())
+}
+
+fn clear_local_actor_permits() {
+    LOCAL_ACTOR_PERMITS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    LOCAL_ACTOR_CONCURRENCY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    LOCAL_REF_WAITERS.wake_all();
+}
+
+/// 携带全部有效父回调/许可/继承存活令牌 ID 的跨动态库共享集合（纯 POD `u64`）。
+pub(crate) type CallbackTokenSnapshot = Vec<u64>;
+
+fn unpack_cb_token_bytes(mut raw: rayrust_sys::RayBytes) -> CallbackTokenSnapshot {
+    if raw.data.is_null() || raw.len == 0 {
+        return Vec::new();
+    }
+    let elem_size = std::mem::size_of::<u64>();
+    let count = raw.len / elem_size;
+    let mut out = Vec::with_capacity(count);
+    unsafe {
+        let mut cursor = raw.data as *const u8;
+        for _ in 0..count {
+            out.push(std::ptr::read_unaligned(cursor as *const u64));
+            cursor = cursor.add(elem_size);
+        }
+        rayrust_sys::ray_free_bytes(&mut raw);
+    }
+    out
+}
+
+fn swap_cb_tokens_raw(tokens: &[u64], merge: bool) -> CallbackTokenSnapshot {
+    let ptr = if tokens.is_empty() {
+        std::ptr::null()
+    } else {
+        tokens.as_ptr()
+    };
+    let raw = unsafe { rayrust_sys::ray_ctx_cb_tokens_swap(ptr, tokens.len(), merge) };
+    unpack_cb_token_bytes(raw)
+}
+
+/// 判定令牌集合中是否仍存在至少一个尚未失效的存活令牌。
+pub(crate) fn has_live_callback_tokens(tokens: &[u64]) -> bool {
+    tokens
+        .iter()
+        .any(|&tok| unsafe { rayrust_sys::ray_ctx_is_token_live(tok) })
+}
+
+/// 按 `token_id` 在均摊 $O(|dst| + |extra|)$ 时间内将 `extra` 中仍存活的令牌去重合并进 `dst`
+/// 并剔除失效令牌，避免多层嵌套调用链快照翻倍或退化为二次方扫描。
+pub(crate) fn merge_callback_tokens(
+    dst: &mut CallbackTokenSnapshot,
+    extra: CallbackTokenSnapshot,
+) {
+    let mut seen = std::collections::HashSet::with_capacity(dst.len() + extra.len());
+    dst.retain(|&tok| unsafe { rayrust_sys::ray_ctx_is_token_live(tok) } && seen.insert(tok));
+    for tok in extra {
+        if unsafe { rayrust_sys::ray_ctx_is_token_live(tok) } && seen.insert(tok) {
+            dst.push(tok);
+        }
+    }
+}
+
+/// 在辅助/嵌套 OS 线程启动之初安装继承自父线程的存活令牌集合（写入跨动态库共享线程表，
+/// 由 `pthread_key_t` 析构器在所有用户 TLS 析构器之后清理）。
+pub(crate) fn install_inherited_thread_tokens(tokens: CallbackTokenSnapshot) {
+    crate::callback::install_fallback_thread_exit_cleanup();
+    if has_live_callback_tokens(&tokens) {
+        let _ = swap_cb_tokens_raw(&tokens, true);
+    }
+}
+
+/// 在复用线程（如 `spawn_blocking` 或 Tokio worker 轮询）上临时合并安装继承的存活令牌集合，
+/// 退出时恢复原集合。
+pub(crate) fn with_inherited_thread_tokens<R>(
+    tokens: CallbackTokenSnapshot,
+    f: impl FnOnce() -> R,
+) -> R {
+    if !has_live_callback_tokens(&tokens) {
+        return f();
+    }
+    struct Reset(CallbackTokenSnapshot);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let prev = std::mem::take(&mut self.0);
+            let _ = swap_cb_tokens_raw(&prev, false);
+        }
+    }
+    let prev = swap_cb_tokens_raw(&tokens, true);
+    let _reset = Reset(prev);
+    f()
+}
+
+/// 拍下当前 OS 线程全部有效的父回调、线程许可及继承存活令牌（跨主程序与所有已加载
+/// worker `.so` 共享）。
+pub(crate) fn snapshot_effective_callback_tokens() -> CallbackTokenSnapshot {
+    let raw = unsafe { rayrust_sys::ray_ctx_cb_tokens_snapshot() };
+    unpack_cb_token_bytes(raw)
+}
+
+/// 本地异步提交的并发归属分类：远程任务走全局任务信号量，actor 方法按目标 `actor_id`
+/// 独立限流，非提交类操作（如 `get_async`/`wait_async`）在嵌套时走独立线程不限流。
+pub(crate) enum LocalBlockingScope<'a> {
+    None,
+    Task,
+    Actor(&'a [u8]),
+}
+
+/// 本地模式下所有按引用传参等待复用的单一后台就绪监控器：
+/// 1. 进程内至多维护 1 个常驻监控线程，空闲时在 Condvar 上休眠，不随并发提交数增长 OS 线程；
+/// 2. 多个同代次提交依赖同一 `ObjectRef` 时共享同一份 `wait` 条目；
+/// 3. 按 `(epoch, id)` 隔离代次，持锁校验当前代次，任何旧代次条目在重启/关闭时立刻唤醒退出；
+/// 4. 调用方 future 被 drop 后 `oneshot::Sender::is_closed()` 为真，下个 10ms 切片立即清理。
+struct LocalRefWaiterState {
+    waiters: std::collections::HashMap<(u64, Vec<u8>), Vec<tokio::sync::oneshot::Sender<()>>>,
+    thread_started: bool,
+}
+
+struct LocalRefWaiterService {
+    state: std::sync::Mutex<LocalRefWaiterState>,
+    cv: std::sync::Condvar,
+}
+
+static LOCAL_REF_WAITERS: std::sync::LazyLock<LocalRefWaiterService> =
+    std::sync::LazyLock::new(|| LocalRefWaiterService {
+        state: std::sync::Mutex::new(LocalRefWaiterState {
+            waiters: std::collections::HashMap::new(),
+            thread_started: false,
+        }),
+        cv: std::sync::Condvar::new(),
+    });
+
+impl LocalRefWaiterService {
+    fn register(
+        &'static self,
+        epoch: u64,
+        ids: Vec<Vec<u8>>,
+    ) -> Result<Vec<tokio::sync::oneshot::Receiver<()>>, RayError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // 在持有 waiter 表锁期间校验代次：即使 shutdown + restart 夹在 0ms 探测与登记之间，
+        // 旧代次也不会被登记到新代次中无限等待。
+        check_epoch(epoch)?;
+        if !guard.thread_started {
+            std::thread::Builder::new()
+                .name("rayrust-local-ref-waiter".to_string())
+                .spawn(move || self.run_loop())
+                .map_err(|e| {
+                    RayError::Runtime(format!("failed to spawn local ref waiter thread: {e}"))
+                })?;
+            guard.thread_started = true;
+        }
+        let mut rxs = Vec::with_capacity(ids.len());
+        for id in ids {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            guard.waiters.entry((epoch, id)).or_default().push(tx);
+            rxs.push(rx);
+        }
+        self.cv.notify_one();
+        Ok(rxs)
+    }
+
+    fn wake_all(&self) {
+        let drained: Vec<Vec<tokio::sync::oneshot::Sender<()>>> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.waiters.drain().map(|(_, v)| v).collect()
+        };
+        for list in drained {
+            for tx in list {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn wake_epoch(&self, target_epoch: u64) {
+        let mut to_notify = Vec::new();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.waiters.retain(|(entry_epoch, _), list| {
+                if *entry_epoch == target_epoch {
+                    to_notify.push(std::mem::take(list));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for list in to_notify {
+            for tx in list {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn run_loop(&self) {
+        loop {
+            let (active_epoch, objs): (u64, Vec<ObjectRef<()>>) = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let cur_epoch = crate::object_ref::live_epoch();
+                    let mut stale_senders = Vec::new();
+                    guard.waiters.retain(|(entry_epoch, _), list| {
+                        list.retain(|tx| !tx.is_closed());
+                        if list.is_empty() {
+                            return false;
+                        }
+                        if cur_epoch == 0 || *entry_epoch != cur_epoch {
+                            stale_senders.push(std::mem::take(list));
+                            return false;
+                        }
+                        true
+                    });
+                    if !stale_senders.is_empty() {
+                        drop(guard);
+                        for list in stale_senders {
+                            for tx in list {
+                                let _ = tx.send(());
+                            }
+                        }
+                        guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    if !guard.waiters.is_empty() {
+                        let list = guard
+                            .waiters
+                            .keys()
+                            .map(|(_, id)| ObjectRef::from(id.clone()))
+                            .collect();
+                        break (cur_epoch, list);
+                    }
+                    guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            match wait(&objs, 1, 10) {
+                Ok((ready, _)) => {
+                    if ready.is_empty() {
+                        continue;
+                    }
+                    let mut to_notify = Vec::new();
+                    {
+                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        for r in ready {
+                            if let Some(list) =
+                                guard.waiters.remove(&(active_epoch, r.id().to_vec()))
+                            {
+                                to_notify.push(list);
+                            }
+                        }
+                    }
+                    for list in to_notify {
+                        for tx in list {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+                Err(_) => {
+                    // 仅唤醒本次轮询对应的 `active_epoch`，绝不误伤重启后新代次刚登记的等待者。
+                    self.wake_epoch(active_epoch);
+                }
+            }
+        }
+    }
+}
+
+/// 与 C 入口 `check_reference_arg_ids` 对齐的参数缓冲区前置校验：在等待引用参数或排队获取
+/// 顶层提交许可之前，直接以 `RayError::Ffi` 拒绝零长度值参数和非法引用 ID 宽度。
+fn validate_arg_buffers_pre_wait(
+    label: &str,
+    args: &[Vec<u8>],
+    is_ref: &[bool],
+) -> Result<(), RayError> {
+    for (i, arg) in args.iter().enumerate() {
+        let flag = is_ref.get(i).copied().unwrap_or(false);
+        if flag {
+            if arg.len() != crate::object_ref::OBJECT_ID_LEN {
+                return Err(RayError::Ffi(format!(
+                    "{label}: argument {i} is passed by reference, so its id must be {} bytes, got {} bytes",
+                    crate::object_ref::OBJECT_ID_LEN,
+                    arg.len()
+                )));
+            }
+        } else if arg.is_empty() {
+            return Err(RayError::Ffi(format!(
+                "{label}: argument {i} is a zero-length value argument"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 与 `ray_c.cc` 保持一致的内部保留函数名（禁止作为普通任务或 actor 方法调用）。
+const RESERVED_INTERNAL_STATE_ID_COUNTER_KEY: &str = "\x01__rayrust_internal_state_id_counter__";
+
+/// 校验本地模式下按引用传入参数前的最小前置条件（与 `task_call_json_inner` 保持一致），
+/// 避免非法函数名/保留内部名/选项/参数缓冲区在等待未就绪引用或排队获取许可时被推迟。
+fn validate_task_call_pre_wait(
+    func_name: &str,
+    args: &[Vec<u8>],
+    is_ref: &[bool],
+    epoch: u64,
+    options_json: &str,
+) -> Result<(), RayError> {
+    check_epoch(epoch)?;
+    if func_name.is_empty() {
+        return Err(RayError::Ffi(
+            "ray_task_call_with_options: func_name cannot be empty".to_string(),
+        ));
+    }
+    if func_name == RESERVED_INTERNAL_STATE_ID_COUNTER_KEY {
+        return Err(RayError::Ffi(
+            "ray_task_call_with_options: func_name is reserved for rayrust internal use".to_string(),
+        ));
+    }
+    check_is_ref_len(args.len(), is_ref)?;
+    let _ = cstring_field("ray_task_call_with_options", "func_name", func_name)?;
+    let _ = cstring_field("ray_task_call_with_options", "options_json", options_json)?;
+    validate_arg_buffers_pre_wait("ray_task_call_with_options", args, is_ref)?;
+    Ok(())
+}
+
+/// 校验本地模式下按引用传入参数前的最小前置条件（与 `actor_call_inner` 保持一致），
+/// 避免非法 actor ID / 未注册 actor / 空或保留或含 NUL 方法名 / 非法参数缓冲区被推迟。
+fn validate_actor_call_pre_wait(
+    actor_id: &[u8],
+    func_name: &str,
+    args: &[Vec<u8>],
+    is_ref: &[bool],
+    epoch: u64,
+) -> Result<(), RayError> {
+    check_epoch(epoch)?;
+    let _ = check_registered_actor("ray_actor_call", actor_id)?;
+    if func_name.is_empty() {
+        return Err(RayError::Ffi(
+            "ray_actor_call: func_name cannot be empty".to_string(),
+        ));
+    }
+    if func_name == RESERVED_INTERNAL_STATE_ID_COUNTER_KEY {
+        return Err(RayError::Ffi(
+            "ray_actor_call: func_name is reserved for rayrust internal use".to_string(),
+        ));
+    }
+    check_is_ref_len(args.len(), is_ref)?;
+    let _ = cstring_field("ray_actor_call", "func_name", func_name)?;
+    validate_arg_buffers_pre_wait("ray_actor_call", args, is_ref)?;
+    Ok(())
+}
+
+/// 本地模式下在获取顶层提交许可之前，先等待全部按引用传入的 `ObjectRef` 参数就绪，
+/// 避免未就绪的引用参数占满 actor 或任务并发许可槽位。
+/// 每次唤醒后重新校验代次并做 0ms 非阻塞探测，确保不会带着未就绪的引用去抢占并发许可；
+/// 代次已失效时直接返回 `Err` 终止提交。
+async fn wait_local_ref_args_before_permit(
+    args: &[Vec<u8>],
+    is_ref: &[bool],
+    epoch: u64,
+) -> Result<(), RayError> {
+    if !is_local_mode() || is_ref.len() != args.len() {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut ref_objs: Vec<ObjectRef<()>> = Vec::new();
+    for (arg, &flag) in args.iter().zip(is_ref.iter()) {
+        if flag && arg.len() == crate::object_ref::OBJECT_ID_LEN && seen.insert(arg.as_slice()) {
+            ref_objs.push(ObjectRef::from(arg.clone()));
+        }
+    }
+    if ref_objs.is_empty() {
+        return Ok(());
+    }
+    loop {
+        check_epoch(epoch)?;
+        // 0ms 非阻塞探测：全部已就绪（如 ray.put）直接通过；探测本身失败时立刻返回错误，
+        // 绝不带着未确认就绪的引用去抢占并发许可并进入无超时的 C++ Get。
+        let (_, remaining) = wait(&ref_objs, ref_objs.len(), 0)?;
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        let unready_ids: Vec<Vec<u8>> = remaining.into_iter().map(|r| r.id().to_vec()).collect();
+        let rxs = LOCAL_REF_WAITERS.register(epoch, unready_ids)?;
+        for rx in rxs {
+            let _ = rx.await;
+        }
+    }
+}
+
+/// 在本地模式下若属于可能内联执行回调的任务/actor 提交，或调用方正持有活跃 actor 锁/
+/// 处于活跃回调上下文内，改用独立 OS 线程执行，避免占满回调自身依赖的 Tokio blocking pool
+/// 引发互锁；其余路径继续复用 `spawn_blocking`。
+/// 顶层本地提交按 `scope` 限流（actor 之间按 ID 互相独立，绝不互相堵死），嵌套提交拥有
+/// 独立不排队通道。
+pub(crate) async fn run_blocking_work<R: Send + 'static>(
+    held_actors: crate::callback::HeldActorSnapshot,
+    creation_callback_tokens: CallbackTokenSnapshot,
+    scope: LocalBlockingScope<'_>,
+    label: &'static str,
+    f: impl FnOnce() -> Result<R, RayError> + Send + 'static,
+) -> Result<R, RayError> {
+    let isolated = crate::async_runtime::is_isolated_local_rt();
+    let mut effective_tokens = snapshot_effective_callback_tokens();
+    merge_callback_tokens(&mut effective_tokens, creation_callback_tokens);
+    let is_nested = crate::callback::has_live_held_actors(&held_actors)
+        || has_live_callback_tokens(&effective_tokens);
+    let bypass_blocking_pool_in_local = !matches!(scope, LocalBlockingScope::None);
+    let use_dedicated_thread = is_local_mode() && (bypass_blocking_pool_in_local || is_nested);
+    if use_dedicated_thread {
+        let top_level_permit = if !is_nested {
+            let sem = match scope {
+                LocalBlockingScope::Actor(actor_id) => Some(local_actor_semaphore(actor_id)),
+                LocalBlockingScope::Task => Some(std::sync::Arc::clone(&LOCAL_TOP_LEVEL_TASK_SUBMISSIONS)),
+                LocalBlockingScope::None => None,
+            };
+            match sem {
+                Some(s) => Some(
+                    s.acquire_owned()
+                        .await
+                        .map_err(|_| RayError::Runtime(format!("{label} semaphore closed")))?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let (keep_until_joined, thread_tokens) = if let Some(permit) = top_level_permit {
+            let token = crate::async_runtime::LiveToken::new();
+            let tok_id = token.id();
+            (Some((permit, token)), vec![tok_id])
+        } else {
+            (None, effective_tokens)
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // `keep_until_joined` 由异步回收器持有直到 `join_handle.join()` 返回，确保许可与
+        // 令牌覆盖本线程的全部 Rust TLS、C++ TLS 以及 glibc 全部轮次原生 pthread 析构器。
+        let reaped_rx =
+            crate::callback::spawn_context_tracked_thread(label, keep_until_joined, move || {
+                install_inherited_thread_tokens(thread_tokens);
+                crate::callback::install_inherited_held_actors(held_actors);
+                let res = crate::async_runtime::with_isolated_local_rt_flag(isolated, || {
+                    crate::callback::with_blocking_submission_context(f)
+                });
+                let _ = tx.send(res);
+            })?;
+        let res = rx
+            .await
+            .map_err(|_| RayError::Runtime(format!("{label} worker thread panicked")))?;
+        // 等待回收器确认该 OS 线程彻底退出并归还并发许可后再返回，避免调用方紧接其后的
+        // 同步调用与正在析构中的前一次提交许可竞态。
+        let _ = reaped_rx.await;
+        return res;
+    }
+    tokio::task::spawn_blocking(move || {
+        crate::async_runtime::with_isolated_local_rt_flag(isolated, || {
+            with_inherited_thread_tokens(effective_tokens, || {
+                crate::callback::with_blocking_submission_context(|| {
+                    crate::callback::with_restored_held_actors(held_actors, f)
+                })
+            })
+        })
+    })
+    .await
+    .map_err(|e| RayError::Runtime(format!("{label} join error: {e}")))?
+}
+
+pub(crate) async fn run_blocking_submission<R: Send + 'static>(
+    held_actors: crate::callback::HeldActorSnapshot,
+    label: &'static str,
+    f: impl FnOnce() -> Result<R, RayError> + Send + 'static,
+) -> Result<R, RayError> {
+    run_blocking_work(held_actors, Vec::new(), LocalBlockingScope::None, label, f).await
+}
+
+/// 在内部持久化 Tokio 运行时上驱动本地模式异步提交（先等引用参数就绪、再按引用就绪后的
+/// 实时父上下文存活状态决定是否获取并发许可、最后在独立 OS 线程执行 FFI 提交），使得外层
+/// future 经过首次轮询之后即使被调用方丢弃，提交仍会在后台继续完成，严格维持
+/// `task_call_async` / `actor_call_async` 公开文档语义；同时保留构造时刻与轮询时刻的全部
+/// 弱令牌并在引用就绪后重新核验，父回调已结束的延迟提交重新受信号量限流。
+async fn run_detached_local_submission<R: Send + 'static>(
+    held_actors: crate::callback::HeldActorSnapshot,
+    creation_callback_tokens: CallbackTokenSnapshot,
+    scope: LocalBlockingScope<'_>,
+    label: &'static str,
+    args: Vec<Vec<u8>>,
+    is_ref: Vec<bool>,
+    epoch: u64,
+    f: impl FnOnce(Vec<Vec<u8>>, Vec<bool>) -> Result<R, RayError> + Send + 'static,
+) -> Result<R, RayError> {
+    let isolated = crate::async_runtime::is_isolated_local_rt();
+    let mut effective_tokens = snapshot_effective_callback_tokens();
+    merge_callback_tokens(&mut effective_tokens, creation_callback_tokens);
+    let sem = match scope {
+        LocalBlockingScope::Actor(actor_id) => Some(local_actor_semaphore(actor_id)),
+        LocalBlockingScope::Task => Some(std::sync::Arc::clone(&LOCAL_TOP_LEVEL_TASK_SUBMISSIONS)),
+        LocalBlockingScope::None => None,
+    };
+
+    // 在专用的基础设施运行时（绝不执行用户回调或用户任务）上驱动提交协调，
+    // 即使 `TOKIO_WORKER_THREADS=1` 且用户任务占用了主回调运行时的唯一 worker 线程也不会互锁。
+    let jh = crate::async_runtime::infra_runtime().spawn(async move {
+        wait_local_ref_args_before_permit(&args, &is_ref, epoch).await?;
+        // 在等待引用就绪之后、准备创建工作线程之前重新评估构造时刻与轮询时刻的全部弱令牌：
+        // 只要任一父回调/持锁守卫仍存活即免排队防止互锁；若均已返回则按顶层任务限流。
+        let still_nested = crate::callback::has_live_held_actors(&held_actors)
+            || has_live_callback_tokens(&effective_tokens);
+        let top_level_permit = if !still_nested {
+            match sem {
+                Some(s) => Some(
+                    s.acquire_owned()
+                        .await
+                        .map_err(|_| RayError::Runtime(format!("{label} semaphore closed")))?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let (keep_until_joined, thread_tokens) = if let Some(permit) = top_level_permit {
+            let token = crate::async_runtime::LiveToken::new();
+            let tok_id = token.id();
+            (Some((permit, token)), vec![tok_id])
+        } else {
+            (None, effective_tokens)
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let reaped_rx =
+            crate::callback::spawn_context_tracked_thread(label, keep_until_joined, move || {
+                install_inherited_thread_tokens(thread_tokens);
+                crate::callback::install_inherited_held_actors(held_actors);
+                let res = crate::async_runtime::with_isolated_local_rt_flag(isolated, || {
+                    crate::callback::with_blocking_submission_context(|| f(args, is_ref))
+                });
+                let _ = tx.send(res);
+            })?;
+        let res = rx
+            .await
+            .map_err(|_| RayError::Runtime(format!("{label} worker thread panicked")))?;
+        let _ = reaped_rx.await;
+        res
+    });
+    jh.await
+        .map_err(|e| RayError::Runtime(format!("{label} driver task join error: {e}")))?
+}
+
 /// Asynchronously call a remote task by function name.
 ///
-/// `held` 是参数引用的保活集合：它被移进 `spawn_blocking` 的闭包，活到 FFI 调用
-/// 返回为止，所以提交期间对象不会被释放。`options_json` 在闭包外算好：进入
-/// 异步块之后只有 `&TaskOptions` 的借用，拿不到它了。
+/// `held` 是参数引用的保活集合：它被移进阻塞执行闭包，活到 FFI 调用返回为止，所以
+/// 提交期间对象不会被释放。`options_json` 在闭包外算好：进入异步块之后只有
+/// `&TaskOptions` 的借用，拿不到它了。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn task_call_inner_async(
     func_name: String,
     args: Vec<Vec<u8>>,
@@ -2140,15 +2896,41 @@ pub(crate) async fn task_call_inner_async(
     held: Vec<ObjectRef<()>>,
     epoch: u64,
     options_json: String,
+    held_actors: crate::callback::HeldActorSnapshot,
+    creation_cb: CallbackTokenSnapshot,
 ) -> Result<ObjectRef<()>, RayError> {
-    tokio::task::spawn_blocking(move || {
-        let _held = held;
-        check_epoch(epoch)?;
-        let args_ref: Vec<&[u8]> = args.iter().map(|v| v.as_slice()).collect();
-        task_call_json_inner(&func_name, &args_ref, &is_ref, &options_json)
-    })
+    if is_local_mode() {
+        validate_task_call_pre_wait(&func_name, &args, &is_ref, epoch, &options_json)?;
+        return run_detached_local_submission(
+            held_actors,
+            creation_cb,
+            LocalBlockingScope::Task,
+            "task_call",
+            args,
+            is_ref,
+            epoch,
+            move |args, is_ref| {
+                let _held = held;
+                check_epoch(epoch)?;
+                let args_ref: Vec<&[u8]> = args.iter().map(|v| v.as_slice()).collect();
+                task_call_json_inner(&func_name, &args_ref, &is_ref, &options_json)
+            },
+        )
+        .await;
+    }
+    run_blocking_work(
+        held_actors,
+        creation_cb,
+        LocalBlockingScope::Task,
+        "task_call",
+        move || {
+            let _held = held;
+            check_epoch(epoch)?;
+            let args_ref: Vec<&[u8]> = args.iter().map(|v| v.as_slice()).collect();
+            task_call_json_inner(&func_name, &args_ref, &is_ref, &options_json)
+        },
+    )
     .await
-    .map_err(|e| RayError::Runtime(format!("task_call join error: {}", e)))?
 }
 
 /// 提交 Python 任务的主体：`module` 是 Python module 名，`function` 是函数名，
@@ -2573,9 +3355,17 @@ pub struct ActorOptions {
     /// below 1 return [`RayError::Ffi`] before entering the SDK.
     ///
     /// For Rust actors generated by `#[rayrust::actor]`, instance state is
-    /// wrapped in `std::sync::Mutex<T>`, so methods taking `&self` or `&mut self`
+    /// wrapped in a mutex (`std::sync::Mutex<T>` or `tokio::sync::Mutex<T>` for
+    /// actors with `async fn` methods), so methods taking `&self` or `&mut self`
     /// serialize on that mutex to maintain memory safety; associated functions
-    /// without `self` can run concurrently up to this limit.
+    /// without `self` can run concurrently up to this limit. For
+    /// `#[rayrust::actor(concurrent)]`, instance state is wrapped in an `RwLock`,
+    /// allowing `&self` methods to run concurrently up to this limit while
+    /// `&mut self` methods take exclusive access.
+    ///
+    /// In local mode, admission control for `max_concurrency` is enforced on
+    /// top-level calls; nested calls issued from inside an active local callback
+    /// or actor method bypass the local semaphore to prevent reentrant deadlocks.
     pub max_concurrency: i32,
     /// User-shaped runtime env document, the same shape as
     /// [`TaskOptions::runtime_env`]: `{"env_vars":{"FOO":"bar"}}`,
@@ -2812,6 +3602,32 @@ fn check_actor_options(opts: &ActorOptions) -> Result<(), RayError> {
     Ok(())
 }
 
+/// 若当前在 Tokio 执行器线程（未显式处于阻塞上下文）上向本地模式同步内联派发 actor
+/// 构造或成员调用，通过跨动态库共享的 `ProcessContextHub` 标记该 OS 线程处于执行器上下文，
+/// 确保被内联调用的 worker `.so` 回调（其静态 Tokio TLS 与宿主独立）也能识别执行器上下文
+/// 而不阻塞在竞争锁上。
+struct CrossDylibExecutorGuard(bool);
+
+impl Drop for CrossDylibExecutorGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                rayrust_sys::ray_ctx_executor_leave();
+            }
+        }
+    }
+}
+
+fn enter_local_executor_guard() -> CrossDylibExecutorGuard {
+    let mark_executor = is_local_mode() && crate::callback::is_on_tokio_executor_thread();
+    if mark_executor {
+        unsafe {
+            rayrust_sys::ray_ctx_executor_enter();
+        }
+    }
+    CrossDylibExecutorGuard(mark_executor)
+}
+
 /// Create an actor with full creation options.
 pub(crate) fn actor_create_with_options_inner(
     func_name: &str,
@@ -2831,6 +3647,7 @@ pub(crate) fn actor_create_with_options_inner(
     // 代次在 FFI 之前取：登记时校验「创建时的代次 == 当前代次」，关闭后重连的窗口里
     // 旧代次的结果会被拒，不会污染新运行时的登记表。
     let epoch = crate::object_ref::live_epoch();
+    let _executor_guard = enter_local_executor_guard();
     let bytes = unsafe {
         rayrust_sys::ray_actor_create_with_options(
             func_c.as_ptr(),
@@ -2852,6 +3669,9 @@ pub(crate) fn actor_create_with_options_inner(
         actor_registry::CreationDescriptor::Cpp.code(),
         Some(epoch),
     );
+    if is_local_mode() {
+        record_local_actor_concurrency(guard.as_slice(), options.max_concurrency);
+    }
     Ok(ActorHandle {
         id: guard.as_slice().to_vec(),
     })
@@ -3059,6 +3879,57 @@ pub(crate) fn actor_call_inner(
         (is_ref.as_ptr(), is_ref.len())
     };
 
+    // 本地模式下对全部同步调用（含顶层与嵌套）先完成名称、参数缓冲区合法性以及按引用
+    // 参数就绪检查（在 Tokio 执行器线程上遇未就绪引用立即拒绝，绝不阻塞执行器）；
+    // 随后仅对顶层同步调用获取 `max_concurrency` 并发许可并登记 `LiveToken`，嵌套/重入调用
+    // 跳过信号量以便重入路径立刻进入 `hold_actor` 报错且不与外层许可互锁。
+    let _sync_local_permit: Option<(
+        tokio::sync::OwnedSemaphorePermit,
+        crate::async_runtime::LiveToken,
+        CallbackTokenSnapshot,
+    )> = if is_local_mode() {
+        if func_name.is_empty() {
+            return Err(RayError::Ffi(
+                "ray_actor_call: func_name cannot be empty".to_string(),
+            ));
+        }
+        if func_name == RESERVED_INTERNAL_STATE_ID_COUNTER_KEY {
+            return Err(RayError::Ffi(
+                "ray_actor_call: func_name is reserved for rayrust internal use".to_string(),
+            ));
+        }
+        validate_arg_buffer_slices_pre_wait("ray_actor_call", args, is_ref)?;
+        wait_local_sync_ref_args_before_permit(args, is_ref)?;
+        let is_nested = !crate::callback::snapshot_held_actors().is_empty()
+            || crate::async_runtime::has_live_callback_token();
+        if is_nested {
+            None
+        } else {
+            let sem = local_actor_semaphore(actor_id);
+            let permit = acquire_local_sync_permit(sem, "actor_call")?;
+            let token = crate::async_runtime::LiveToken::new();
+            let prev = swap_cb_tokens_raw(&[token.id()], true);
+            Some((permit, token, prev))
+        }
+    } else {
+        None
+    };
+    struct RestoreSyncPermitTokens(Option<CallbackTokenSnapshot>);
+    impl Drop for RestoreSyncPermitTokens {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                let _ = swap_cb_tokens_raw(&prev, false);
+            }
+        }
+    }
+    let _restore_tokens = RestoreSyncPermitTokens(
+        _sync_local_permit
+            .as_ref()
+            .map(|(_, _, prev)| prev.clone()),
+    );
+
+    let _executor_guard = enter_local_executor_guard();
+
     let bytes = unsafe {
         rayrust_sys::ray_actor_call(
             actor_id.as_ptr() as *const std::os::raw::c_char,
@@ -3088,16 +3959,34 @@ fn submit_actor_call_async(
     let actor_id = actor_id.to_vec();
     let func_name = func_name.to_string();
     let epoch = crate::object_ref::live_epoch();
+    let creation_held = crate::callback::snapshot_held_actors();
+    let creation_cb = snapshot_effective_callback_tokens();
     async move {
         let (args, is_ref, held) = args.into_parts()?;
-        actor_call_inner_async(actor_id, func_name, args, is_ref, held, epoch).await
+        // 合并构造时刻与轮询时刻的 `HELD_ACTORS` 与父回调存活令牌，覆盖 `tokio::spawn`
+        // 跨线程自调用、无锁关联函数嵌套调用、以及预先构造再在锁内 `.await` 等路径。
+        let mut held_actors = crate::callback::snapshot_held_actors();
+        crate::callback::merge_held_actors(&mut held_actors, creation_held);
+        actor_call_inner_async(
+            actor_id,
+            func_name,
+            args,
+            is_ref,
+            held,
+            epoch,
+            held_actors,
+            creation_cb,
+        )
+        .await
     }
 }
 
 /// Asynchronously call a method on an actor.
 ///
-/// `held` 是参数引用的保活集合：它被移进 `spawn_blocking` 的闭包，活到 FFI 调用
-/// 返回为止。
+/// `held` 是参数引用的保活集合：它被移进阻塞执行闭包，活到 FFI 调用返回为止。
+/// `held_actors` 把调用方线程的重入集合传入，确保本地模式下异步 actor 方法 `.await`
+/// 回调用同一 actor（含跨 `tokio::spawn`）时立刻报重入错误而非永久阻塞。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn actor_call_inner_async(
     actor_id: Vec<u8>,
     func_name: String,
@@ -3105,15 +3994,43 @@ pub(crate) async fn actor_call_inner_async(
     is_ref: Vec<bool>,
     held: Vec<ObjectRef<()>>,
     epoch: u64,
+    held_actors: crate::callback::HeldActorSnapshot,
+    creation_cb: CallbackTokenSnapshot,
 ) -> Result<ObjectRef<()>, RayError> {
-    tokio::task::spawn_blocking(move || {
-        let _held = held;
-        check_epoch(epoch)?;
-        let args_ref: Vec<&[u8]> = args.iter().map(|v| v.as_slice()).collect();
-        actor_call_inner(&actor_id, &func_name, &args_ref, &is_ref)
-    })
+    if is_local_mode() {
+        validate_actor_call_pre_wait(&actor_id, &func_name, &args, &is_ref, epoch)?;
+        let scope_id = actor_id.clone();
+        return run_detached_local_submission(
+            held_actors,
+            creation_cb,
+            LocalBlockingScope::Actor(&scope_id),
+            "actor_call",
+            args,
+            is_ref,
+            epoch,
+            move |args, is_ref| {
+                let _held = held;
+                check_epoch(epoch)?;
+                let args_ref: Vec<&[u8]> = args.iter().map(|v| v.as_slice()).collect();
+                actor_call_inner(&actor_id, &func_name, &args_ref, &is_ref)
+            },
+        )
+        .await;
+    }
+    let scope_id = actor_id.clone();
+    run_blocking_work(
+        held_actors,
+        creation_cb,
+        LocalBlockingScope::Actor(&scope_id),
+        "actor_call",
+        move || {
+            let _held = held;
+            check_epoch(epoch)?;
+            let args_ref: Vec<&[u8]> = args.iter().map(|v| v.as_slice()).collect();
+            actor_call_inner(&actor_id, &func_name, &args_ref, &is_ref)
+        },
+    )
     .await
-    .map_err(|e| RayError::Runtime(format!("actor_call join error: {}", e)))?
 }
 
 /// Call a method on a Python actor.

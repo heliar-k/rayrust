@@ -273,8 +273,8 @@ void ray_shutdown(void);
 ///   `CoreWorkerProcess::EnsureInitialized()`（同文件 `:842-856`）的那一段仍然可能撞上
 ///   `QuickExit()`。关闭开始之后的新调用由代次（`check_epoch`）与关闭闸门挡成
 ///   `RayError::Runtime`。Ray 自己的 C++ 前端同样不会等待在途的 `Get`。
-/// - 不被拒绝的入口：`ray_is_local_mode` 不被拒绝（无错误通道，`IsLocalMode()` 是对
-///   运行时对象的 C++ virtual 调用，关闭之后照常可答）；`ray_register_function` 与
+/// - 不被拒绝的入口：`ray_is_local_mode` 不被拒绝（无错误通道，直接无锁读取全进程
+///   缓存的原子运行模式，关闭完成后复位为 `false`，绝不触碰非原子 SDK 指针）；`ray_register_function` 与
 ///   `ray_register_member_function` 只写 `FunctionManager`，不访问运行时；
 ///   `ray_gauge_create`、`ray_counter_create`、`ray_histogram_create`、
 ///   `ray_sum_create`、`ray_metric_get_name` 与 `ray_metric_destroy` 只构造、读取或
@@ -1103,8 +1103,9 @@ ray_bytes_t ray_placement_group_get_by_name(const char *name);
 /// 关闭期间同样拒绝（返回 false 并写入错误），类别是 `RAY_ERROR_KIND_RUNTIME`。
 bool ray_was_current_actor_restarted(void);
 
-/// Returns true if this process is in local mode.
-/// Returns false before `ray_init`: there is no runtime to ask.
+/// Returns true if this process is currently running in local mode.
+/// Reads the process-wide cached atomic mode without touching non-atomic SDK
+/// pointers; returns false before `ray_init` and after `ray_shutdown` completes.
 bool ray_is_local_mode(void);
 
 /// 运行时是不是由别的 DSO 建的。
@@ -1380,13 +1381,14 @@ int ray_metric_record(ray_metric_t *metric,
 typedef ray_callback_result_t (*ray_func_callback_t)(const ray_bytes_t *args, size_t arg_count);
 
 /// Register a Rust function as a Ray remote task.
-/// Must be called before ray_init (or at least before the first task call).
+/// Must be called before `ray_init` (and before worker libraries are invoked);
+/// registration calls made once the Ray runtime is initialized are rejected via
+/// the deferred registration error channel and do not mutate `FunctionManager`.
 ///
-/// 线程安全：注册写入 `get_rust_functions()` 的 Rust 回调表由 `rust_functions_mutex()`
-/// 保护。FunctionManager 的 `RemoteFunctionMap_t` 写入没有锁——SDK 的
-/// `GetRemoteFunctions()` 直接交出引用，无法从外部加锁——并发注册、或与 worker
-/// 线程对同一张表的并发读写是数据竞争。注册必须在任何任务提交之前、由同一个
-/// 线程做完；`#[ctor]` 的启动阶段注册满足这一条。
+/// 线程安全：注册写入由进程级动态加载器锁、共享注册闸门（`RegistrationGate`）与共享
+/// `FunctionManager` 互斥锁串行化，并在 `ray_init()` 启动 SDK 前冻结并排空所有在途注册，
+/// 消除与 Ray 派发线程对无锁 `FunctionManager` 表的并发读写。所有 worker `.so` 必须在
+/// `ray_init`（即 `Ray::connect` / `Ray::local`）之前加载完成。
 ///
 /// `func_name` is the name used with ray_task_call_with_options; it must be a
 /// non-empty string. `callback` must be non-NULL. A NULL or empty name and a
@@ -1400,7 +1402,8 @@ void ray_register_function(const char *func_name, ray_func_callback_t callback);
 // ─── Actor Member Function Registration ───────────────────────
 
 /// Callback type for a Rust actor member function.
-/// `actor_ptr` is the raw pointer (uint64_t) stored by the factory (`Box<Mutex<T>>`).
+/// `actor_ptr` is an opaque `uint64_t` actor state handle produced by the actor factory
+/// callback and interpreted only by that actor's member callbacks.
 /// `args` / `arg_count` are the msgpack-serialized arguments (without `self`).
 /// Returns a `ray_callback_result_t` whose non-NULL `data` buffer is allocated by
 /// C standard library `malloc` (`libc::malloc` on the Rust side), independent of
@@ -1410,15 +1413,119 @@ typedef ray_callback_result_t (*ray_member_callback_t)(uint64_t actor_ptr,
                                                         size_t arg_count);
 
 /// Register a Rust actor member function.
+/// Must be called before `ray_init`; calls made after the Ray runtime is
+/// initialized are rejected through the deferred registration error channel and
+/// leave `FunctionManager` untouched.
 /// `func_name` is the name used with ray_actor_call; it must be a non-empty
 /// string. `callback` must be non-NULL. Both requirements are enforced the same
 /// way as in `ray_register_function`: a violation records a registration error
 /// through the deferred channel and registers nothing.
-/// Writes to the SDK `FunctionManager` member map are serialized by an internal
-/// mutex; re-registering the same `func_name` updates the Rust callback table
-/// and keeps the existing `FunctionManager` entry (which looks up the Rust
-/// callback table by name on each invocation).
+/// Writes to the SDK `FunctionManager` member map are serialized across images
+/// by the process loader lock, shared registration gate, and shared
+/// `FunctionManager` mutex; re-registering the same `func_name` updates the Rust
+/// callback table and keeps the existing `FunctionManager` entry (which looks up
+/// the Rust callback table by name on each invocation).
 void ray_register_member_function(const char *func_name, ray_member_callback_t callback);
+
+/// Allocate a process-wide monotonically increasing, non-zero, never-reused
+/// actor state handle ID shared across the host executable and any `dlopen`-loaded
+/// Rust worker libraries in the same process.
+/// Returns `0` if startup initialization of the shared counter failed or ID
+/// allocation throws.
+uint64_t ray_next_actor_state_id(void);
+
+/// Invoke `__rayrust_internal_release_all_actor_ptrs` in every loaded shared
+/// library (such as `dlopen`-loaded Rust worker `.so` libraries) in the current
+/// process. Uses ELF dynamic symbol lookup outside Ray task dispatch.
+void ray_run_actor_cleanup_hooks(void);
+
+/// Entry in the process-wide shared per-thread actor-lock reentrancy table.
+typedef struct {
+    uint64_t actor_id;
+    uint64_t token_id;
+} ray_held_actor_entry_t;
+
+/// Allocate a process-wide live token ID (non-zero, never reused).
+uint64_t ray_ctx_alloc_token(void);
+
+/// Mark a previously allocated live token ID as expired.
+void ray_ctx_release_token(uint64_t token_id);
+
+/// Return whether `token_id` is currently live in the shared process context.
+bool ray_ctx_is_token_live(uint64_t token_id);
+
+/// Check whether `actor_id` is already held on the current OS thread (pruning
+/// expired tokens). Returns `true` if reentrant (nothing pushed); otherwise
+/// pushes `(actor_id, token_id)` and returns `false`.
+bool ray_ctx_held_actor_try_push(uint64_t actor_id, uint64_t token_id);
+
+/// Remove `(actor_id, token_id)` from the current OS thread's held-actor list.
+void ray_ctx_held_actor_pop(uint64_t actor_id, uint64_t token_id);
+
+/// Snapshot the current OS thread's live held-actor entries as raw
+/// `ray_held_actor_entry_t` bytes (free non-null `data` with `ray_free_bytes`).
+ray_bytes_t ray_ctx_held_actor_snapshot(void);
+
+/// Update the current OS thread's held-actor list (merging with existing live
+/// entries when `merge` is true, or replacing them when `merge` is false) and
+/// return the previous list as raw `ray_held_actor_entry_t` bytes.
+ray_bytes_t ray_ctx_held_actor_swap(const ray_held_actor_entry_t *entries,
+                                    size_t count,
+                                    bool merge);
+
+/// Snapshot the current OS thread's live callback/permit token IDs as raw
+/// `uint64_t` bytes (free non-null `data` with `ray_free_bytes`).
+ray_bytes_t ray_ctx_cb_tokens_snapshot(void);
+
+/// Update the current OS thread's callback/permit token list (merging when
+/// `merge` is true, or replacing when `merge` is false) and return the previous
+/// list as raw `uint64_t` bytes.
+ray_bytes_t ray_ctx_cb_tokens_swap(const uint64_t *tokens,
+                                   size_t count,
+                                   bool merge);
+
+/// Increment the shared cross-dylib Tokio-executor depth for the current OS thread.
+void ray_ctx_executor_enter(void);
+
+/// Decrement the shared cross-dylib Tokio-executor depth for the current OS thread.
+void ray_ctx_executor_leave(void);
+
+/// Return whether any image in this process has marked the current OS thread as
+/// running inline from a Tokio executor thread.
+bool ray_ctx_is_on_tokio_executor(void);
+
+/// Replace the shared cross-dylib blocking-context depth for the current OS thread
+/// with `new_depth` and return the previous depth.
+uint32_t ray_ctx_blocking_depth_swap(uint32_t new_depth);
+
+/// Return the shared cross-dylib blocking-context depth for the current OS thread.
+uint32_t ray_ctx_blocking_depth_get(void);
+
+/// Return whether the current OS thread already has a thread-exit cleanup
+/// mechanism covering native `pthread_key_t` destructors (either the process-wide
+/// `pthread_key_t` cleanup key or a parent-owned thread scope token).
+bool ray_ctx_has_thread_cleanup_key(void);
+
+/// Bind the current OS thread's cross-dylib context lifetime to a parent-owned
+/// live `scope_token` and return this thread's process-wide, never-reused 64-bit
+/// thread UID (`0` if the shared hub is unavailable). While `scope_token` remains
+/// live, thread-exit destructors do not clear this thread's context maps
+/// prematurely; once the parent releases `scope_token` after `join()`, the parent
+/// reclaims the UID immediately via `ray_ctx_purge_thread_scope`.
+uint64_t ray_ctx_bind_thread_scope(uint64_t scope_token);
+
+/// Immediately purge all context entries for the never-reused thread UID `tid`
+/// if it is still bound to `scope_token` (called by the joining parent after
+/// releasing `scope_token`).
+void ray_ctx_purge_thread_scope(uint64_t tid, uint64_t scope_token);
+
+/// Finalize per-thread cross-dylib context cleanup for a detached OS thread:
+/// clears executor/blocking depth and scope entries immediately, and either
+/// erases held-actor / callback-token entries immediately or registers the
+/// never-reused thread UID in an inverted token index so live parent tokens
+/// remain visible to any later native destructors and are reclaimed in O(1)
+/// amortized time as soon as those parent tokens are released.
+void ray_ctx_clear_current_thread(void);
 
 // ─── Memory Management ────────────────────────────────────────
 //
@@ -1449,9 +1556,9 @@ void ray_register_member_function(const char *func_name, ray_member_callback_t c
 //    the duration of the call only; `*data` written by `ray_last_error_bytes`
 //    borrows the thread-local error buffer until the next error write or
 //    `ray_clear_error` on the same thread; and `actor_ptr` (`uint64_t`) is an
-//    opaque Rust `Box<Mutex<T>>` address serialized as a msgpack integer and
-//    forwarded back to `ray_member_callback_t`. None of these are freed by the
-//    receiver or C wrapper.
+//    opaque actor state handle serialized as a msgpack integer and forwarded
+//    back to `ray_member_callback_t` (specific to its factory and member
+//    callbacks). None of these are freed by the receiver or C wrapper.
 
 /// Free a ray_bytes_t returned by any ray_* function.
 void ray_free_bytes(ray_bytes_t *ptr);

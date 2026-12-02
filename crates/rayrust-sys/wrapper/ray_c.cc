@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -40,27 +41,136 @@
 #include <new>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <random>
 #include <string>
 #include <type_traits>
+#include <dlfcn.h>
+#include <link.h>
+#include <pthread.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-static thread_local std::string g_last_error;
-static thread_local int g_last_error_kind = RAY_ERROR_KIND_NONE;
+namespace {
+
+/// 每线程 FFI 错误槽（平凡 POD `.tbss` 存储：常规 `< 64 KiB` 错误零堆分配、零 `pthread_key_t`、
+/// 零析构器；超长 `>= 64 KiB` 载荷按需扩展至 `overflow_data` 避免截断二进制 Python 异常帧，
+/// 并在 `ray_clear_error()`、覆写为短错误或 `on_thread_exit` 末轮立即 `std::free` 释放）：
+/// - 由常驻 hub 创建者镜像内的单份槽跨主程序与全部 worker `.so` 共享；
+/// - 仅在 `GetFunctionManager` 缺失或版本不匹配导致共享 hub 未建立时，回退写入镜像本地的
+///   平凡 POD 4 KiB `.tbss` 槽。
+struct ThreadErrorSlot {
+    int kind;
+    size_t len;
+    char *overflow_data;
+    size_t overflow_cap;
+    char data[65536];
+};
+
+struct FallbackErrorSlot {
+    int kind;
+    size_t len;
+    char data[4096];
+};
+
+static thread_local FallbackErrorSlot g_fallback_error{RAY_ERROR_KIND_NONE, 0, {}};
+
+static ThreadErrorSlot *try_shared_error_slot(bool init_hub);
+static bool can_allocate_error_overflow();
+
+}  // namespace
 
 static constexpr const char *kRuntimeClosingMessage =
     "the Ray runtime is shutting down or has shut down: calls are refused until a new runtime is initialized";
 
+/// Store an error byte slice and its class without intermediate heap allocation for `< 64 KiB`
+/// payloads, and without truncation for oversized (`>= 64 KiB`) payloads.
+static void set_last_error_kind_bytes(const char *data, size_t len, int kind) {
+    if (ThreadErrorSlot *slot = try_shared_error_slot(true)) {
+        g_fallback_error.kind = RAY_ERROR_KIND_NONE;
+        g_fallback_error.len = 0;
+        if (len < sizeof(slot->data)) {
+            if (slot->overflow_data != nullptr) {
+                std::free(slot->overflow_data);
+                slot->overflow_data = nullptr;
+                slot->overflow_cap = 0;
+            }
+            slot->kind = kind;
+            slot->len = len;
+            if (len > 0 && data != nullptr) {
+                std::memcpy(slot->data, data, len);
+            }
+            slot->data[len] = '\0';
+            return;
+        }
+        // 超长错误（>= 64 KiB，如巨型带帧 Python 异常）：正常线程及前几轮析构绝不静默截断，
+        // 按需扩展溢出堆缓冲并注册 `on_thread_exit` 末轮释放；若已过 `on_thread_exit` 末轮或
+        // `cleanup_key` 不可用，则退回 64 KiB 零泄漏内联缓冲。
+        if (!can_allocate_error_overflow()) {
+            if (slot->overflow_data != nullptr) {
+                std::free(slot->overflow_data);
+                slot->overflow_data = nullptr;
+                slot->overflow_cap = 0;
+            }
+            const size_t n = sizeof(slot->data) - 1;
+            slot->kind = kind;
+            slot->len = n;
+            if (data != nullptr) {
+                std::memcpy(slot->data, data, n);
+            }
+            slot->data[n] = '\0';
+            return;
+        }
+        if (slot->overflow_cap < len) {
+            auto *grown = static_cast<char *>(std::realloc(slot->overflow_data, len + 1));
+            if (grown == nullptr) {
+                // OOM 时退回 64 KiB 内联缓冲，绝不把旧错误原样留给调用方。
+                if (slot->overflow_data != nullptr) {
+                    std::free(slot->overflow_data);
+                    slot->overflow_data = nullptr;
+                    slot->overflow_cap = 0;
+                }
+                const size_t n = sizeof(slot->data) - 1;
+                slot->kind = kind;
+                slot->len = n;
+                if (data != nullptr) {
+                    std::memcpy(slot->data, data, n);
+                }
+                slot->data[n] = '\0';
+                return;
+            }
+            slot->overflow_data = grown;
+            slot->overflow_cap = len;
+        }
+        slot->kind = kind;
+        slot->len = len;
+        if (data != nullptr) {
+            std::memcpy(slot->overflow_data, data, len);
+        }
+        slot->overflow_data[len] = '\0';
+        return;
+    }
+    const size_t n = std::min<size_t>(len, sizeof(g_fallback_error.data) - 1);
+    g_fallback_error.kind = kind;
+    g_fallback_error.len = n;
+    if (n > 0 && data != nullptr) {
+        std::memcpy(g_fallback_error.data, data, n);
+    }
+    g_fallback_error.data[n] = '\0';
+}
+
 /// Store an error byte string and its class.
 static void set_last_error_kind(const std::string &msg, int kind) {
-    g_last_error = msg;
-    g_last_error_kind = kind;
+    set_last_error_kind_bytes(msg.data(), msg.size(), kind);
 }
 
 /// Store a NUL-terminated error message and its class.
 static void set_last_error_kind(const char *msg, int kind) {
-    set_last_error_kind(std::string(msg ? msg : ""), kind);
+    if (msg == nullptr) {
+        set_last_error_kind_bytes("", 0, kind);
+    } else {
+        set_last_error_kind_bytes(msg, std::strlen(msg), kind);
+    }
 }
 
 /// Store an error message (called from catch blocks).
@@ -114,6 +224,13 @@ static void set_last_error_exception(const std::exception &e) {
 static std::unordered_map<std::string, ray_func_callback_t> &get_rust_functions() {
     static std::unordered_map<std::string, ray_func_callback_t> map;
     return map;
+}
+
+/// 仅记录实际成功安装进 `FunctionManager`（即 `map.emplace` 返回 `inserted == true`）的
+/// Rust 函数名，避免已被原生 C++ `RAY_REMOTE` 抢占的函数名被误认为 Rust 派发器。
+static std::unordered_set<std::string> &get_installed_rust_functions() {
+    static std::unordered_set<std::string> set;
+    return set;
 }
 
 /// `get_rust_functions()` 的互斥锁。
@@ -195,6 +312,19 @@ static void check_worker_abi_or_throw() {
     }
 }
 
+namespace {
+struct LocalTaskContext {
+    std::vector<ray_held_actor_entry_t> held_actors;
+    std::vector<uint64_t> cb_tokens;
+};
+}  // namespace
+
+static bool try_take_local_task_context(const msgpack::sbuffer &tail_buf, LocalTaskContext &out);
+static uint64_t append_local_task_context_envelope(const std::string &func_name,
+                                                   std::vector<ray::internal::TaskArg> &task_args);
+static void discard_local_task_context(uint64_t ctx_id);
+static void record_registered_rust_function(const std::string &func_name);
+
 static msgpack::sbuffer invoke_rust_function(const std::string &func_name,
                                               const ray::internal::ArgsBufferList &args_buffer) {
     check_worker_abi_or_throw();
@@ -209,10 +339,56 @@ static msgpack::sbuffer invoke_rust_function(const std::string &func_name,
         callback = it->second;
     }
 
-    // Build ray_bytes_t array from ArgsBufferList
+    // 本地模式下若提交线程持有活跃 actor 锁或回调令牌，尾部会附带一个 25 字节运行期随机
+    // 魔数信封（首字节 0xc1 为 msgpack 永久禁用字节）；精确匹配取出后剥离，在当前 Ray
+    // 线程池线程上合并恢复祖先锁与回调令牌并在退出时还原。
+    LocalTaskContext inherited_ctx;
+    size_t user_arg_count = args_buffer.size();
+    bool has_inherited = false;
+    if (!args_buffer.empty() && try_take_local_task_context(args_buffer.back(), inherited_ctx)) {
+        user_arg_count -= 1;
+        has_inherited = true;
+    }
+
+    struct ScopedRestoredContext {
+        bool active{false};
+        ray_bytes_t prev_held{nullptr, 0};
+        ray_bytes_t prev_cb{nullptr, 0};
+
+        ScopedRestoredContext(bool enable, const LocalTaskContext &ctx) : active(enable) {
+            if (!active) return;
+            prev_held = ray_ctx_held_actor_swap(
+                ctx.held_actors.empty() ? nullptr : ctx.held_actors.data(),
+                ctx.held_actors.size(),
+                true);
+            prev_cb = ray_ctx_cb_tokens_swap(
+                ctx.cb_tokens.empty() ? nullptr : ctx.cb_tokens.data(),
+                ctx.cb_tokens.size(),
+                true);
+        }
+
+        ~ScopedRestoredContext() {
+            if (!active) return;
+            const auto *held_ptr =
+                reinterpret_cast<const ray_held_actor_entry_t *>(prev_held.data);
+            const size_t held_cnt = prev_held.len / sizeof(ray_held_actor_entry_t);
+            ray_bytes_t drop_h = ray_ctx_held_actor_swap(held_ptr, held_cnt, false);
+            ray_free_bytes(&drop_h);
+            ray_free_bytes(&prev_held);
+
+            const auto *cb_ptr = reinterpret_cast<const uint64_t *>(prev_cb.data);
+            const size_t cb_cnt = prev_cb.len / sizeof(uint64_t);
+            ray_bytes_t drop_c = ray_ctx_cb_tokens_swap(cb_ptr, cb_cnt, false);
+            ray_free_bytes(&drop_c);
+            ray_free_bytes(&prev_cb);
+        }
+    } ctx_guard(has_inherited, inherited_ctx);
+
+    // Build ray_bytes_t array from ArgsBufferList (excluding internal envelope if present)
     std::vector<ray_bytes_t> args_arr;
-    args_arr.reserve(args_buffer.size());
-    for (const auto &buf : args_buffer) {
+    args_arr.reserve(user_arg_count);
+    for (size_t i = 0; i < user_arg_count; ++i) {
+        const auto &buf = args_buffer[i];
         args_arr.push_back(ray_bytes_t{buf.data(), buf.size()});
     }
 
@@ -226,8 +402,78 @@ static std::mutex &function_manager_mutex() {
     return mutex;
 }
 
+static constexpr const char *kActorStateIdCounterKey =
+    "\x01__rayrust_internal_state_id_counter__";
+
+static bool is_reserved_internal_function_name(const char *func_name) {
+    return func_name != nullptr && std::strcmp(func_name, kActorStateIdCounterKey) == 0;
+}
+
+/// 使用预先缓存的 `AbstractRayRuntime::GetInstance` 函数指针检查进程内任意镜像是否已初始化
+/// Ray 运行时；绝不在调用点重新触发 `dlsym`。
+static bool is_runtime_initialized_with(
+    rayrust_abi::AbstractRayRuntimeGetInstanceFn get_inst) {
+    if (ray::IsInitialized()) {
+        return true;
+    }
+    return get_inst != nullptr && get_inst() != nullptr;
+}
+
+/// 通过 glibc `dl_iterate_phdr` 获取全进程唯一的动态加载器递归锁，在跨镜像尚未解析共享
+/// `ProcessContextHub` 时也能将 `FunctionManager` 的引导查找与注册写入严格串行化。
+/// 回调内绝不再触发 `dlopen` / `dlsym` 或等待 `local_tasks().mutex`。
+template <typename Fn>
+static void with_process_loader_lock(Fn &&fn) {
+    struct Ctx {
+        Fn *fn;
+        bool ran;
+    };
+    Ctx ctx{&fn, false};
+    dl_iterate_phdr(
+        [](struct dl_phdr_info *, size_t, void *data) -> int {
+            auto *c = static_cast<Ctx *>(data);
+            c->ran = true;
+            (*c->fn)();
+            return 1;
+        },
+        &ctx);
+    if (!ctx.ran) {
+        fn();
+    }
+}
+
+namespace {
+struct RegistrationTicket {
+    bool entered = false;
+    RegistrationTicket();
+    ~RegistrationTicket();
+    RegistrationTicket(const RegistrationTicket &) = delete;
+    RegistrationTicket &operator=(const RegistrationTicket &) = delete;
+};
+static std::mutex &shared_function_manager_mutex();
+static bool try_ensure_context_hub_ready();
+static bool ensure_current_image_pinned_resident();
+static bool pin_address_image_resident(const void *addr);
+}  // namespace
+
 void ray_register_function(const char *func_name, ray_func_callback_t callback) {
     try {
+        // 最优先核验已加载的 `libray_api.so` 版本：若版本不匹配，即使同时伴随非法参数或缺失
+        // `GetFunctionManager` 也必须优先记录版本不匹配错误，且严禁按构建期布局触碰可能不兼容的
+        // `FunctionManager`；同时向 stderr 打印一次诊断（供不调 `ray_init()` 的集群 worker 可见）。
+        std::string ver_err;
+        if (!rayrust_abi::verify_loaded_sdk_version(ver_err)) {
+            rayrust_abi::record_registration_error(ver_err);
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                std::fprintf(
+                    stderr,
+                    "[rayrust] error: %s; refusing to register callbacks into an "
+                    "ABI-incompatible FunctionManager\n",
+                    ver_err.c_str());
+            }
+            return;
+        }
         // 登记阶段就把空名字与空回调送到延迟的登记错误通道（`ray_init` 经由
         // `get_registration_error` 读出来）：空回调卡进函数表后，第一个用这个名字提交的
         // 任务会在 worker 线程上调用空函数指针，出错位置离登记处很远。
@@ -237,32 +483,92 @@ void ray_register_function(const char *func_name, ray_func_callback_t callback) 
                 "registered");
             return;
         }
+        if (is_reserved_internal_function_name(func_name)) {
+            rayrust_abi::record_registration_error(
+                "ray_register_function: reserved internal function name; nothing was registered");
+            return;
+        }
         if (!callback) {
             rayrust_abi::record_registration_error(
                 std::string("ray_register_function: callback is null for \"") + func_name +
                 "\"; nothing was registered");
             return;
         }
-        std::string name(func_name);
-        {
-            std::lock_guard<std::mutex> lock(rust_functions_mutex());
-            get_rust_functions()[name] = callback;
-        }
 
+        // 符号解析在持有任何包装层锁之前完成，防止 `RegistrationTicket` 临界区内调用 `dlsym`。
         std::string sym_err;
         auto get_fm = rayrust_abi::resolve_get_function_manager(sym_err);
         if (get_fm == nullptr) {
             rayrust_abi::record_registration_error(sym_err);
             return;
         }
-        std::lock_guard<std::mutex> fm_lock(function_manager_mutex());
-        auto &fm = get_fm();
-        auto [map_ref, _] = fm.GetRemoteFunctions();
-        auto &map = const_cast<ray::internal::RemoteFunctionMap_t &>(map_ref);
+        std::string ignored_err;
+        auto get_inst = rayrust_abi::resolve_abstract_runtime_get_instance(ignored_err);
+        if (!try_ensure_context_hub_ready()) {
+            rayrust_abi::record_registration_error(
+                std::string("ray_register_function: cannot register \"") + func_name +
+                "\" because the process-wide ProcessContextHub is unavailable "
+                "(Ray runtime is already initialized or the owning library could not be pinned "
+                "resident)");
+            return;
+        }
+        // 即将向进程级 `FunctionManager` 写入指向本镜像代码段的闭包及用户传入的 `callback`：
+        // 必须同时确保本包装镜像与 `callback` 所属镜像均常驻不可卸载，避免外部 `dlclose()`
+        // 卸载次级 `.so` 后导致派发或进程退出析构跳转到已卸载代码页。
+        if (!ensure_current_image_pinned_resident() ||
+            !pin_address_image_resident(reinterpret_cast<const void *>(callback))) {
+            rayrust_abi::record_registration_error(
+                std::string("ray_register_function: cannot register \"") + func_name +
+                "\" because the registering or callback library could not be pinned resident");
+            return;
+        }
 
-        map.emplace(name, [name](const ray::internal::ArgsBufferList &args) -> msgpack::sbuffer {
-            return invoke_rust_function(name, args);
+        std::string name(func_name);
+        bool rejected = false;
+        // 与跨镜像 `dlopen()` 引导查找统一受进程级 loader lock 保护，锁序固定为
+        // `loader lock -> gate.mutex -> hub->function_manager_mutex -> hub->mutex`，
+        // 并在释放 `RegistrationTicket` 之前同步登记 `registered_rust_functions`，
+        // 确保 `ray_init()` 启动后本地任务上下文信封立即对该函数可见。
+        with_process_loader_lock([&]() {
+            RegistrationTicket ticket;
+            if (!ticket.entered || is_runtime_initialized_with(get_inst)) {
+                rejected = true;
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(rust_functions_mutex());
+                get_rust_functions()[name] = callback;
+            }
+            bool installed = false;
+            {
+                std::lock_guard<std::mutex> fm_lock(shared_function_manager_mutex());
+                auto &fm = get_fm();
+                auto [map_ref, _] = fm.GetRemoteFunctions();
+                auto &map = const_cast<ray::internal::RemoteFunctionMap_t &>(map_ref);
+
+                auto [it, inserted] = map.emplace(
+                    name, [name](const ray::internal::ArgsBufferList &args) -> msgpack::sbuffer {
+                        return invoke_rust_function(name, args);
+                    });
+                (void)it;
+                installed = inserted;
+            }
+            if (installed) {
+                {
+                    std::lock_guard<std::mutex> lock(rust_functions_mutex());
+                    get_installed_rust_functions().insert(name);
+                }
+                record_registered_rust_function(name);
+            }
         });
+
+        if (rejected) {
+            rayrust_abi::record_registration_error(
+                std::string("ray_register_function: cannot register \"") + func_name +
+                "\" after Ray runtime is already initialized; load worker libraries before "
+                "calling Ray::connect / Ray::local");
+            return;
+        }
     } catch (const std::exception &e) {
         rayrust_abi::record_registration_error(
             std::string("ray_register_function threw: ") + e.what());
@@ -325,6 +631,19 @@ static msgpack::sbuffer invoke_rust_member_function(
 
 void ray_register_member_function(const char *func_name, ray_member_callback_t callback) {
     try {
+        std::string ver_err;
+        if (!rayrust_abi::verify_loaded_sdk_version(ver_err)) {
+            rayrust_abi::record_registration_error(ver_err);
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                std::fprintf(
+                    stderr,
+                    "[rayrust] error: %s; refusing to register actor methods into an "
+                    "ABI-incompatible FunctionManager\n",
+                    ver_err.c_str());
+            }
+            return;
+        }
         if (!func_name || func_name[0] == '\0') {
             rayrust_abi::record_registration_error(
                 "ray_register_member_function: func_name is null or empty; nothing was "
@@ -337,39 +656,78 @@ void ray_register_member_function(const char *func_name, ray_member_callback_t c
                 func_name + "\"; nothing was registered");
             return;
         }
-        std::string name(func_name);
-        {
-            std::lock_guard<std::mutex> lock(rust_member_functions_mutex());
-            get_rust_member_functions()[name] = callback;
-        }
-
         std::string sym_err;
         auto get_fm = rayrust_abi::resolve_get_function_manager(sym_err);
         if (get_fm == nullptr) {
             rayrust_abi::record_registration_error(sym_err);
             return;
         }
-        std::lock_guard<std::mutex> fm_lock(function_manager_mutex());
-        auto &fm = get_fm();
-        auto [_, mem_map_ref] = fm.GetRemoteFunctions();
-        auto &mem_map = const_cast<ray::internal::RemoteMemberFunctionMap_t &>(mem_map_ref);
+        std::string ignored_err;
+        auto get_inst = rayrust_abi::resolve_abstract_runtime_get_instance(ignored_err);
+        if (!try_ensure_context_hub_ready()) {
+            rayrust_abi::record_registration_error(
+                std::string("ray_register_member_function: cannot register \"") + func_name +
+                "\" because the process-wide ProcessContextHub is unavailable "
+                "(Ray runtime is already initialized or the owning library could not be pinned "
+                "resident)");
+            return;
+        }
+        if (!ensure_current_image_pinned_resident() ||
+            !pin_address_image_resident(reinterpret_cast<const void *>(callback))) {
+            rayrust_abi::record_registration_error(
+                std::string("ray_register_member_function: cannot register \"") + func_name +
+                "\" because the registering or callback library could not be pinned resident");
+            return;
+        }
 
-        auto [it, inserted] = mem_map.emplace(
-            name,
-            [name](msgpack::sbuffer *actor_ptr,
-                   const ray::internal::ArgsBufferList &args) -> msgpack::sbuffer {
-                return invoke_rust_member_function(name, actor_ptr, args);
-            });
+        std::string name(func_name);
+        bool rejected = false;
+        bool verify_failed = false;
+        bool was_inserted = false;
+        size_t map_size = 0;
+        with_process_loader_lock([&]() {
+            RegistrationTicket ticket;
+            if (!ticket.entered || is_runtime_initialized_with(get_inst)) {
+                rejected = true;
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(rust_member_functions_mutex());
+                get_rust_member_functions()[name] = callback;
+            }
+            std::lock_guard<std::mutex> fm_lock(shared_function_manager_mutex());
+            auto &fm = get_fm();
+            auto [_, mem_map_ref] = fm.GetRemoteFunctions();
+            auto &mem_map = const_cast<ray::internal::RemoteMemberFunctionMap_t &>(mem_map_ref);
+
+            auto [it, inserted] = mem_map.emplace(
+                name,
+                [name](msgpack::sbuffer *actor_ptr,
+                       const ray::internal::ArgsBufferList &args) -> msgpack::sbuffer {
+                    return invoke_rust_member_function(name, actor_ptr, args);
+                });
+            (void)it;
+            was_inserted = inserted;
+            map_size = mem_map.size();
+            verify_failed = (fm.GetMemberFunction(name) == nullptr);
+        });
+
+        if (rejected) {
+            rayrust_abi::record_registration_error(
+                std::string("ray_register_member_function: cannot register \"") + func_name +
+                "\" after Ray runtime is already initialized; load worker libraries before "
+                "calling Ray::connect / Ray::local");
+            return;
+        }
 
         // Verify registration
-        auto *verify = fm.GetMemberFunction(name);
-        if (!verify) {
+        if (verify_failed) {
             std::fprintf(
                 stderr,
                 "[rayrust] register_member_fn: GetMemberFunction('%s') returned null (%s, map_size=%zu)\n",
                 name.c_str(),
-                inserted ? "inserted" : "existing",
-                mem_map.size());
+                was_inserted ? "inserted" : "existing",
+                map_size);
         }
     } catch (const std::exception &e) {
         rayrust_abi::record_registration_error(
@@ -378,6 +736,1209 @@ void ray_register_member_function(const char *func_name, ray_member_callback_t c
         rayrust_abi::record_registration_error(
             "ray_register_member_function threw an unknown C++ exception");
     }
+}
+
+// ─── Process-wide Shared Actor State ID Counter & Context Hub ─
+//
+// 主程序与在 `Ray::connect` / `Ray::local` 之前通过 `dlopen` 加载的 Rust worker `.so`
+// 各自静态链接了一份 `libray_c.a` 和 `rayrust`，但共享进程内唯一的 `libray_api.so` 与其中的
+// `FunctionManager` 单例。库加载阶段（`__attribute__((constructor))`）在 `FunctionManager` 上用
+// 不可打印控制前缀保留键（全 5 个注册/提交入口均显式拒绝）登记唯一闭包，同时托管全进程共享的
+// `actor_state_id` 计数器与唯一的 `ProcessContextHub`：
+// 无论哪个镜像率先发起本地提交，所有镜像在第一次分配令牌、设置执行器标记、登记本地任务或
+// 读取上下文之前都必然解析到同一个 `ProcessContextHub *`，绝无双 hub 分裂窗口。
+
+namespace {
+
+struct HeldEntryHash {
+    size_t operator()(const std::pair<uint64_t, uint64_t> &p) const noexcept {
+        return std::hash<uint64_t>{}(p.first) ^
+               (std::hash<uint64_t>{}(p.second) * 0x9e3779b97f4a7c15ULL);
+    }
+};
+
+/// 本地模式提交过的任务结果 id 与在途本地同步 actor 计数，跨主程序与全部 worker `.so` 共享。
+/// 线程池在 `~LocalModeTaskSubmitter` 里 join，而 `object_store_` 先于 `task_submitter_` 析构
+/// （cpp/src/ray/runtime/abstract_ray_runtime.h:122-124），在途任务会往已释放的 store 写结果。
+/// `ray_shutdown` 因此必须把主程序及所有 worker `.so` 提交的本地任务全部排空，再清空上下文并关闭运行时。
+struct LocalTaskBookkeeping {
+    /// 递归锁：保护本地任务登记集合、`in_flight_actors` 计数与关闭状态切换。
+    std::recursive_mutex mutex;
+    /// 在途本地同步 actor 调用归零时唤醒 `ray_shutdown`。
+    std::condition_variable_any actors_drained;
+    std::vector<std::string> ids;
+    /// 当前正在锁外同步执行的本地模式 `CreateActor` / `CallActor` 数量。
+    size_t in_flight_actors = 0;
+    /// 关闭已经开始，从取快照一直到 `ray::Shutdown()` 返回：拒绝新的本地任务提交、
+    /// 本地 actor 创建与调用、排空期间的 `ray_init` 及并发的 `ray_shutdown`。
+    bool shutting_down = false;
+};
+
+/// 进程级注册闸门：在 `ray_init()` 调用 `ray::Init()` 之前冻结并排空在途的
+/// `ray_register_*` 写入，且绝不在持锁或等待期间执行 `dlsym` / `ray::Init()`，
+/// 彻底避免并发 `dlopen()` loader lock 死锁与无锁读取非原子 SDK 状态的数据竞争。
+struct RegistrationGate {
+    std::mutex mutex;
+    std::condition_variable drained;
+    size_t in_flight = 0;
+    bool frozen = false;
+};
+
+/// 进程级运行时关闭闸门状态，跨主程序与全部 worker `.so` 共享。
+struct RuntimeGate {
+    std::mutex mutex;
+    std::condition_variable drained;
+    int in_flight = 0;
+    std::atomic<bool> closing{false};
+};
+
+struct ProcessContextHub {
+    std::atomic<uint64_t> next_token_id{1};
+    std::atomic<uint64_t> next_task_ctx_id{1};
+    /// 全进程单调递增、永不复用的 64 位线程身份计数器（由常驻 hub 创建者镜像内的单份
+    /// 平凡 POD `.tbss` `thread_local uint64_t` 缓存，主程序与全部 worker `.so` 通过
+    /// `get_or_alloc_thread_uid` 函数指针读到同一 ID：不消耗 `pthread_key_t`、不会被 glibc
+    /// `nptl_deallocate_tsd.c` 在任何析构轮次清零、且新线程即使复用 `pthread_t` 也必从 0 开始）。
+    std::atomic<uint64_t> next_thread_uid{1};
+    uint64_t (*get_or_alloc_thread_uid)(ProcessContextHub *hub, bool allocate){nullptr};
+    ThreadErrorSlot *(*get_thread_error_slot)(){nullptr};
+    bool (*thread_in_error_teardown)(bool mark){nullptr};
+    bool (*thread_in_final_tsd_pass)(bool mark){nullptr};
+    /// 当前运行时模式（0 = 未初始化/已关闭，1 = local mode，2 = cluster mode），
+    /// 供 `ray_is_local_mode()` 无锁原子读取，绝不触碰非原子 SDK `shared_ptr`。
+    std::atomic<int> runtime_mode{0};
+    uint8_t envelope_magic[16]{};
+    std::mutex mutex;
+    std::mutex function_manager_mutex;
+    std::unordered_set<uint64_t> live_tokens;
+    std::unordered_map<uint64_t, std::vector<ray_held_actor_entry_t>> thread_held_actors;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> thread_cb_tokens;
+    std::unordered_map<uint64_t, uint32_t> thread_executor_depth;
+    std::unordered_map<uint64_t, uint32_t> thread_blocking_depth;
+    /// 父线程作用域令牌表：由 `invoke_callback` 的父线程在 `join()` 外栈上持有 `scope_token`，
+    /// 保证辅助线程上的全部 Rust/C++/原生 pthread 析构器（含最后一轮高编号析构器）期间上下文
+    /// 完整保留，`join()` 返回后父线程释放令牌并回收该永不复用的 64 位 `uid`，绝不干扰复用
+    /// `pthread_t` 的新线程。
+    std::unordered_map<uint64_t, uint64_t> thread_scope_tokens;
+    /// 已退出分离线程（及末轮析构期间追加令牌的线程）的倒排索引：`live_parent_token ->
+    /// 引用该令牌的待回收 uid 列表`，以及每个待回收 `uid` 仍挂载的去重父令牌集合。
+    /// `ray_ctx_release_token` 释放父令牌时按 O(k) 立刻摘除并在集合为空时删除该 `uid`，
+    /// 摊还 O(1)、支持幂等追加、无二次方扫描且绝不滞留到关闭阶段。
+    std::unordered_map<uint64_t, std::vector<uint64_t>> token_to_reapable_uids;
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> reapable_uid_deps;
+    std::unordered_map<uint64_t, LocalTaskContext> local_task_contexts;
+    std::unordered_set<std::string> registered_rust_functions;
+    LocalTaskBookkeeping local_tasks;
+    RegistrationGate registration_gate;
+    RuntimeGate runtime_gate;
+    pthread_key_t cleanup_key{};
+    bool cleanup_key_valid{false};
+
+    ProcessContextHub() {
+        get_or_alloc_thread_uid = &ProcessContextHub::get_or_alloc_thread_uid_impl;
+        get_thread_error_slot = &ProcessContextHub::get_thread_error_slot_impl;
+        thread_in_error_teardown = &ProcessContextHub::thread_in_error_teardown_impl;
+        thread_in_final_tsd_pass = &ProcessContextHub::thread_in_final_tsd_pass_impl;
+        // 生成当前进程唯一的 16 字节随机信封魔数，避免与任何外部输入碰撞。
+        std::random_device rd;
+        for (size_t i = 0; i < sizeof(envelope_magic); i += 4) {
+            uint32_t v = rd();
+            std::memcpy(envelope_magic + i, &v, 4);
+        }
+        if (pthread_key_create(&cleanup_key, &ProcessContextHub::on_thread_exit) == 0) {
+            cleanup_key_valid = true;
+        }
+    }
+
+    ~ProcessContextHub() {
+        // 仅在发布到 `FunctionManager` 前抛出异常或并发落败导致未发布时由 `unique_ptr`
+        // 析构回收 `cleanup_key`；已发布的进程唯一 hub 经空 deleter 伴随进程存活。
+        if (cleanup_key_valid) {
+            pthread_key_delete(cleanup_key);
+        }
+    }
+
+    static uint64_t get_or_alloc_thread_uid_impl(ProcessContextHub *hub, bool allocate) {
+        // 平凡 POD `.tbss` 变量（零析构器、零 pthread key）：glibc `nptl_deallocate_tsd.c`
+        // 在全部 pthread 析构轮次期间绝不触碰 ELF TLS，新创建线程则必然以 0 起步。
+        static thread_local uint64_t t_uid = 0;
+        if (t_uid == 0 && allocate) {
+            t_uid = hub->next_thread_uid.fetch_add(1, std::memory_order_relaxed);
+        }
+        return t_uid;
+    }
+
+    static ThreadErrorSlot *get_thread_error_slot_impl() {
+        static thread_local ThreadErrorSlot t_error{RAY_ERROR_KIND_NONE, 0, nullptr, 0, {}};
+        return &t_error;
+    }
+
+    static bool thread_in_error_teardown_impl(bool mark) {
+        static thread_local bool t_in_error_teardown = false;
+        if (mark) {
+            t_in_error_teardown = true;
+        }
+        return t_in_error_teardown;
+    }
+
+    static bool thread_in_final_tsd_pass_impl(bool mark) {
+        static thread_local bool t_in_final_tsd_pass = false;
+        if (mark) {
+            t_in_final_tsd_pass = true;
+        }
+        return t_in_final_tsd_pass;
+    }
+
+    uint64_t thread_uid(bool allocate) {
+        return get_or_alloc_thread_uid(this, allocate);
+    }
+
+    static void prune_held_entries_locked(const std::unordered_set<uint64_t> &live,
+                                          std::vector<ray_held_actor_entry_t> &vec) {
+        vec.erase(
+            std::remove_if(vec.begin(), vec.end(),
+                           [&](const ray_held_actor_entry_t &e) {
+                               return live.find(e.token_id) == live.end();
+                           }),
+            vec.end());
+    }
+
+    static void prune_cb_entries_locked(const std::unordered_set<uint64_t> &live,
+                                        std::vector<uint64_t> &vec) {
+        vec.erase(
+            std::remove_if(vec.begin(), vec.end(),
+                           [&](uint64_t tok) { return live.find(tok) == live.end(); }),
+            vec.end());
+    }
+
+    bool has_live_scope_locked(uint64_t tid) const {
+        auto it = thread_scope_tokens.find(tid);
+        return it != thread_scope_tokens.end() &&
+               live_tokens.find(it->second) != live_tokens.end();
+    }
+
+    void index_reapable_token_locked(uint64_t tid, uint64_t tok) {
+        // 受父线程作用域监管的辅助线程（`invoke_callback`）由父线程在 `join()` 返回后经
+        // `ray_ctx_purge_thread_scope` 直接回收，绝不向长命父令牌的倒排向量累积历史辅助线程 UID。
+        if (has_live_scope_locked(tid)) {
+            return;
+        }
+        if (live_tokens.find(tok) == live_tokens.end()) {
+            return;
+        }
+        auto &deps = reapable_uid_deps[tid];
+        if (deps.insert(tok).second) {
+            token_to_reapable_uids[tok].push_back(tid);
+        }
+    }
+
+    void reap_token_locked(uint64_t token_id) {
+        auto it = token_to_reapable_uids.find(token_id);
+        if (it == token_to_reapable_uids.end()) {
+            return;
+        }
+        std::vector<uint64_t> uids = std::move(it->second);
+        token_to_reapable_uids.erase(it);
+        for (uint64_t uid : uids) {
+            auto dep_it = reapable_uid_deps.find(uid);
+            if (dep_it == reapable_uid_deps.end()) {
+                continue;
+            }
+            dep_it->second.erase(token_id);
+            if (dep_it->second.empty()) {
+                reapable_uid_deps.erase(dep_it);
+                // 若存在存活的父作用域令牌（`invoke_callback` 仍在 `join()` 等待辅助线程），
+                // 绝不擦除辅助线程的上下文或执行器标记；仅对无存活作用域的线程按失效令牌
+                // 裁剪 `thread_held_actors` 与 `thread_cb_tokens`，绝不误删存活线程的执行器深度。
+                auto scope_it = thread_scope_tokens.find(uid);
+                if (scope_it != thread_scope_tokens.end() &&
+                    live_tokens.find(scope_it->second) != live_tokens.end()) {
+                    continue;
+                }
+                auto hit = thread_held_actors.find(uid);
+                if (hit != thread_held_actors.end()) {
+                    prune_held_entries_locked(live_tokens, hit->second);
+                    if (hit->second.empty()) {
+                        thread_held_actors.erase(hit);
+                    }
+                }
+                auto cit = thread_cb_tokens.find(uid);
+                if (cit != thread_cb_tokens.end()) {
+                    prune_cb_entries_locked(live_tokens, cit->second);
+                    if (cit->second.empty()) {
+                        thread_cb_tokens.erase(cit);
+                    }
+                }
+            }
+        }
+    }
+
+    void finish_detached_thread_cleanup_locked(uint64_t tid) {
+        thread_scope_tokens.erase(tid);
+        thread_executor_depth.erase(tid);
+        thread_blocking_depth.erase(tid);
+        // 收集当前线程仍存活的父令牌集合；无存活令牌则立即删除，有存活令牌则按 O(k)
+        // 幂等登记到倒排索引，在最后一个父令牌经 `ray_ctx_release_token` 释放时立即 O(1) 回收。
+        auto hit = thread_held_actors.find(tid);
+        if (hit != thread_held_actors.end()) {
+            prune_held_entries_locked(live_tokens, hit->second);
+            if (hit->second.empty()) {
+                thread_held_actors.erase(hit);
+            } else {
+                for (const auto &e : hit->second) {
+                    index_reapable_token_locked(tid, e.token_id);
+                }
+            }
+        }
+        auto cit = thread_cb_tokens.find(tid);
+        if (cit != thread_cb_tokens.end()) {
+            prune_cb_entries_locked(live_tokens, cit->second);
+            if (cit->second.empty()) {
+                thread_cb_tokens.erase(cit);
+            } else {
+                for (uint64_t tok : cit->second) {
+                    index_reapable_token_locked(tid, tok);
+                }
+            }
+        }
+    }
+
+    void purge_if_scope_expired_locked(uint64_t tid) {
+        auto it = thread_scope_tokens.find(tid);
+        if (it != thread_scope_tokens.end() &&
+            live_tokens.find(it->second) == live_tokens.end()) {
+            thread_scope_tokens.erase(it);
+            thread_held_actors.erase(tid);
+            thread_cb_tokens.erase(tid);
+            thread_executor_depth.erase(tid);
+            thread_blocking_depth.erase(tid);
+        }
+    }
+
+    static void on_thread_exit(void *arg) {
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(arg);
+        const uintptr_t pass = raw & uintptr_t(7);
+        auto *hub = reinterpret_cast<ProcessContextHub *>(raw & ~uintptr_t(7));
+        if (!hub) return;
+        // 任一轮 `on_thread_exit`（即便 `cleanup_key` 是在第 2/3 轮原生析构器里晚注册而无法
+        // 走到 `kMaxPass`，或本线程存在存活父作用域）都立即置位错误拆卸标志并释放当前线程的
+        // `overflow_data`：跨不同 pthread key 析构器之间不存在错误延续语义，确保绝不泄漏。
+        (void)hub->thread_in_error_teardown(true);
+        if (hub->get_thread_error_slot != nullptr) {
+            ThreadErrorSlot *err_slot = hub->get_thread_error_slot();
+            if (err_slot->overflow_data != nullptr) {
+                std::free(err_slot->overflow_data);
+                err_slot->overflow_data = nullptr;
+                err_slot->overflow_cap = 0;
+                err_slot->len = 0;
+                err_slot->kind = RAY_ERROR_KIND_NONE;
+            }
+        }
+        // 多轮延迟清理：在 glibc `PTHREAD_DESTRUCTOR_ITERATIONS`（通常为 4 轮）前几轮仅
+        // 重设递增的轮次标记，让包括可重武装的高编号用户 `pthread_key_t` 析构器在内的全部
+        // 原生析构器都在执行器标记、弱锁与回调令牌有效期间运行完毕，到最后一轮再清理。
+#ifdef PTHREAD_DESTRUCTOR_ITERATIONS
+        constexpr uintptr_t kMaxPass =
+            (PTHREAD_DESTRUCTOR_ITERATIONS > 1 && PTHREAD_DESTRUCTOR_ITERATIONS <= 8)
+                ? static_cast<uintptr_t>(PTHREAD_DESTRUCTOR_ITERATIONS - 1)
+                : uintptr_t(3);
+#else
+        constexpr uintptr_t kMaxPass = uintptr_t(3);
+#endif
+        if (pass < kMaxPass && hub->cleanup_key_valid) {
+            if (pthread_setspecific(
+                    hub->cleanup_key,
+                    reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(hub) | (pass + 1))) ==
+                0) {
+                return;
+            }
+        }
+        const uint64_t tid = hub->thread_uid(false);
+        if (tid == 0) {
+            (void)hub->thread_in_final_tsd_pass(true);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(hub->mutex);
+        auto scope_it = hub->thread_scope_tokens.find(tid);
+        if (scope_it != hub->thread_scope_tokens.end() &&
+            hub->live_tokens.find(scope_it->second) != hub->live_tokens.end()) {
+            // 父线程仍在 `join()` 等待本辅助线程完全退出（最后一轮中仍可能有更高编号用户
+            // pthread 析构器运行）；保留表项且不把该作用域线程标入分离末轮回收路径，
+            // 直到父线程 `join()` 返回后立即通过 `ray_ctx_release_token` +
+            // `ray_ctx_purge_thread_scope` 回收（该 `uid` 永不复用）。
+            return;
+        }
+        // 标记已进入 glibc 末轮析构（仅针对非存活作用域线程）。
+        (void)hub->thread_in_final_tsd_pass(true);
+        hub->finish_detached_thread_cleanup_locked(tid);
+    }
+
+    bool ensure_thread_cleanup_registered() {
+        if (!cleanup_key_valid) {
+            return false;
+        }
+        if (pthread_getspecific(cleanup_key) != nullptr) {
+            return true;
+        }
+        return pthread_setspecific(cleanup_key, this) == 0;
+    }
+};
+static_assert(alignof(ProcessContextHub) >= 8,
+              "ProcessContextHub pointer low 3 bits must be free for multi-pass pthread cleanup");
+
+static std::atomic<ray::internal::RemoteFunction *> g_shared_actor_state_id_fn{nullptr};
+static std::atomic<ProcessContextHub *> g_bound_context_hub{nullptr};
+
+static constexpr const char kSharedHubQueryTag[4] = {'\x01', 'h', 'u', 'b'};
+
+static void merge_installed_rust_functions_into(ProcessContextHub *hub) {
+    if (!hub) return;
+    std::vector<std::string> local_names;
+    {
+        std::lock_guard<std::mutex> lock(rust_functions_mutex());
+        const auto &installed = get_installed_rust_functions();
+        local_names.reserve(installed.size());
+        for (const auto &name : installed) {
+            local_names.push_back(name);
+        }
+    }
+    if (!local_names.empty()) {
+        std::lock_guard<std::mutex> lock(hub->mutex);
+        for (const auto &name : local_names) {
+            hub->registered_rust_functions.insert(name);
+        }
+    }
+}
+
+static ProcessContextHub *query_shared_hub_from_fn(ray::internal::RemoteFunction *fn) {
+    if (!fn) return nullptr;
+    ray::internal::ArgsBufferList query_args;
+    msgpack::sbuffer tag(sizeof(kSharedHubQueryTag));
+    tag.write(kSharedHubQueryTag, sizeof(kSharedHubQueryTag));
+    query_args.push_back(std::move(tag));
+    msgpack::sbuffer resp = (*fn)(query_args);
+    uint64_t raw = ray::internal::Serializer::Deserialize<uint64_t>(resp.data(), resp.size());
+    return reinterpret_cast<ProcessContextHub *>(static_cast<uintptr_t>(raw));
+}
+
+/// 确认给定代码地址 `addr` 所在的镜像在进程生命周期内常驻不可卸载：
+/// - 通过 `dl_iterate_phdr` 检查 `addr` 是否落在主可执行文件（`dlpi_name` 为空）的
+///   任意 `PT_LOAD` 段区间 `[dlpi_addr + p_vaddr, dlpi_addr + p_vaddr + p_memsz)` 内
+///   （兼容 PIE 与非 PIE 可执行文件）；主可执行文件不可被 `dlclose()` 卸载，直接返回 `true`；
+/// - 否则通过 `dladdr` + `dlopen(path, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE)` 钉驻该共享库，
+///   仅在成功返回非空句柄时返回 `true`。
+/// 若返回 `false`，调用方必须拒绝安装 hub、闭包或外部回调指针，避免后续 `dlclose()` 卸载代码页。
+/// 必须在 `with_process_loader_lock` 之外调用，避免 `dl_iterate_phdr` 与 `dlopen` 锁序冲突。
+static bool pin_address_image_resident(const void *addr) {
+    if (addr == nullptr) {
+        return false;
+    }
+    const uintptr_t target_addr = reinterpret_cast<uintptr_t>(addr);
+    struct MainExeCheck {
+        uintptr_t target_addr;
+        bool is_main_exe;
+    };
+    MainExeCheck check{target_addr, false};
+    dl_iterate_phdr(
+        [](struct dl_phdr_info *phdr, size_t, void *data) -> int {
+            auto *c = static_cast<MainExeCheck *>(data);
+            if (phdr->dlpi_name == nullptr || phdr->dlpi_name[0] == '\0') {
+                for (ElfW(Half) i = 0; i < phdr->dlpi_phnum; ++i) {
+                    const auto &seg = phdr->dlpi_phdr[i];
+                    if (seg.p_type == PT_LOAD) {
+                        const uintptr_t seg_start =
+                            static_cast<uintptr_t>(phdr->dlpi_addr) + seg.p_vaddr;
+                        const uintptr_t seg_end = seg_start + seg.p_memsz;
+                        if (c->target_addr >= seg_start && c->target_addr < seg_end) {
+                            c->is_main_exe = true;
+                            break;
+                        }
+                    }
+                }
+                return 1;
+            }
+            return 0;
+        },
+        &check);
+    if (check.is_main_exe) {
+        return true;
+    }
+    Dl_info info{};
+    if (dladdr(addr, &info) == 0 || info.dli_fname == nullptr || info.dli_fname[0] == '\0') {
+        return false;
+    }
+    return dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) != nullptr;
+}
+
+static bool ensure_current_image_pinned_resident() {
+    // 缓存本镜像的钉驻状态（不跨 `dlopen`/`dl_iterate_phdr` 持互斥锁以避免与 loader lock 成环）。
+    static std::atomic<int> state{0};  // 0 = 未尝试，1 = 已钉驻，2 = 失败
+    int cur = state.load(std::memory_order_acquire);
+    if (cur != 0) {
+        return cur == 1;
+    }
+    const bool ok =
+        pin_address_image_resident(reinterpret_cast<const void *>(&pin_address_image_resident));
+    state.store(ok ? 1 : 2, std::memory_order_release);
+    return ok;
+}
+
+static void init_shared_actor_state_id_fn() {
+    static std::mutex init_mutex;
+    std::lock_guard<std::mutex> lock(init_mutex);
+    if (g_shared_actor_state_id_fn.load(std::memory_order_acquire) != nullptr &&
+        g_bound_context_hub.load(std::memory_order_acquire) != nullptr) {
+        return;
+    }
+
+    try {
+        // 加载期先核验已加载 `libray_api.so` 版本，避免版本不匹配时在 `ray_init()`
+        // 报告错误之前就按当前构建布局解引用 `FunctionManager`。
+        std::string ver_err;
+        if (!rayrust_abi::verify_loaded_sdk_version(ver_err)) {
+            return;
+        }
+        std::string abi_err;
+        auto get_fm = rayrust_abi::resolve_get_function_manager(abi_err);
+        if (get_fm == nullptr) {
+            return;
+        }
+        std::string ignored_err;
+        auto get_inst = rayrust_abi::resolve_abstract_runtime_get_instance(ignored_err);
+
+        static const std::string kKey(kActorStateIdCounterKey);
+        ProcessContextHub *resolved_hub = nullptr;
+        bool need_create = false;
+
+        // 第一阶段：只读查找是否已有其他常驻镜像安装了唯一 hub，避免把次级可卸载 `.so` 误钉驻。
+        with_process_loader_lock([&]() {
+            auto &fm = get_fm();
+            if (auto *existing = fm.GetFunction(kKey)) {
+                g_shared_actor_state_id_fn.store(existing, std::memory_order_release);
+                if (ProcessContextHub *shared_hub = query_shared_hub_from_fn(existing)) {
+                    g_bound_context_hub.store(shared_hub, std::memory_order_release);
+                    resolved_hub = shared_hub;
+                }
+                return;
+            }
+            if (!is_runtime_initialized_with(get_inst)) {
+                need_create = true;
+            }
+        });
+
+        // 第二阶段：当前镜像将成为 hub 持有者。先在 `dl_iterate_phdr` 锁外确认本镜像已永久驻留；
+        // 若无法钉驻，严禁安装 hub 与闭包，防止后续 `dlclose()` 留下悬空回调。
+        if (resolved_hub == nullptr && need_create && ensure_current_image_pinned_resident()) {
+            with_process_loader_lock([&]() {
+                auto &fm = get_fm();
+                if (auto *existing = fm.GetFunction(kKey)) {
+                    g_shared_actor_state_id_fn.store(existing, std::memory_order_release);
+                    if (ProcessContextHub *shared_hub = query_shared_hub_from_fn(existing)) {
+                        g_bound_context_hub.store(shared_hub, std::memory_order_release);
+                        resolved_hub = shared_hub;
+                    }
+                    return;
+                }
+                if (is_runtime_initialized_with(get_inst)) {
+                    return;
+                }
+
+                auto counter = std::make_shared<std::atomic<uint64_t>>(1);
+                // 先由 `unique_ptr` 持有，仅在 `fn_map.emplace` 成功发布后才 `release()` 给
+                // 空 deleter 的 `shared_ptr`，确保异常或并发未插入时自动回收 hub 与 cleanup_key。
+                auto owned_hub = std::make_unique<ProcessContextHub>();
+                ProcessContextHub *raw_hub = owned_hub.get();
+                std::shared_ptr<ProcessContextHub> shared_hub(
+                    raw_hub, [](ProcessContextHub *) {});
+                auto [map_ref, _] = fm.GetRemoteFunctions();
+                auto &fn_map = const_cast<ray::internal::RemoteFunctionMap_t &>(map_ref);
+                auto [it, inserted] = fn_map.emplace(
+                    kKey,
+                    [counter, shared_hub](const ray::internal::ArgsBufferList &args)
+                        -> msgpack::sbuffer {
+                        if (args.size() == 1 && args[0].size() == sizeof(kSharedHubQueryTag) &&
+                            std::memcmp(args[0].data(), kSharedHubQueryTag,
+                                        sizeof(kSharedHubQueryTag)) == 0) {
+                            uint64_t raw = static_cast<uint64_t>(
+                                reinterpret_cast<uintptr_t>(shared_hub.get()));
+                            return ray::internal::Serializer::Serialize(raw);
+                        }
+                        uint64_t next_id = counter->fetch_add(1, std::memory_order_relaxed);
+                        return ray::internal::Serializer::Serialize(next_id);
+                    });
+                if (inserted) {
+                    owned_hub.release();
+                    g_shared_actor_state_id_fn.store(&it->second, std::memory_order_release);
+                    g_bound_context_hub.store(raw_hub, std::memory_order_release);
+                    resolved_hub = raw_hub;
+                } else {
+                    g_shared_actor_state_id_fn.store(&it->second, std::memory_order_release);
+                    if (ProcessContextHub *existing_hub =
+                            query_shared_hub_from_fn(&it->second)) {
+                        g_bound_context_hub.store(existing_hub, std::memory_order_release);
+                        resolved_hub = existing_hub;
+                    }
+                }
+            });
+        }
+        if (resolved_hub != nullptr) {
+            merge_installed_rust_functions_into(resolved_hub);
+        }
+    } catch (...) {
+        // 加载阶段初始化失败时保持 nullptr，绝不退化到私有 hub 造成跨镜像令牌分裂。
+    }
+}
+
+static ProcessContextHub *try_active_context_hub() {
+    ProcessContextHub *hub = g_bound_context_hub.load(std::memory_order_acquire);
+    if (hub != nullptr) {
+        return hub;
+    }
+    init_shared_actor_state_id_fn();
+    return g_bound_context_hub.load(std::memory_order_acquire);
+}
+
+static ProcessContextHub *active_context_hub() {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) {
+        std::fprintf(stderr,
+                     "[rayrust] fatal: failed to resolve process-wide ProcessContextHub; "
+                     "refusing to fall back to a private hub\n");
+        std::abort();
+    }
+    return hub;
+}
+
+static ThreadErrorSlot *try_shared_error_slot(bool init_hub) {
+    ProcessContextHub *hub = init_hub ? try_active_context_hub()
+                                      : g_bound_context_hub.load(std::memory_order_acquire);
+    if (hub == nullptr || hub->get_thread_error_slot == nullptr) {
+        return nullptr;
+    }
+    return hub->get_thread_error_slot();
+}
+
+static bool can_allocate_error_overflow() {
+    ProcessContextHub *hub = g_bound_context_hub.load(std::memory_order_acquire);
+    if (hub == nullptr || !hub->cleanup_key_valid || hub->thread_in_error_teardown(false)) {
+        return false;
+    }
+    // 若 `pthread_setspecific` 失败，绝不分配无析构器兜底的溢出堆缓冲。
+    return hub->ensure_thread_cleanup_registered();
+}
+
+static bool try_ensure_context_hub_ready() {
+    return try_active_context_hub() != nullptr;
+}
+
+static std::mutex &shared_function_manager_mutex() {
+    return active_context_hub()->function_manager_mutex;
+}
+
+RegistrationTicket::RegistrationTicket() {
+    RegistrationGate &gate = active_context_hub()->registration_gate;
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    if (gate.frozen) {
+        entered = false;
+        return;
+    }
+    ++gate.in_flight;
+    entered = true;
+}
+
+RegistrationTicket::~RegistrationTicket() {
+    if (!entered) return;
+    RegistrationGate &gate = active_context_hub()->registration_gate;
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    --gate.in_flight;
+    if (gate.in_flight == 0) {
+        gate.drained.notify_all();
+    }
+}
+
+static void freeze_registrations_and_wait() {
+    RegistrationGate &gate = active_context_hub()->registration_gate;
+    std::unique_lock<std::mutex> lock(gate.mutex);
+    gate.frozen = true;
+    gate.drained.wait(lock, [&] { return gate.in_flight == 0; });
+}
+
+static void unfreeze_registrations() {
+    RegistrationGate &gate = active_context_hub()->registration_gate;
+    std::lock_guard<std::mutex> lock(gate.mutex);
+    gate.frozen = false;
+}
+
+struct RegistrationFreezeGuard {
+    bool active = false;
+    bool committed = false;
+
+    explicit RegistrationFreezeGuard(bool should_freeze) {
+        if (should_freeze) {
+            freeze_registrations_and_wait();
+            active = true;
+        }
+    }
+
+    void commit() { committed = true; }
+
+    ~RegistrationFreezeGuard() {
+        if (active && !committed) {
+            unfreeze_registrations();
+        }
+    }
+
+    RegistrationFreezeGuard(const RegistrationFreezeGuard &) = delete;
+    RegistrationFreezeGuard &operator=(const RegistrationFreezeGuard &) = delete;
+};
+
+static uint64_t current_thread_key_for(ProcessContextHub *hub, bool allocate) {
+    return hub->thread_uid(allocate);
+}
+
+template <typename T>
+static ray_bytes_t pack_pod_vec(const std::vector<T> &vec) {
+    if (vec.empty()) {
+        return ray_bytes_t{nullptr, 0};
+    }
+    const size_t total = vec.size() * sizeof(T);
+    char *buf = static_cast<char *>(std::malloc(total));
+    if (!buf) {
+        // 绝不把非空快照在 OOM 时伪装成空快照返回，避免调用方恢复空列表擦除活跃重入守卫。
+        std::fprintf(stderr,
+                     "[rayrust] fatal: out of memory allocating context snapshot (%zu bytes)\n",
+                     total);
+        std::abort();
+    }
+    std::memcpy(buf, vec.data(), total);
+    return ray_bytes_t{buf, total};
+}
+
+static void prune_held_locked(const std::unordered_set<uint64_t> &live,
+                              std::vector<ray_held_actor_entry_t> &vec) {
+    vec.erase(
+        std::remove_if(vec.begin(), vec.end(),
+                       [&](const ray_held_actor_entry_t &e) {
+                           return live.find(e.token_id) == live.end();
+                       }),
+        vec.end());
+}
+
+static void prune_tokens_locked(const std::unordered_set<uint64_t> &live,
+                                std::vector<uint64_t> &vec) {
+    vec.erase(
+        std::remove_if(vec.begin(), vec.end(),
+                       [&](uint64_t tok) { return live.find(tok) == live.end(); }),
+        vec.end());
+}
+
+}  // namespace
+
+__attribute__((constructor))
+static void rayrust_init_shared_state_id_counter_ctor() {
+    init_shared_actor_state_id_fn();
+}
+
+uint64_t ray_next_actor_state_id(void) {
+    ray::internal::RemoteFunction *fn =
+        g_shared_actor_state_id_fn.load(std::memory_order_acquire);
+    if (fn == nullptr) {
+        return 0;
+    }
+    try {
+        ray::internal::ArgsBufferList empty_args;
+        msgpack::sbuffer buf = (*fn)(empty_args);
+        return ray::internal::Serializer::Deserialize<uint64_t>(buf.data(), buf.size());
+    } catch (...) {
+        return 0;
+    }
+}
+
+void ray_run_actor_cleanup_hooks(void) {
+    // 脱离 Ray 任务派发通道：通过进程已加载 ELF 共享对象列表（dl_iterate_phdr +
+    // RTLD_NOLOAD）查找并调用每个 worker .so 导出的强类型清理符号
+    // `__rayrust_internal_release_all_actor_ptrs`。回调中仅收集路径，退出后再打开句柄
+    // 并调用，避免在动态链接器内部锁内重入。
+    try {
+        std::vector<std::string> so_names;
+        dl_iterate_phdr(
+            [](struct dl_phdr_info *info, size_t, void *data) -> int {
+                if (info && info->dlpi_name && info->dlpi_name[0] != '\0') {
+                    auto *out = static_cast<std::vector<std::string> *>(data);
+                    out->emplace_back(info->dlpi_name);
+                }
+                return 0;
+            },
+            &so_names);
+
+        std::unordered_set<void *> invoked;
+        for (const auto &name : so_names) {
+            void *handle = dlopen(name.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+            if (!handle) {
+                continue;
+            }
+            void *sym = dlsym(handle, "__rayrust_internal_release_all_actor_ptrs");
+            if (sym != nullptr && invoked.insert(sym).second) {
+                using CleanupFn = void (*)(void);
+                auto fn = reinterpret_cast<CleanupFn>(sym);
+                fn();
+            }
+            dlclose(handle);
+        }
+    } catch (...) {
+        // Rust 清理符号内部已通过 SafeDropActor / catch_unwind 吞掉 panic。
+    }
+}
+
+static constexpr uint8_t kLocalTaskEnvelopeMarker = 0xc1;  // msgpack 规范永久保留禁用字节
+static constexpr size_t kLocalTaskEnvelopeSize = 1 + 16 + sizeof(uint64_t);
+
+static void record_registered_rust_function(const std::string &func_name) {
+    ProcessContextHub *hub = active_context_hub();
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->registered_rust_functions.insert(func_name);
+}
+
+static uint64_t append_local_task_context_envelope(const std::string &func_name,
+                                                   std::vector<ray::internal::TaskArg> &task_args) {
+    ProcessContextHub *hub = active_context_hub();
+    const uint64_t tid = current_thread_key_for(hub, false);
+    if (tid == 0) {
+        return 0;
+    }
+    LocalTaskContext ctx;
+    uint64_t ctx_id = 0;
+    {
+        std::lock_guard<std::mutex> lock(hub->mutex);
+        hub->purge_if_scope_expired_locked(tid);
+        // 仅对确认由 Rust `invoke_rust_function` 派发的函数追加上下文信封，绝不向
+        // 原生 C++ `RAY_REMOTE` 函数传递额外参数。
+        if (hub->registered_rust_functions.find(func_name) ==
+            hub->registered_rust_functions.end()) {
+            return 0;
+        }
+        auto hit = hub->thread_held_actors.find(tid);
+        if (hit != hub->thread_held_actors.end()) {
+            prune_held_locked(hub->live_tokens, hit->second);
+            ctx.held_actors = hit->second;
+            if (hit->second.empty()) {
+                hub->thread_held_actors.erase(hit);
+            }
+        }
+        auto cit = hub->thread_cb_tokens.find(tid);
+        if (cit != hub->thread_cb_tokens.end()) {
+            prune_tokens_locked(hub->live_tokens, cit->second);
+            ctx.cb_tokens = cit->second;
+            if (cit->second.empty()) {
+                hub->thread_cb_tokens.erase(cit);
+            }
+        }
+        if (ctx.held_actors.empty() && ctx.cb_tokens.empty()) {
+            return 0;
+        }
+        // O(1) 入表：过期令牌在任务消费信封时清理，未消费条目在 `ray_shutdown` 统一回收。
+        ctx_id = hub->next_task_ctx_id.fetch_add(1, std::memory_order_relaxed);
+        hub->local_task_contexts.emplace(ctx_id, std::move(ctx));
+    }
+
+    uint8_t envelope[kLocalTaskEnvelopeSize];
+    envelope[0] = kLocalTaskEnvelopeMarker;
+    std::memcpy(envelope + 1, hub->envelope_magic, 16);
+    std::memcpy(envelope + 17, &ctx_id, sizeof(uint64_t));
+
+    ray::internal::TaskArg env_arg;
+    env_arg.buf = msgpack::sbuffer(kLocalTaskEnvelopeSize);
+    env_arg.buf->write(reinterpret_cast<const char *>(envelope), kLocalTaskEnvelopeSize);
+    task_args.push_back(std::move(env_arg));
+    return ctx_id;
+}
+
+static bool try_take_local_task_context(const msgpack::sbuffer &tail_buf, LocalTaskContext &out) {
+    if (tail_buf.size() != kLocalTaskEnvelopeSize) {
+        return false;
+    }
+    const auto *bytes = reinterpret_cast<const uint8_t *>(tail_buf.data());
+    if (bytes[0] != kLocalTaskEnvelopeMarker) {
+        return false;
+    }
+    ProcessContextHub *hub = active_context_hub();
+    if (std::memcmp(bytes + 1, hub->envelope_magic, 16) != 0) {
+        return false;
+    }
+    uint64_t ctx_id = 0;
+    std::memcpy(&ctx_id, bytes + 17, sizeof(uint64_t));
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    auto it = hub->local_task_contexts.find(ctx_id);
+    if (it != hub->local_task_contexts.end()) {
+        out = std::move(it->second);
+        hub->local_task_contexts.erase(it);
+        prune_held_locked(hub->live_tokens, out.held_actors);
+        prune_tokens_locked(hub->live_tokens, out.cb_tokens);
+    }
+    // 魔数与 0xc1 标记已唯一识别本进程内部信封：即使其中所有父令牌均已过期也必须剥离，
+    // 绝不把 25 字节信封当成多余参数传给用户回调。
+    return true;
+}
+
+static void clear_local_task_contexts() {
+    ProcessContextHub *hub = active_context_hub();
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->local_task_contexts.clear();
+}
+
+static void discard_local_task_context(uint64_t ctx_id) {
+    if (ctx_id == 0) return;
+    ProcessContextHub *hub = active_context_hub();
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->local_task_contexts.erase(ctx_id);
+}
+
+uint64_t ray_ctx_alloc_token(void) {
+    ProcessContextHub *hub = active_context_hub();
+    const uint64_t tok = hub->next_token_id.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->live_tokens.insert(tok);
+    return tok;
+}
+
+void ray_ctx_release_token(uint64_t token_id) {
+    if (token_id == 0) return;
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return;
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->live_tokens.erase(token_id);
+    hub->reap_token_locked(token_id);
+}
+
+bool ray_ctx_is_token_live(uint64_t token_id) {
+    if (token_id == 0) return false;
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return false;
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    return hub->live_tokens.find(token_id) != hub->live_tokens.end();
+}
+
+bool ray_ctx_held_actor_try_push(uint64_t actor_id, uint64_t token_id) {
+    ProcessContextHub *hub = active_context_hub();
+    const uint64_t tid = current_thread_key_for(hub, true);
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->purge_if_scope_expired_locked(tid);
+    auto &vec = hub->thread_held_actors[tid];
+    prune_held_locked(hub->live_tokens, vec);
+    for (const auto &e : vec) {
+        if (e.actor_id == actor_id) {
+            return true;
+        }
+    }
+    vec.push_back(ray_held_actor_entry_t{actor_id, token_id});
+    // 始终将存活令牌登记进倒排索引：即便首次写入发生在 glibc 末轮原生析构器（不再有下一轮
+    // `on_thread_exit`），令牌释放时也会按 O(1) 立即裁剪回收；而存活线程的执行器标记不受影响。
+    hub->index_reapable_token_locked(tid, token_id);
+    if (!hub->thread_in_final_tsd_pass(false)) {
+        hub->ensure_thread_cleanup_registered();
+    }
+    return false;
+}
+
+void ray_ctx_held_actor_pop(uint64_t actor_id, uint64_t token_id) {
+    ProcessContextHub *hub = active_context_hub();
+    const uint64_t tid = current_thread_key_for(hub, false);
+    if (tid == 0) return;
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->purge_if_scope_expired_locked(tid);
+    auto it = hub->thread_held_actors.find(tid);
+    if (it == hub->thread_held_actors.end()) return;
+    auto &vec = it->second;
+    vec.erase(
+        std::remove_if(vec.begin(), vec.end(),
+                       [&](const ray_held_actor_entry_t &e) {
+                           return (e.actor_id == actor_id && e.token_id == token_id) ||
+                                  hub->live_tokens.find(e.token_id) == hub->live_tokens.end();
+                       }),
+        vec.end());
+    if (vec.empty()) {
+        hub->thread_held_actors.erase(it);
+    }
+}
+
+ray_bytes_t ray_ctx_held_actor_snapshot(void) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return ray_bytes_t{nullptr, 0};
+    const uint64_t tid = current_thread_key_for(hub, false);
+    if (tid == 0) return ray_bytes_t{nullptr, 0};
+    std::vector<ray_held_actor_entry_t> out;
+    {
+        std::lock_guard<std::mutex> lock(hub->mutex);
+        hub->purge_if_scope_expired_locked(tid);
+        auto it = hub->thread_held_actors.find(tid);
+        if (it != hub->thread_held_actors.end()) {
+            prune_held_locked(hub->live_tokens, it->second);
+            out = it->second;
+            if (it->second.empty()) {
+                hub->thread_held_actors.erase(it);
+            }
+        }
+    }
+    return pack_pod_vec(out);
+}
+
+ray_bytes_t ray_ctx_held_actor_swap(const ray_held_actor_entry_t *entries,
+                                    size_t count,
+                                    bool merge) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return ray_bytes_t{nullptr, 0};
+    const uint64_t tid = current_thread_key_for(hub, count > 0);
+    if (tid == 0) return ray_bytes_t{nullptr, 0};
+    ray_bytes_t prev_bytes{nullptr, 0};
+    {
+        std::lock_guard<std::mutex> lock(hub->mutex);
+        hub->purge_if_scope_expired_locked(tid);
+        std::vector<ray_held_actor_entry_t> prev;
+        auto it = hub->thread_held_actors.find(tid);
+        if (it != hub->thread_held_actors.end()) {
+            prune_held_locked(hub->live_tokens, it->second);
+            prev = it->second;
+        }
+        // 在提交表修改之前先完成旧快照内存分配，避免分配失败擦除活跃重入守卫。
+        prev_bytes = pack_pod_vec(prev);
+        std::vector<ray_held_actor_entry_t> next;
+        std::unordered_set<std::pair<uint64_t, uint64_t>, HeldEntryHash> seen;
+        if (merge) {
+            next.reserve(prev.size() + count);
+            for (const auto &e : prev) {
+                if (hub->live_tokens.find(e.token_id) != hub->live_tokens.end() &&
+                    seen.insert({e.actor_id, e.token_id}).second) {
+                    next.push_back(e);
+                }
+            }
+        } else {
+            next.reserve(count);
+        }
+        if (entries != nullptr && count > 0) {
+            for (size_t i = 0; i < count; ++i) {
+                const auto &e = entries[i];
+                if (hub->live_tokens.find(e.token_id) != hub->live_tokens.end() &&
+                    seen.insert({e.actor_id, e.token_id}).second) {
+                    next.push_back(e);
+                }
+            }
+        }
+        if (next.empty()) {
+            hub->thread_held_actors.erase(tid);
+        } else {
+            for (const auto &e : next) {
+                hub->index_reapable_token_locked(tid, e.token_id);
+            }
+            hub->thread_held_actors[tid] = std::move(next);
+            if (!hub->thread_in_final_tsd_pass(false)) {
+                hub->ensure_thread_cleanup_registered();
+            }
+        }
+    }
+    return prev_bytes;
+}
+
+ray_bytes_t ray_ctx_cb_tokens_snapshot(void) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return ray_bytes_t{nullptr, 0};
+    const uint64_t tid = current_thread_key_for(hub, false);
+    if (tid == 0) return ray_bytes_t{nullptr, 0};
+    std::vector<uint64_t> out;
+    {
+        std::lock_guard<std::mutex> lock(hub->mutex);
+        hub->purge_if_scope_expired_locked(tid);
+        auto it = hub->thread_cb_tokens.find(tid);
+        if (it != hub->thread_cb_tokens.end()) {
+            prune_tokens_locked(hub->live_tokens, it->second);
+            out = it->second;
+            if (it->second.empty()) {
+                hub->thread_cb_tokens.erase(it);
+            }
+        }
+    }
+    return pack_pod_vec(out);
+}
+
+ray_bytes_t ray_ctx_cb_tokens_swap(const uint64_t *tokens,
+                                   size_t count,
+                                   bool merge) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return ray_bytes_t{nullptr, 0};
+    const uint64_t tid = current_thread_key_for(hub, count > 0);
+    if (tid == 0) return ray_bytes_t{nullptr, 0};
+    ray_bytes_t prev_bytes{nullptr, 0};
+    {
+        std::lock_guard<std::mutex> lock(hub->mutex);
+        hub->purge_if_scope_expired_locked(tid);
+        std::vector<uint64_t> prev;
+        auto it = hub->thread_cb_tokens.find(tid);
+        if (it != hub->thread_cb_tokens.end()) {
+            prune_tokens_locked(hub->live_tokens, it->second);
+            prev = it->second;
+        }
+        // 在提交表修改之前先完成旧快照内存分配。
+        prev_bytes = pack_pod_vec(prev);
+        std::vector<uint64_t> next;
+        std::unordered_set<uint64_t> seen;
+        if (merge) {
+            next.reserve(prev.size() + count);
+            for (uint64_t tok : prev) {
+                if (hub->live_tokens.find(tok) != hub->live_tokens.end() &&
+                    seen.insert(tok).second) {
+                    next.push_back(tok);
+                }
+            }
+        } else {
+            next.reserve(count);
+        }
+        if (tokens != nullptr && count > 0) {
+            for (size_t i = 0; i < count; ++i) {
+                uint64_t tok = tokens[i];
+                if (hub->live_tokens.find(tok) != hub->live_tokens.end() &&
+                    seen.insert(tok).second) {
+                    next.push_back(tok);
+                }
+            }
+        }
+        if (next.empty()) {
+            hub->thread_cb_tokens.erase(tid);
+        } else {
+            for (uint64_t tok : next) {
+                hub->index_reapable_token_locked(tid, tok);
+            }
+            hub->thread_cb_tokens[tid] = std::move(next);
+            if (!hub->thread_in_final_tsd_pass(false)) {
+                hub->ensure_thread_cleanup_registered();
+            }
+        }
+    }
+    return prev_bytes;
+}
+
+void ray_ctx_executor_enter(void) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return;
+    const uint64_t tid = current_thread_key_for(hub, true);
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->purge_if_scope_expired_locked(tid);
+    hub->thread_executor_depth[tid] += 1;
+    hub->ensure_thread_cleanup_registered();
+}
+
+void ray_ctx_executor_leave(void) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return;
+    const uint64_t tid = current_thread_key_for(hub, false);
+    if (tid == 0) return;
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->purge_if_scope_expired_locked(tid);
+    auto it = hub->thread_executor_depth.find(tid);
+    if (it == hub->thread_executor_depth.end()) return;
+    if (it->second <= 1) {
+        hub->thread_executor_depth.erase(it);
+    } else {
+        it->second -= 1;
+    }
+}
+
+bool ray_ctx_is_on_tokio_executor(void) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return false;
+    const uint64_t tid = current_thread_key_for(hub, false);
+    if (tid == 0) return false;
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->purge_if_scope_expired_locked(tid);
+    auto it = hub->thread_executor_depth.find(tid);
+    return it != hub->thread_executor_depth.end() && it->second > 0;
+}
+
+uint32_t ray_ctx_blocking_depth_swap(uint32_t new_depth) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return 0;
+    const uint64_t tid = current_thread_key_for(hub, new_depth > 0);
+    if (tid == 0) return 0;
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->purge_if_scope_expired_locked(tid);
+    uint32_t prev = 0;
+    auto it = hub->thread_blocking_depth.find(tid);
+    if (it != hub->thread_blocking_depth.end()) {
+        prev = it->second;
+    }
+    if (new_depth == 0) {
+        hub->thread_blocking_depth.erase(tid);
+    } else {
+        hub->thread_blocking_depth[tid] = new_depth;
+        hub->ensure_thread_cleanup_registered();
+    }
+    return prev;
+}
+
+uint32_t ray_ctx_blocking_depth_get(void) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return 0;
+    const uint64_t tid = current_thread_key_for(hub, false);
+    if (tid == 0) return 0;
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->purge_if_scope_expired_locked(tid);
+    auto it = hub->thread_blocking_depth.find(tid);
+    return it != hub->thread_blocking_depth.end() ? it->second : 0;
+}
+
+bool ray_ctx_has_thread_cleanup_key(void) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return false;
+    const uint64_t tid = current_thread_key_for(hub, false);
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    if (tid != 0) {
+        hub->purge_if_scope_expired_locked(tid);
+    }
+    if (hub->cleanup_key_valid) return true;
+    if (tid == 0) return false;
+    auto it = hub->thread_scope_tokens.find(tid);
+    return it != hub->thread_scope_tokens.end() &&
+           hub->live_tokens.find(it->second) != hub->live_tokens.end();
+}
+
+uint64_t ray_ctx_bind_thread_scope(uint64_t scope_token) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr || scope_token == 0) {
+        return 0;
+    }
+    // `thread_uid(true)` 来自常驻 hub 创建者镜像内的 `.tbss` 永不复用 64 位 ID，
+    // 绝不依赖 `pthread_key_t`，不会失败也不会与复用 `pthread_t` 的新线程碰撞。
+    const uint64_t tid = current_thread_key_for(hub, true);
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    hub->purge_if_scope_expired_locked(tid);
+    hub->thread_scope_tokens[tid] = scope_token;
+    hub->ensure_thread_cleanup_registered();
+    return tid;
+}
+
+void ray_ctx_purge_thread_scope(uint64_t tid, uint64_t scope_token) {
+    if (tid == 0 || scope_token == 0) return;
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return;
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    auto it = hub->thread_scope_tokens.find(tid);
+    if (it != hub->thread_scope_tokens.end() && it->second == scope_token) {
+        hub->thread_scope_tokens.erase(it);
+        hub->reapable_uid_deps.erase(tid);
+        hub->thread_held_actors.erase(tid);
+        hub->thread_cb_tokens.erase(tid);
+        hub->thread_executor_depth.erase(tid);
+        hub->thread_blocking_depth.erase(tid);
+    }
+}
+
+void ray_ctx_clear_current_thread(void) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) return;
+    const uint64_t tid = current_thread_key_for(hub, false);
+    if (tid == 0) return;
+    std::lock_guard<std::mutex> lock(hub->mutex);
+    // 与 `on_thread_exit` 保持一致：若分离线程在退出时仍有父弱锁/回调令牌存活
+    // （保护随后运行的原生 pthread 析构器），暂留其永不复用的 64 位 `uid` 待惰性回收。
+    hub->finish_detached_thread_cleanup_locked(tid);
 }
 
 // ─── Helpers ──────────────────────────────────────────────────
@@ -878,25 +2439,8 @@ namespace {
 
 std::atomic<bool> &runtime_closing();
 
-/// 本地模式提交过的任务结果 id。线程池在 `~LocalModeTaskSubmitter` 里 join，而
-/// `object_store_` 先于 `task_submitter_` 析构（cpp/src/ray/runtime/abstract_ray_runtime.h:122-124），
-/// 在途任务会往已释放的 store 写结果。`ray_shutdown` 因此要等这些 id 全部就绪。
-struct LocalTaskBookkeeping {
-    /// 递归锁：保护本地任务登记集合、`in_flight_actors` 计数与关闭状态切换。
-    std::recursive_mutex mutex;
-    /// 在途本地同步 actor 调用归零时唤醒 `ray_shutdown`。
-    std::condition_variable_any actors_drained;
-    std::vector<std::string> ids;
-    /// 当前正在锁外同步执行的本地模式 `CreateActor` / `CallActor` 数量。
-    size_t in_flight_actors = 0;
-    /// 关闭已经开始，从取快照一直到 `ray::Shutdown()` 返回：拒绝新的本地任务提交、
-    /// 本地 actor 创建与调用、排空期间的 `ray_init` 及并发的 `ray_shutdown`。
-    bool shutting_down = false;
-};
-
 LocalTaskBookkeeping &local_tasks() {
-    static LocalTaskBookkeeping bookkeeping;
-    return bookkeeping;
+    return active_context_hub()->local_tasks;
 }
 
 /// 本地模式同步 actor 创建/调用的在途凭证。
@@ -1182,8 +2726,43 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
         }
         const int argc = static_cast<int>(arg_ptrs.size());
 
-        std::lock_guard<std::recursive_mutex> lock(local_tasks().mutex);
-        if (local_tasks().shutting_down) {
+        // 在获取 `local_tasks().mutex` 之前预热全部私有符号（含命中与未命中缓存）并完成
+        // hub 引导，确保持有 `local_tasks().mutex` 或 `RefCountTicket` 期间绝不再调用 `dlsym()`
+        // 争夺 loader lock。
+        {
+            std::string ignored_err;
+            (void)rayrust_abi::resolve_abstract_runtime_get_instance(ignored_err);
+            if (!local) {
+                (void)rayrust_abi::resolve_abstract_runtime_get_gsa(ignored_err);
+                (void)rayrust_abi::resolve_gsa_get_internal_kv(ignored_err);
+                (void)rayrust_abi::resolve_gsa_dtor(ignored_err);
+                (void)rayrust_abi::resolve_process_helper_create_gsa(ignored_err);
+                (void)rayrust_abi::resolve_core_worker_is_initialized(ignored_err);
+                (void)rayrust_abi::resolve_core_worker_get(ignored_err);
+                (void)rayrust_abi::resolve_core_worker_put(ignored_err);
+                (void)rayrust_abi::resolve_core_worker_cancel_task(ignored_err);
+                (void)rayrust_abi::resolve_status_dtor(ignored_err);
+                (void)rayrust_abi::resolve_status_to_string(ignored_err);
+            }
+        }
+        // 在获取 `local_tasks().mutex` 之前检查 `GetFunctionManager` 并完成 hub 引导：
+        // 若符号缺失或无法建立共享 hub，走错误通道返回 `-1` 而非 `abort()`。
+        std::string fm_err;
+        if (rayrust_abi::resolve_get_function_manager(fm_err) == nullptr) {
+            set_last_error(fm_err.c_str());
+            return -1;
+        }
+        ProcessContextHub *init_hub = try_active_context_hub();
+        if (init_hub == nullptr) {
+            set_last_error_kind(
+                "ray_init: process-wide ProcessContextHub is unavailable "
+                "(Ray runtime may already be initialized by another host or image pinning failed)",
+                RAY_ERROR_KIND_RUNTIME);
+            return -1;
+        }
+        auto &tasks = init_hub->local_tasks;
+        std::lock_guard<std::recursive_mutex> lock(tasks.mutex);
+        if (tasks.shutting_down) {
             set_last_error("a ray_shutdown is still in progress");
             return -1;
         }
@@ -1207,6 +2786,9 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
                 RAY_ERROR_KIND_RUNTIME);
             return -1;
         }
+        // 在 `ray::Init()` 之前冻结并排空所有在途 `ray_register_*` 写入，避免与派发竞态。
+        // 若初始化失败且原先未初始化，RAII 析构自动解冻。
+        RegistrationFreezeGuard reg_freeze(!already_initialized);
         if (!local) {
             std::string cluster_err;
             if (!already_initialized && has_bootstrap_address) {
@@ -1262,6 +2844,13 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
         } else {
             ray::Init(config, argc, const_cast<char **>(arg_ptrs.data()));
         }
+        if (!already_initialized) {
+            active_context_hub()->runtime_mode.store(local ? 1 : 2, std::memory_order_release);
+        } else if (auto cur = process_runtime()) {
+            active_context_hub()->runtime_mode.store(
+                cur->IsLocalMode() ? 1 : 2, std::memory_order_release);
+        }
+        reg_freeze.commit();
         open_runtime_gate();
         if (!already_initialized) {
             local_tasks().ids.clear();
@@ -1307,34 +2896,36 @@ bool ray_is_initialized(void) {
 namespace {
 
 std::mutex &ref_count_gate_mutex() {
-    static std::mutex mutex;
-    return mutex;
+    return active_context_hub()->runtime_gate.mutex;
 }
 
 std::condition_variable &ref_count_gate_drained() {
-    static std::condition_variable drained;
-    return drained;
+    return active_context_hub()->runtime_gate.drained;
 }
 
 int &ref_count_in_flight() {
-    static int in_flight = 0;
-    return in_flight;
+    return active_context_hub()->runtime_gate.in_flight;
 }
 
 /// 关闭标志：`ray_shutdown` 一开始置位，`ray_init` 成功之后清掉。
-/// 每个取运行时的入口在碰运行时之前读一次，命中就拒。
+/// 跨主程序与全部 worker `.so` 共享，每个取运行时的入口在碰运行时之前读一次，命中就拒。
 std::atomic<bool> &runtime_closing() {
-    static std::atomic<bool> closing{false};
-    return closing;
+    return active_context_hub()->runtime_gate.closing;
 }
 
 }  // namespace
 
-/// 进入一次引用计数调用。关闭已经开始时返回 false，调用方跳过计数。
-static bool enter_ref_count(void) {
-    std::lock_guard<std::mutex> lock(ref_count_gate_mutex());
-    if (runtime_closing()) return false;
-    ++ref_count_in_flight();
+/// 进入一次引用计数调用。共享 hub 不可用或关闭已经开始时返回 false，调用方跳过计数。
+static bool enter_ref_count(bool &hub_missing) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) {
+        hub_missing = true;
+        return false;
+    }
+    hub_missing = false;
+    std::lock_guard<std::mutex> lock(hub->runtime_gate.mutex);
+    if (hub->runtime_gate.closing) return false;
+    ++hub->runtime_gate.in_flight;
     return true;
 }
 
@@ -1367,14 +2958,23 @@ static void open_runtime_gate(void) {
 
 /// 一次引用计数调用的在途凭证：析构时退出闸门，异常路径也不会漏掉。
 struct RefCountTicket {
-    RefCountTicket() : entered(enter_ref_count()) {}
+    RefCountTicket() { entered = enter_ref_count(hub_missing); }
     ~RefCountTicket() {
         if (entered) leave_ref_count();
     }
     RefCountTicket(const RefCountTicket &) = delete;
     RefCountTicket &operator=(const RefCountTicket &) = delete;
 
-    bool entered;
+    void set_refusal_error() const {
+        if (hub_missing) {
+            set_last_error("Ray runtime is not initialized");
+        } else {
+            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+        }
+    }
+
+    bool entered = false;
+    bool hub_missing = false;
 };
 
 /// 取当前进程的运行时。工人进程里本 .so 内联的 `RayRuntimeHolder` 是独立的一份
@@ -1468,17 +3068,22 @@ int ray_check_private_symbol(const char *mangled_name) {
     return -1;
 }
 
-/// 取这次调用要用的运行时。没有运行时、或运行时正在关闭时返回空，并写好
-/// ray_last_error_bytes()。关闭标志用 RAY_ERROR_KIND_RUNTIME 的类别，Rust 侧据此得到
-/// RayError::Runtime。
+/// 取这次调用要用的运行时。先检查全进程共享的关闭闸门，再读取运行时指针，
+/// 避免关闭期间与 SDK 拆卸竞态或误报“未初始化”。关闭标志用 RAY_ERROR_KIND_RUNTIME 的
+/// 类别，Rust 侧据此得到 RayError::Runtime。共享 hub 不可用时干净报错而非终止进程。
 static std::shared_ptr<ray::internal::RayRuntime> runtime_for_call() {
-    auto runtime = process_runtime();
-    if (!runtime) {
+    ProcessContextHub *hub = try_active_context_hub();
+    if (hub == nullptr) {
         set_last_error("Ray runtime is not initialized");
         return nullptr;
     }
-    if (runtime_closing()) {
+    if (hub->runtime_gate.closing) {
         set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+        return nullptr;
+    }
+    auto runtime = process_runtime();
+    if (!runtime) {
+        set_last_error("Ray runtime is not initialized");
         return nullptr;
     }
     return runtime;
@@ -1526,6 +3131,11 @@ ray_bytes_t submit_task_and_record(
 
 void ray_shutdown(void) {
     try {
+        // 若共享 hub 从未成功建立（例如 SDK 版本不匹配或缺失 GetFunctionManager 导致
+        // `ray_init()` 已返回 `-1`），本包装层没有已启动的运行时，直接安全返回。
+        if (try_active_context_hub() == nullptr) {
+            return;
+        }
         std::shared_ptr<ray::internal::RayRuntime> runtime;
         std::vector<std::string> pending;
         {
@@ -1563,14 +3173,25 @@ void ray_shutdown(void) {
             std::unique_lock<std::recursive_mutex> lock(local_tasks().mutex);
             local_tasks().actors_drained.wait(
                 lock, [] { return local_tasks().in_flight_actors == 0; });
+            // 全部本地任务与在途本地 actor 调用均已排空，安全回收任何未消费的信封条目。
+            clear_local_task_contexts();
             runtime.reset();
-            try {
-                ray::Shutdown();
-            } catch (const std::exception &e) {
-                fprintf(stderr, "ray_shutdown: ray::Shutdown() threw: %s\n", e.what());
-            } catch (...) {
-                fprintf(stderr,
-                        "ray_shutdown: ray::Shutdown() threw an unknown C++ exception\n");
+            // 冻结并排空任何在途注册后再检查或调用 `ray::Shutdown()`：
+            // 防止冗余的第二次 `ray_shutdown()` 与下一次初始化前的合法注册并发读写非原子 SDK 状态。
+            freeze_registrations_and_wait();
+            if (ray::IsInitialized()) {
+                try {
+                    ray::Shutdown();
+                } catch (const std::exception &e) {
+                    fprintf(stderr, "ray_shutdown: ray::Shutdown() threw: %s\n", e.what());
+                } catch (...) {
+                    fprintf(stderr,
+                            "ray_shutdown: ray::Shutdown() threw an unknown C++ exception\n");
+                }
+            }
+            if (!ray::IsInitialized()) {
+                active_context_hub()->runtime_mode.store(0, std::memory_order_release);
+                unfreeze_registrations();
             }
             local_tasks().shutting_down = false;
         }
@@ -1640,16 +3261,16 @@ ray_bytes_t ray_put(const char *data, size_t len) {
             set_last_error("data pointer is null");
             return ray_bytes_t{nullptr, 0};
         }
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-
-        // 与 `submit_task_and_record` 同一理由：`Put` 是短时有界操作，计入在途，
-        // 避免与 `ray::Shutdown()` 赛进 `QuickExit()/_Exit(1)`。
+        // 先持全进程共享 `RefCountTicket` 再读 `process_runtime()`：关闭一旦开始立即拒单，
+        // 已获票的调用则阻塞 `close_runtime_gate()` 直到 `Put` 完成，绝不与 `ray::Shutdown()`
+        // 竞争读全局 `shared_ptr`。
         RefCountTicket ticket;
         if (!ticket.entered) {
-            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            ticket.set_refusal_error();
             return ray_bytes_t{nullptr, 0};
         }
+        auto runtime = runtime_for_call();
+        if (!runtime) return ray_bytes_t{nullptr, 0};
 
         // The data from Rust is already msgpack-serialized (by rmp-serde).
         // Write it directly into the sbuffer without wrapping in pack_bin,
@@ -1715,6 +3336,24 @@ ray_bytes_t ray_put_xlang(const char *data, size_t len) {
             return ray_bytes_t{nullptr, 0};
         }
 
+        // 在持有 `RefCountTicket` 之前完成冷符号解析，确保 ticket 存活期间绝不调 `dlsym()`
+        // 争夺 `dl_load_lock`，断绝 `ray_shutdown() <-> ray_put_xlang() <-> ELF ctor` 死锁环。
+        std::string sym_err;
+        auto cw_is_init = rayrust_abi::resolve_core_worker_is_initialized(sym_err);
+        auto cw_get = cw_is_init ? rayrust_abi::resolve_core_worker_get(sym_err) : nullptr;
+        auto cw_put = cw_get ? rayrust_abi::resolve_core_worker_put(sym_err) : nullptr;
+        auto st_dtor = cw_put ? rayrust_abi::resolve_status_dtor(sym_err) : nullptr;
+        {
+            std::string ignored_err;
+            (void)rayrust_abi::resolve_status_to_string(ignored_err);
+        }
+
+        // 先持全进程共享 `RefCountTicket` 再读 `process_runtime()`。
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            ticket.set_refusal_error();
+            return ray_bytes_t{nullptr, 0};
+        }
         auto runtime = runtime_for_call();
         if (!runtime) return ray_bytes_t{nullptr, 0};
 
@@ -1729,11 +3368,6 @@ ray_bytes_t ray_put_xlang(const char *data, size_t len) {
             return ray_bytes_t{nullptr, 0};
         }
 
-        std::string sym_err;
-        auto cw_is_init = rayrust_abi::resolve_core_worker_is_initialized(sym_err);
-        auto cw_get = cw_is_init ? rayrust_abi::resolve_core_worker_get(sym_err) : nullptr;
-        auto cw_put = cw_get ? rayrust_abi::resolve_core_worker_put(sym_err) : nullptr;
-        auto st_dtor = cw_put ? rayrust_abi::resolve_status_dtor(sym_err) : nullptr;
         if (!cw_is_init || !cw_get || !cw_put || !st_dtor) {
             set_last_error(sym_err.c_str());
             return ray_bytes_t{nullptr, 0};
@@ -1751,12 +3385,6 @@ ray_bytes_t ray_put_xlang(const char *data, size_t len) {
         auto meta_buf = std::make_shared<rayrust_abi::OwnedRayBuffer>(
             reinterpret_cast<const uint8_t *>(ray::internal::METADATA_STR_XLANG.data()),
             ray::internal::METADATA_STR_XLANG.size());
-        // `CoreWorker::Put` 是短时有界操作，计入在途（与 `ray_put` 的理由一致）。
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
-            return ray_bytes_t{nullptr, 0};
-        }
         ray::RayObject object(std::move(data_buf), std::move(meta_buf));
         ray::ObjectID object_id;
         ray::Status status = cw_put(&cw_get(), object, {}, &object_id);
@@ -1806,6 +3434,16 @@ ray_bytes_t ray_get(const char *id_data, size_t id_len, int timeout_ms) {
             return ray_bytes_t{nullptr, 0};
         }
         if (check_object_id(id_data, id_len) != 0) return ray_bytes_t{nullptr, 0};
+        // 短有界读取（0..=500ms，覆盖 ActorPool 后台分片拉取）计入 `RefCountTicket`，
+        // 确保 `ray_shutdown()` 等待当前短切片返回后再拆 CoreWorkerProcess。
+        std::optional<RefCountTicket> ticket;
+        if (timeout_ms >= 0 && timeout_ms <= 500) {
+            ticket.emplace();
+            if (!ticket->entered) {
+                ticket->set_refusal_error();
+                return ray_bytes_t{nullptr, 0};
+            }
+        }
         auto runtime = runtime_for_call();
         if (!runtime) return ray_bytes_t{nullptr, 0};
 
@@ -1903,6 +3541,17 @@ bool *ray_wait(const ray_bytes_t *ids, size_t count, size_t num_objects, int tim
         for (size_t i = 0; i < count; i++) {
             if (!seen_ids.emplace(ids[i].data, ids[i].len).second) {
                 set_last_error("Duplicate object IDs not supported in wait.");
+                return nullptr;
+            }
+        }
+        // 短有界等待（0..=500ms，覆盖 ActorPool / get_async 的全部后台轮询切片）计入
+        // `RefCountTicket`，确保 `ray_shutdown()` 最多等待一个短切片结束再拆 CoreWorkerProcess，
+        // 杜绝后台 `Wait` 过闸后撞上集群 SDK 的 `QuickExit()`。
+        std::optional<RefCountTicket> ticket;
+        if (timeout_ms >= 0 && timeout_ms <= 500) {
+            ticket.emplace();
+            if (!ticket->entered) {
+                ticket->set_refusal_error();
                 return nullptr;
             }
         }
@@ -2139,6 +3788,10 @@ ray_bytes_t ray_task_call_with_options(const char *func_name,
         set_last_error("func_name is null");
         return ray_bytes_t{nullptr, 0};
     }
+    if (is_reserved_internal_function_name(func_name)) {
+        set_last_error("func_name is reserved for rayrust internal use");
+        return ray_bytes_t{nullptr, 0};
+    }
     try {
         std::string fn(func_name);
         ray::internal::RemoteFunctionHolder holder{std::move(fn)};
@@ -2169,7 +3822,25 @@ ray_bytes_t ray_task_call_with_options(const char *func_name,
         options.bundle_index = -1;
         parse_call_options(runtime.get(), options_json, options);
         apply_default_task_cpu(options);
-        return submit_task_and_record(*runtime, holder, task_args, options);
+
+        // 本地模式下若目标为已注册 Rust 函数且提交线程持有活跃 actor 锁或回调令牌，
+        // 向参数尾追加 25 字节魔数信封，供 Ray 本地线程池上的 `invoke_rust_function` 恢复。
+        uint64_t local_ctx_id = 0;
+        if (runtime->IsLocalMode()) {
+            local_ctx_id = append_local_task_context_envelope(holder.function_name_, task_args);
+        }
+        try {
+            ray_bytes_t res = submit_task_and_record(*runtime, holder, task_args, options);
+            if (local_ctx_id != 0 && res.data == nullptr) {
+                discard_local_task_context(local_ctx_id);
+            }
+            return res;
+        } catch (...) {
+            if (local_ctx_id != 0) {
+                discard_local_task_context(local_ctx_id);
+            }
+            throw;
+        }
     } RAY_CATCH
     return ray_bytes_t{nullptr, 0};
 }
@@ -2212,6 +3883,10 @@ static ray_bytes_t submit_python_task(const char *module_name,
         }
         if (!function_name) {
             set_last_error("function_name is null");
+            return ray_bytes_t{nullptr, 0};
+        }
+        if (is_reserved_internal_function_name(function_name)) {
+            set_last_error("function_name is reserved for rayrust internal use");
             return ray_bytes_t{nullptr, 0};
         }
         // 引用参数先在这里查一次（`build_task_args_python` 内部还会再查，幂等），让引用
@@ -2332,6 +4007,10 @@ ray_bytes_t ray_actor_create_with_options(const char *func_name,
     ray_clear_error();
     if (!func_name) {
         set_last_error("func_name is null");
+        return ray_bytes_t{nullptr, 0};
+    }
+    if (is_reserved_internal_function_name(func_name)) {
+        set_last_error("func_name is reserved for rayrust internal use");
         return ray_bytes_t{nullptr, 0};
     }
     if (func_name[0] == '\0') {
@@ -2525,6 +4204,10 @@ ray_bytes_t ray_actor_call(const char *actor_id_data, size_t actor_id_len,
             set_last_error("func_name is null");
             return ray_bytes_t{nullptr, 0};
         }
+        if (is_reserved_internal_function_name(func_name)) {
+            set_last_error("func_name is reserved for rayrust internal use");
+            return ray_bytes_t{nullptr, 0};
+        }
 
         // For CPP actor calls, RemoteFunctionHolder should use single-argument
         // constructor (only function_name_, class_name_ stays empty).
@@ -2685,6 +4368,11 @@ void ray_actor_kill(const char *actor_id_data, size_t actor_id_len, bool no_rest
         // 宽度检查排在本地模式分支之前，与 ray_cancel 的次序一致：本地模式 + 3 字节
         // actor id 报的是宽度错误。
         if (check_actor_id(actor_id_data, actor_id_len) != 0) return;
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            ticket.set_refusal_error();
+            return;
+        }
         auto runtime = runtime_for_call();
         if (!runtime) return;
         if (runtime->IsLocalMode()) {
@@ -2705,12 +4393,6 @@ void ray_actor_kill(const char *actor_id_data, size_t actor_id_len, bool no_rest
             return;
         }
         std::string actor_id(actor_id_data, actor_id_len);
-        // 与 `submit_task_and_record` 同一理由：`KillActor` 是短时有界操作，计入在途。
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
-            return;
-        }
         runtime->KillActor(actor_id, no_restart);
     } RAY_CATCH
 }
@@ -2719,6 +4401,11 @@ ray_bytes_t ray_actor_handle_serialize(const char *actor_id_data, size_t actor_i
     ray_clear_error();
     if (check_actor_id(actor_id_data, actor_id_len) != 0) return ray_bytes_t{nullptr, 0};
     try {
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            ticket.set_refusal_error();
+            return ray_bytes_t{nullptr, 0};
+        }
         auto runtime = runtime_for_call();
         if (!runtime) return ray_bytes_t{nullptr, 0};
         if (runtime->IsLocalMode()) {
@@ -2728,12 +4415,6 @@ ray_bytes_t ray_actor_handle_serialize(const char *actor_id_data, size_t actor_i
             set_last_error(
                 "actor handles cannot be serialized in local mode: local mode never "
                 "starts a core worker process");
-            return ray_bytes_t{nullptr, 0};
-        }
-        // 与 `submit_task_and_record` 同一理由：提交是短时操作，计入在途。
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
             return ray_bytes_t{nullptr, 0};
         }
         std::string serialized =
@@ -3262,6 +4943,11 @@ ray_bytes_t ray_actor_handle_deserialize(const char *serialized_data,
         if (check_actor_handle_payload(serialized_data, serialized_len, &fields) != 0) {
             return ray_bytes_t{nullptr, 0};
         }
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            ticket.set_refusal_error();
+            return ray_bytes_t{nullptr, 0};
+        }
         auto runtime = runtime_for_call();
         if (!runtime) return ray_bytes_t{nullptr, 0};
         if (runtime->IsLocalMode()) {
@@ -3297,12 +4983,6 @@ ray_bytes_t ray_actor_handle_deserialize(const char *serialized_data,
                 "the serialized actor handle registers an actor id of 16 bytes that is "
                 "all 0x00: no actor has that id, and a handle for it never answers a "
                 "call");
-            return ray_bytes_t{nullptr, 0};
-        }
-        // 与 `submit_task_and_record` 同一理由：登记是短时有界操作，计入在途。
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
             return ray_bytes_t{nullptr, 0};
         }
         std::string actor_id = runtime->DeserializeAndRegisterActorHandle(
@@ -3344,15 +5024,14 @@ ray_bytes_t ray_placement_group_create(const char *name,
                 "STRICT_PACK (2), STRICT_SPREAD (3)");
             return ray_bytes_t{nullptr, 0};
         }
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-
-        // 与 `submit_task_and_record` 同一理由：提交是短时操作，计入在途。
+        // 与 `submit_task_and_record` 同一理由：先持 `RefCountTicket` 再读 `process_runtime()`。
         RefCountTicket ticket;
         if (!ticket.entered) {
-            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            ticket.set_refusal_error();
             return ray_bytes_t{nullptr, 0};
         }
+        auto runtime = runtime_for_call();
+        if (!runtime) return ray_bytes_t{nullptr, 0};
 
         ray::PlacementGroupCreationOptions options;
         if (name) options.name = name;
@@ -3403,14 +5082,14 @@ int ray_placement_group_remove(const char *group_id_data, size_t group_id_len) {
     ray_clear_error();
     if (check_placement_group_id(group_id_data, group_id_len) != 0) return -1;
     try {
-        auto runtime = runtime_for_call();
-        if (!runtime) return -1;
-        // 与 `submit_task_and_record` 同一理由：提交是短时操作，计入在途。
+        // 先持 `RefCountTicket` 再读 `process_runtime()`。
         RefCountTicket ticket;
         if (!ticket.entered) {
-            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            ticket.set_refusal_error();
             return -1;
         }
+        auto runtime = runtime_for_call();
+        if (!runtime) return -1;
         // 本地模式不拒绝这一个：`LocalModeTaskSubmitter::CreatePlacementGroup` 把组插进
         // 自己的 map（cpp/src/ray/runtime/task/local_mode_task_submitter.cc:170-180，id 是
         // `PlacementGroupID::Of(job_id)`，18 字节），`RemovePlacementGroup` 就从那个 map 里
@@ -3566,12 +5245,11 @@ bool ray_was_current_actor_restarted(void) {
 }
 
 bool ray_is_local_mode(void) {
-    try {
-        auto runtime = process_runtime();
-        return runtime ? runtime->IsLocalMode() : false;
-    } catch (...) {
+    ProcessContextHub *hub = g_bound_context_hub.load(std::memory_order_acquire);
+    if (hub == nullptr) {
         return false;
     }
+    return hub->runtime_mode.load(std::memory_order_acquire) == 1;
 }
 
 ray_bytes_t ray_get_namespace(void) {
@@ -3622,17 +5300,14 @@ ray_bytes_t ray_get_actor(const char *name, const char *ray_namespace,
         return ray_bytes_t{nullptr, 0};
     }
     try {
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-
-        // 与 `submit_task_and_record` 同一理由：`GetActorId` 背后的
-        // `GetNamedActorHandle`/`SerializeActorHandle` 是短时有界操作，计入在途
-        // （`ray_actor_handle_serialize` 对同一个调用也拿了凭证）。
+        // 先持 `RefCountTicket` 再读 `process_runtime()`。
         RefCountTicket ticket;
         if (!ticket.entered) {
-            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
+            ticket.set_refusal_error();
             return ray_bytes_t{nullptr, 0};
         }
+        auto runtime = runtime_for_call();
+        if (!runtime) return ray_bytes_t{nullptr, 0};
 
         // namespace 允许为空：`NativeTaskSubmitter::GetActor` 在 namespace 为空时用
         // job config 的 namespace 顶替（cpp/src/ray/runtime/task/native_task_submitter.cc:181-186），
@@ -3688,6 +5363,22 @@ int ray_cancel(const char *id_data, size_t id_len, bool force_kill, bool recursi
             return -1;
         }
 
+        // 在持有 `RefCountTicket` 之前完成冷符号解析，确保 ticket 存活期间绝不调 `dlsym()`。
+        std::string sym_err;
+        auto cw_get = rayrust_abi::resolve_core_worker_get(sym_err);
+        auto cw_cancel =
+            cw_get ? rayrust_abi::resolve_core_worker_cancel_task(sym_err) : nullptr;
+        auto st_dtor = cw_cancel ? rayrust_abi::resolve_status_dtor(sym_err) : nullptr;
+        {
+            std::string ignored_err;
+            (void)rayrust_abi::resolve_status_to_string(ignored_err);
+        }
+
+        RefCountTicket ticket;
+        if (!ticket.entered) {
+            ticket.set_refusal_error();
+            return -1;
+        }
         auto runtime = runtime_for_call();
         if (!runtime) return -1;
         if (runtime->IsLocalMode()) {
@@ -3708,23 +5399,12 @@ int ray_cancel(const char *id_data, size_t id_len, bool force_kill, bool recursi
             return -1;
         }
 
-        std::string sym_err;
-        auto cw_get = rayrust_abi::resolve_core_worker_get(sym_err);
-        auto cw_cancel =
-            cw_get ? rayrust_abi::resolve_core_worker_cancel_task(sym_err) : nullptr;
-        auto st_dtor = cw_cancel ? rayrust_abi::resolve_status_dtor(sym_err) : nullptr;
         if (!cw_get || !cw_cancel || !st_dtor) {
             set_last_error(sym_err.c_str());
             return -1;
         }
 
         ray::ObjectID object_id(id_data, id_len);
-        // `CoreWorker::CancelTask` 是短时有界操作，计入在途（与提交路径同一理由）。
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
-            return -1;
-        }
         ray::Status status = cw_cancel(&cw_get(), object_id, force_kill, recursive);
         if (!status.ok()) {
             std::string detail = status.ToString();
@@ -4358,20 +6038,45 @@ void ray_free_bools(bool *ptr) {
 // ─── Error Handling ───────────────────────────────────────────
 
 void ray_last_error_bytes(const char **data, size_t *len) {
-    if (g_last_error_kind == RAY_ERROR_KIND_NONE) {
-        if (data) *data = nullptr;
-        if (len) *len = 0;
+    if (g_fallback_error.kind != RAY_ERROR_KIND_NONE) {
+        if (data) *data = g_fallback_error.data;
+        if (len) *len = g_fallback_error.len;
         return;
     }
-    if (data) *data = g_last_error.data();
-    if (len) *len = g_last_error.size();
+    if (ThreadErrorSlot *slot = try_shared_error_slot(false)) {
+        if (slot->kind != RAY_ERROR_KIND_NONE) {
+            const char *ptr = (slot->len >= sizeof(slot->data) && slot->overflow_data != nullptr)
+                                  ? slot->overflow_data
+                                  : slot->data;
+            if (data) *data = ptr;
+            if (len) *len = slot->len;
+            return;
+        }
+    }
+    if (data) *data = nullptr;
+    if (len) *len = 0;
 }
 
 int ray_last_error_kind(void) {
-    return g_last_error_kind;
+    if (g_fallback_error.kind != RAY_ERROR_KIND_NONE) {
+        return g_fallback_error.kind;
+    }
+    if (ThreadErrorSlot *slot = try_shared_error_slot(false)) {
+        return slot->kind;
+    }
+    return RAY_ERROR_KIND_NONE;
 }
 
 void ray_clear_error(void) {
-    g_last_error.clear();
-    g_last_error_kind = RAY_ERROR_KIND_NONE;
+    if (ThreadErrorSlot *slot = try_shared_error_slot(false)) {
+        if (slot->overflow_data != nullptr) {
+            std::free(slot->overflow_data);
+            slot->overflow_data = nullptr;
+            slot->overflow_cap = 0;
+        }
+        slot->len = 0;
+        slot->kind = RAY_ERROR_KIND_NONE;
+    }
+    g_fallback_error.len = 0;
+    g_fallback_error.kind = RAY_ERROR_KIND_NONE;
 }

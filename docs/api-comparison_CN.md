@@ -68,7 +68,9 @@
 
 | 能力 | Rust（`rayrust`） | Python（`ray`） | C++ SDK（`ray::`） |
 | --- | --- | --- | --- |
-| 声明 Actor | `#[rayrust::actor]` 标注带 `new(...) -> Self` 的固有 `impl` 块 | `@ray.remote class Foo:` | `RAY_REMOTE(Foo::FactoryCreate, &Foo::Method)` |
+| 声明 Actor | `#[rayrust::actor]` 或 `#[rayrust::actor(concurrent)]` 标注带 `new(...) -> Self`（支持同步与 `async fn`）的固有 `impl` 块 | `@ray.remote class Foo:` | `RAY_REMOTE(Foo::FactoryCreate, &Foo::Method)` |
+| 并发只读 / 异步 Actor 方法 | `#[rayrust::actor(concurrent)]` 用读写锁放开 `&self` 并发（要求 `T: Send + Sync + 'static`）；`#[rayrust::actor]` 与 `#[rayrust::actor(concurrent)]` 均支持 `async fn` 构造与成员方法（自动切换为 `tokio::sync::Mutex` / `RwLock`） | `async def` 异步 Actor 方法 / `max_concurrency` 并发执行 | C++ `max_concurrency` 线程并发（需自行同步） |
+| Actor 池 | `ActorPool::new(&ray, actors)`（`submit`、`get_next*`、`get_next_unordered*`、`map*`、`map_unordered*`、`push`、`pop_idle`） | `ray.util.ActorPool(actors)` | 无 |
 | 创建 Actor | `{type}_actor_create(&ray, &opts, ...)` / `ray.actor_create(...)` | `Foo.options(...).remote(...)` | `ray::Actor(Foo::FactoryCreate).Set...().Remote(...)` |
 | 异步调用方法（`'static` future） | `{type}_{method}(&ray, &handle, ...).await` / `ray.actor_call_async(...)` | `actor.method.remote(...)` | 无 |
 | 同步调用方法 | `{type}_{method}_sync(&ray, &handle, ...)` / `ray.actor_call(...)` | `actor.method.remote(...)` | `handle.Task(&Foo::Method).Remote(...)` |
@@ -148,8 +150,9 @@
    - 上游批量 `Get` 在包含异常对象的混合批次上会解引用空 `RayObject` 指针触发崩溃。`rayrust` 先按去重 ID 执行一次 `Wait`，再对每个就绪元素单独执行 `Get`。如果批次级 `Wait` 本身失败（例如某个缺少 owner 的 28 字节 ID 触发 `ObjectUnknownOwner`），调用会直接返回该错误且不带元素下标；`Wait` 成功后，逐项读取阶段会等到全部元素就绪或超时，再按输入顺序返回首个错误，不返回部分结果。
 4. **进入 C++ SDK 前的输入校验**：
    - 二进制 ID 长度（`ObjectID` 28 字节、`ActorID` 16 字节、`PlacementGroupID` 18 字节）、`ActorOptions` 范围（`max_restarts >= -1`、`max_concurrency >= 1`）、`ActorHandle::from_serialized` 的 protobuf 结构与非 nil ID、`RayConfig::address` 格式、`ray_wait` 边界与去重检查、以及字符串内部 NUL 字节，都会在进入 C++ SDK 前拦截，避免触发 `RAY_CHECK` 终止进程（默认返回 `RayError::Ffi`，其中 `register_member_function` 对内部 NUL 字节返回 `RayError::NullByte`）。
-5. **`#[rayrust::actor]` 的并发限制**：
-   - Actor 实例状态包裹在 `Box<std::sync::Mutex<T>>`（要求 `T: Send + 'static`）中。即便把 `ActorOptions::max_concurrency(n)` 设为大于 1，带 `&self` 与 `&mut self` 的方法也会在互斥锁上串行执行，只有不含 `self` 接收者的关联函数可以并发执行。
+5. **`#[rayrust::actor]` 的并发与异步锁模型**：
+   - 默认 `#[rayrust::actor]` 将仅含同步实例方法的 Actor 装在 `Arc<std::sync::Mutex<T>>`（要求 `T: Send + 'static`），即便 `ActorOptions::max_concurrency(n)` 设为大于 1，`&self` 与 `&mut self` 方法也在互斥锁上串行执行（无 `self` 的关联函数可并发）。含 `async fn` 实例方法时切换为 `Arc<tokio::sync::Mutex<T>>`（仍仅要求 `T: Send + 'static`）。
+   - 使用 `#[rayrust::actor(concurrent)]` 时（要求 `T: Send + Sync + 'static`），同步 Actor 使用 `Arc<std::sync::RwLock<T>>`，含 `async fn` 实例方法时使用 `Arc<tokio::sync::RwLock<T>>`：`&self` 方法持读锁并发执行，`&mut self` 方法持写锁独占执行。
 6. **Rust 任务交回 `ObjectRef` ID 的限制**：
    - C++ `TaskExecutor` 返回对象时传入空的嵌套引用表，因此 Rust 任务交回的 ID 字节不会向驱动端传递 owner 信息。如果驱动端 CoreWorker 已知该对象的 owner（例如驱动仍持有原 `ObjectRef`），读取交回的 ID 仍能成功；集群模式下仅当读取方 CoreWorker 缺少 owner 记录时才会返回 `RayError::Ray`（`ObjectUnknownOwner`）。需要共享对象时在驱动端 `put`，或直接返回值本身。
 7. **本地模式差异**：
@@ -163,7 +166,6 @@
 
 以下 Ray Python 或 C++ SDK 能力尚未在 `rayrust` 中暴露：
 - Java 跨语言调用（`JavaFunction`、`JavaActorClass`、`JavaActorMethod`）
-- `ActorPool`、异步 Actor 方法（`#[rayrust::actor]` 当前支持同步方法；`#[rayrust::remote]` 同时支持同步函数与 `async fn`）、以及不经互斥锁串行的并发 `&self` Actor 方法
 - 流式生成器（`yield` 任务 / `ObjectRefGenerator`），以及 Ray Data、Ray Train、Ray Tune、Ray Serve
 - 节点亲和性与 placement group 之外的自定义调度策略、任务自动重试（`max_retries` / `retry_exceptions`），以及 Actor 的 `max_task_retries` / `max_pending_calls`
 - 除 `namespace` 与 `was_current_actor_restarted` 以外的运行时上下文查询（如 `get_job_id`、`get_task_id`、`get_node_id`、`get_actor_id`）

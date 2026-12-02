@@ -575,7 +575,7 @@ pub fn record_worker_metrics(val: f64) -> String {
     format!("ok:{}:{:.2}", WORKER_METRIC_COUNTER.name(), val)
 }
 
-/// 字段直接持有四个指标类型的 actor，验证 `Box<Mutex<MetricActor>>` 下的 `Send + Sync` 与集群录制。
+/// 字段直接持有四个指标类型的 actor，验证 `Arc<std::sync::Mutex<MetricActor>>` 下的 `Send + Sync` 与集群录制。
 struct MetricActor {
     total: f64,
     gauge: rayrust::Gauge,
@@ -647,5 +647,521 @@ impl MetricActor {
         self.counter
             .inc(value, &[("actor", "metric_actor")])
             .map_err(|e| e.to_string())
+    }
+}
+
+// ─── 并发读与异步 Actor 测试用定义 ───────────────────────────
+
+/// 验证 `#[rayrust::actor(concurrent)]` 下同步 `&self` 可并行、`&mut self` 保持独占。
+struct ConcurrentReaderActor {
+    value: i64,
+    in_flight: std::sync::atomic::AtomicI64,
+    peak_in_flight: std::sync::atomic::AtomicI64,
+    active_writers: std::sync::atomic::AtomicI64,
+}
+
+#[rayrust::actor(concurrent)]
+impl ConcurrentReaderActor {
+    fn new(start: i64) -> Self {
+        ConcurrentReaderActor {
+            value: start,
+            in_flight: std::sync::atomic::AtomicI64::new(0),
+            peak_in_flight: std::sync::atomic::AtomicI64::new(0),
+            active_writers: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    fn read_delayed(&self, sleep_ms: u64) -> (i64, i64) {
+        use std::sync::atomic::Ordering;
+        assert_eq!(
+            self.active_writers.load(Ordering::SeqCst),
+            0,
+            "reader observed active writer"
+        );
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        assert_eq!(
+            self.active_writers.load(Ordering::SeqCst),
+            0,
+            "reader observed active writer after sleep"
+        );
+        let res = (self.value, self.peak_in_flight.load(Ordering::SeqCst));
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        res
+    }
+
+    fn write_delayed(&mut self, delta: i64, sleep_ms: u64) -> i64 {
+        use std::sync::atomic::Ordering;
+        let w = self.active_writers.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_eq!(w, 1, "concurrent writers observed");
+        assert_eq!(
+            self.in_flight.load(Ordering::SeqCst),
+            0,
+            "writer observed active reader"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        self.value += delta;
+        let val = self.value;
+        assert_eq!(
+            self.in_flight.load(Ordering::SeqCst),
+            0,
+            "writer observed active reader after sleep"
+        );
+        self.active_writers.fetch_sub(1, Ordering::SeqCst);
+        val
+    }
+
+    fn get(&self) -> i64 {
+        self.value
+    }
+}
+
+/// 验证默认 `#[rayrust::actor]` 下的 `async fn new`、异步读写、同步混合方法、panic 恢复与 `exit_actor()`。
+struct AsyncActor {
+    value: i64,
+    in_flight: std::sync::atomic::AtomicI64,
+    peak_in_flight: std::sync::atomic::AtomicI64,
+}
+
+#[rayrust::actor]
+impl AsyncActor {
+    async fn new(start: i64) -> Self {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        AsyncActor {
+            value: start,
+            in_flight: std::sync::atomic::AtomicI64::new(0),
+            peak_in_flight: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    async fn add_delayed(&mut self, n: i64, delay_ms: u64) -> i64 {
+        use std::sync::atomic::Ordering;
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+        assert_eq!(cur, 1, "exclusive AsyncActor observed overlap");
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        self.value += n;
+        let val = self.value;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        val
+    }
+
+    async fn get_delayed(&self, delay_ms: u64) -> i64 {
+        use std::sync::atomic::Ordering;
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+        assert_eq!(cur, 1, "exclusive AsyncActor observed overlap");
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        let val = self.value;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        val
+    }
+
+    fn get_sync(&self) -> i64 {
+        self.value
+    }
+
+    async fn panic_async(&mut self, msg: String) -> i64 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        panic!("{}", msg);
+    }
+
+    async fn exit_async(&self) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        rayrust::exit_actor();
+    }
+
+    /// 跨动态库重入防死锁回归辅助方法：在 `spawn_in_actor_context` 派生的子任务中通过
+    /// 原始 `ray_actor_call` 回调回宿主可执行文件里的已加锁 actor，返回解码文本（预期为
+    /// 本地模式 PackError 包含 "not reentrant"）而不永久阻塞。
+    async fn spawn_callback_to_actor(&self, actor_id: Vec<u8>, method_name: String) -> String {
+        rayrust::spawn_in_actor_context(async move {
+            let method_c = std::ffi::CString::new(method_name).expect("valid method name");
+            let mut obj_bytes = unsafe {
+                rayrust::sys::ray_actor_call(
+                    actor_id.as_ptr() as *const std::os::raw::c_char,
+                    actor_id.len(),
+                    method_c.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            assert!(
+                !obj_bytes.data.is_null() && obj_bytes.len > 0,
+                "expected local ray_actor_call to return packed result object id"
+            );
+            let obj_id = unsafe {
+                std::slice::from_raw_parts(obj_bytes.data as *const u8, obj_bytes.len).to_vec()
+            };
+            unsafe {
+                rayrust::sys::ray_free_bytes(&mut obj_bytes);
+            }
+            let mut payload = unsafe {
+                rayrust::sys::ray_get(
+                    obj_id.as_ptr() as *const std::os::raw::c_char,
+                    obj_id.len(),
+                    5_000,
+                )
+            };
+            assert!(
+                !payload.data.is_null() && payload.len > 0,
+                "expected local ray_get to return packed callback error payload"
+            );
+            let text = unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    payload.data as *const u8,
+                    payload.len,
+                ))
+                .into_owned()
+            };
+            unsafe {
+                rayrust::sys::ray_free_bytes(&mut payload);
+            }
+            text
+        })
+        .await
+        .expect("spawn_in_actor_context child join")
+    }
+}
+
+/// 验证 `#[rayrust::actor(concurrent)]` 下 `async fn(&self)` 跨 `.await` 并行与 `async fn(&mut self)` 独占。
+struct ConcurrentAsyncActor {
+    value: i64,
+    in_flight: std::sync::atomic::AtomicI64,
+    peak_in_flight: std::sync::atomic::AtomicI64,
+    active_writers: std::sync::atomic::AtomicI64,
+}
+
+#[rayrust::actor(concurrent)]
+impl ConcurrentAsyncActor {
+    async fn new(start: i64) -> Self {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        ConcurrentAsyncActor {
+            value: start,
+            in_flight: std::sync::atomic::AtomicI64::new(0),
+            peak_in_flight: std::sync::atomic::AtomicI64::new(0),
+            active_writers: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    async fn read_delayed(&self, delay_ms: u64) -> (i64, i64) {
+        use std::sync::atomic::Ordering;
+        assert_eq!(
+            self.active_writers.load(Ordering::SeqCst),
+            0,
+            "async reader observed active writer"
+        );
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        assert_eq!(
+            self.active_writers.load(Ordering::SeqCst),
+            0,
+            "async reader observed active writer after await"
+        );
+        let res = (self.value, self.peak_in_flight.load(Ordering::SeqCst));
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        res
+    }
+
+    async fn write_delayed(&mut self, delta: i64, delay_ms: u64) -> i64 {
+        use std::sync::atomic::Ordering;
+        let w = self.active_writers.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_eq!(w, 1, "concurrent async writers observed");
+        assert_eq!(
+            self.in_flight.load(Ordering::SeqCst),
+            0,
+            "async writer observed active reader"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        self.value += delta;
+        let val = self.value;
+        assert_eq!(
+            self.in_flight.load(Ordering::SeqCst),
+            0,
+            "async writer observed active reader after await"
+        );
+        self.active_writers.fetch_sub(1, Ordering::SeqCst);
+        val
+    }
+
+    fn snapshot(&self) -> i64 {
+        self.value
+    }
+}
+
+/// 确定性锁门控测试用 peer actor：供跨 `.so` 构造函数竞争测试使用，
+/// `hold_write_until_released` 获取写锁后发送就绪信号并等待显式释放，消除固定 sleep 竞态。
+static WORKER_CTOR_PEER_GATE: std::sync::Mutex<
+    Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+> = std::sync::Mutex::new(None);
+static WORKER_CTOR_PEER_RELEASE: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>> =
+    std::sync::Mutex::new(None);
+static WORKER_CTOR_PEER_LOCKED_RX: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+struct CtorContendedPeerActor {
+    value: i64,
+}
+
+#[rayrust::actor(concurrent)]
+impl CtorContendedPeerActor {
+    fn new(start: i64) -> Self {
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *WORKER_CTOR_PEER_GATE.lock().unwrap() = Some((locked_tx, release_rx));
+        *WORKER_CTOR_PEER_LOCKED_RX.lock().unwrap() = Some(locked_rx);
+        *WORKER_CTOR_PEER_RELEASE.lock().unwrap() = Some(release_tx);
+        Self { value: start }
+    }
+
+    fn hold_write_until_released(&mut self, delta: i64) -> i64 {
+        let (locked_tx, release_rx) = WORKER_CTOR_PEER_GATE
+            .lock()
+            .unwrap()
+            .take()
+            .expect("WORKER_CTOR_PEER_GATE installed");
+        let _ = locked_tx.send(());
+        // 严格持锁直到驱动端显式调用 `release_write()`，不因短暂调度抖动提前释放。
+        let _ = release_rx.recv();
+        self.value += delta;
+        self.value
+    }
+
+    fn wait_locked() {
+        let rx = WORKER_CTOR_PEER_LOCKED_RX
+            .lock()
+            .unwrap()
+            .take()
+            .expect("WORKER_CTOR_PEER_LOCKED_RX installed");
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("writer must acquire write lock");
+    }
+
+    fn release_write() {
+        if let Some(tx) = WORKER_CTOR_PEER_RELEASE.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }
+
+    fn get(&self) -> i64 {
+        self.value
+    }
+}
+
+/// 跨动态库构造函数执行器标记回归测试用 actor：
+/// 构造函数内通过 C ABI 同步调用另一个正被竞争的 peer actor，验证驱动端 `current_thread`
+/// Tokio 上执行 `actor_create` 时，执行器标记经 `ProcessContextHub` 透传进 worker `.so`，
+/// peer 锁竞争立即返回非阻塞错误而非卡死驱动执行器。
+struct CtorContendedCallerActor {
+    probe_msg: String,
+}
+
+#[rayrust::actor]
+impl CtorContendedCallerActor {
+    fn new(peer_actor_id: Vec<u8>, peer_method: String) -> Self {
+        let method_c = std::ffi::CString::new(peer_method).expect("valid peer method");
+        let mut obj_bytes = unsafe {
+            rayrust::sys::ray_actor_call(
+                peer_actor_id.as_ptr() as *const std::os::raw::c_char,
+                peer_actor_id.len(),
+                method_c.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert!(
+            !obj_bytes.data.is_null() && obj_bytes.len > 0,
+            "expected local ray_actor_call from worker ctor to return packed result object id"
+        );
+        let obj_id = unsafe {
+            std::slice::from_raw_parts(obj_bytes.data as *const u8, obj_bytes.len).to_vec()
+        };
+        unsafe {
+            rayrust::sys::ray_free_bytes(&mut obj_bytes);
+        }
+        let mut payload = unsafe {
+            rayrust::sys::ray_get(
+                obj_id.as_ptr() as *const std::os::raw::c_char,
+                obj_id.len(),
+                5_000,
+            )
+        };
+        assert!(
+            !payload.data.is_null() && payload.len > 0,
+            "expected local ray_get from worker ctor to return packed payload"
+        );
+        let probe_msg = unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(
+                payload.data as *const u8,
+                payload.len,
+            ))
+            .into_owned()
+        };
+        unsafe {
+            rayrust::sys::ray_free_bytes(&mut payload);
+        }
+        Self { probe_msg }
+    }
+
+    fn probe_msg(&self) -> String {
+        self.probe_msg.clone()
+    }
+}
+
+unsafe extern "C" fn __rayrust_test_post_init_dummy_cb(
+    _args: *const rayrust::sys::RayBytes,
+    _num_args: usize,
+) -> rayrust::sys::RayCallbackResult {
+    rayrust::sys::RayCallbackResult {
+        status: rayrust::sys::RAY_CALLBACK_OK,
+        data: std::ptr::null(),
+        len: 0,
+    }
+}
+
+/// 跨动态库共享 hub 身份 + worker 率先提交回归测试辅助入口：
+/// 断言主进程在 `dlopen` 之前分配的 `host_token` 在 worker `.so` 首次访问时即为存活，
+/// 再由 worker `.so` 率先经自身 C ABI 提交本地任务。
+#[no_mangle]
+pub extern "C" fn __rayrust_test_late_worker_submit_first(host_token: u64) -> i64 {
+    assert!(
+        unsafe { rayrust::sys::ray_ctx_is_token_live(host_token) },
+        "worker .so must observe host-allocated token on first access (same ProcessContextHub)"
+    );
+    let fn_c = std::ffi::CString::new("soundness_echo_i32").expect("valid fn name");
+    let arg_bytes = rayrust::serialize(&123i32).expect("serialize 123");
+    let args = [rayrust::sys::RayBytes {
+        data: arg_bytes.as_ptr() as *const std::os::raw::c_char,
+        len: arg_bytes.len(),
+    }];
+    let mut obj_bytes = unsafe {
+        rayrust::sys::ray_task_call_with_options(
+            fn_c.as_ptr(),
+            args.as_ptr(),
+            args.len(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert!(
+        !obj_bytes.data.is_null() && obj_bytes.len > 0,
+        "late-loaded worker first local task submission failed"
+    );
+    let obj_id =
+        unsafe { std::slice::from_raw_parts(obj_bytes.data as *const u8, obj_bytes.len).to_vec() };
+    unsafe {
+        rayrust::sys::ray_free_bytes(&mut obj_bytes);
+    }
+    let mut payload = unsafe {
+        rayrust::sys::ray_get(
+            obj_id.as_ptr() as *const std::os::raw::c_char,
+            obj_id.len(),
+            5_000,
+        )
+    };
+    assert!(
+        !payload.data.is_null() && payload.len > 0,
+        "late-loaded worker first local task ray_get failed"
+    );
+    let bytes =
+        unsafe { std::slice::from_raw_parts(payload.data as *const u8, payload.len).to_vec() };
+    unsafe {
+        rayrust::sys::ray_free_bytes(&mut payload);
+    }
+    i64::from(rayrust::deserialize::<i32>(&bytes).expect("deserialize echo_i32"))
+}
+
+static WORKER_DRAIN_TASK_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 跨镜像 `ray_shutdown` 排空回归测试任务：延迟 80ms 后置位 `WORKER_DRAIN_TASK_DONE`。
+#[rayrust::remote]
+pub fn worker_drain_sleep_task() -> i32 {
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    WORKER_DRAIN_TASK_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+    1
+}
+
+/// 由 worker `.so` 经自身 C ABI 异步提交一个未等待的本地任务（不调用 `ray_get`），
+/// 用于验证宿主 `ray_shutdown()` 会排空跨镜像提交的在途本地任务。
+#[no_mangle]
+pub extern "C" fn __rayrust_test_worker_submit_unawaited() {
+    WORKER_DRAIN_TASK_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
+    let fn_c = std::ffi::CString::new("worker_drain_sleep_task").expect("valid fn name");
+    let mut obj_bytes = unsafe {
+        rayrust::sys::ray_task_call_with_options(
+            fn_c.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert!(
+        !obj_bytes.data.is_null() && obj_bytes.len > 0,
+        "worker unawaited local task submission failed"
+    );
+    unsafe {
+        rayrust::sys::ray_free_bytes(&mut obj_bytes);
+    }
+}
+
+/// 查询 `worker_drain_sleep_task` 是否已在 `ray_shutdown` 返回前完成执行。
+#[no_mangle]
+pub extern "C" fn __rayrust_test_worker_drain_done() -> bool {
+    WORKER_DRAIN_TASK_DONE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 在宿主 `ray_shutdown()` 关门之后从 worker `.so` 调用 `ray_put`，
+/// 验证全进程共享 `RuntimeGate` 立即拒绝并返回关闭错误（而非“未初始化”）。
+#[no_mangle]
+pub extern "C" fn __rayrust_test_worker_put_while_closed() -> bool {
+    let payload = rayrust::serialize(&42i32).expect("serialize 42");
+    let res = unsafe {
+        rayrust::sys::ray_put(
+            payload.as_ptr() as *const std::os::raw::c_char,
+            payload.len(),
+        )
+    };
+    if !res.data.is_null() {
+        let mut owned = res;
+        unsafe {
+            rayrust::sys::ray_free_bytes(&mut owned);
+        }
+        return false;
+    }
+    let kind = rayrust::sys::ErrorKind::from_raw(unsafe { rayrust::sys::ray_last_error_kind() });
+    let mut ptr: *const std::os::raw::c_char = std::ptr::null();
+    let mut len: usize = 0;
+    unsafe {
+        rayrust::sys::ray_last_error_bytes(&mut ptr, &mut len);
+    }
+    let msg = if !ptr.is_null() && len > 0 {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) })
+            .into_owned()
+    } else {
+        String::new()
+    };
+    kind == rayrust::sys::ErrorKind::Runtime && msg.contains("shutting down or has shut down")
+}
+
+/// 初始化后拒绝注册回归测试辅助入口：在 `Ray::local()` 之后从 worker `.so` 尝试注册新函数，
+/// 应被守卫拒绝且不写入 `FunctionManager`。
+#[no_mangle]
+pub extern "C" fn __rayrust_test_post_init_register_rejected() {
+    let rejected_fn = std::ffi::CString::new("__rayrust_post_init_rejected_worker_fn").unwrap();
+    unsafe {
+        rayrust::sys::ray_register_function(rejected_fn.as_ptr(), __rayrust_test_post_init_dummy_cb);
     }
 }

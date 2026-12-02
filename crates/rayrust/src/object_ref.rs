@@ -470,17 +470,18 @@ impl<T> ObjectRef<T> {
     where
         T: serde::de::DeserializeOwned + Send + 'static,
     {
+        check_epoch(self.epoch)?;
         let id = self.id.clone();
         let epoch = self.epoch;
         let is_xlang = self.is_xlang;
         let timeout_ms = crate::runtime::duration_to_ms(timeout);
-        tokio::task::spawn_blocking(move || {
+        let held_actors = crate::callback::snapshot_held_actors();
+        crate::runtime::run_blocking_submission(held_actors, "get", move || {
             check_epoch(epoch)?;
             let guard = crate::runtime::get_raw_timeout(&id, timeout_ms)?;
             decode_value(guard.as_slice(), is_xlang)
         })
         .await
-        .map_err(|e| RayError::Runtime(format!("spawn_blocking join error: {}", e)))?
     }
 
     /// Asynchronously retrieve the object as a generic msgpack Value.
@@ -497,17 +498,18 @@ impl<T> ObjectRef<T> {
         &self,
         timeout: std::time::Duration,
     ) -> Result<rmpv::Value, RayError> {
+        check_epoch(self.epoch)?;
         let id = self.id.clone();
         let epoch = self.epoch;
         let is_xlang = self.is_xlang;
         let timeout_ms = crate::runtime::duration_to_ms(timeout);
-        tokio::task::spawn_blocking(move || {
+        let held_actors = crate::callback::snapshot_held_actors();
+        crate::runtime::run_blocking_submission(held_actors, "get_value", move || {
             check_epoch(epoch)?;
             let guard = crate::runtime::get_raw_timeout(&id, timeout_ms)?;
             decode_value_generic(guard.as_slice(), is_xlang)
         })
         .await
-        .map_err(|e| RayError::Runtime(format!("spawn_blocking join error: {}", e)))?
     }
 
     /// Get raw bytes from the object store (useful for debugging or handling

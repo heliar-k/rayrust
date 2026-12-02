@@ -441,33 +441,61 @@ using StatusDtorFn = void (*)(ray::Status *);
 using StatusToStringFn = std::string (*)(const ray::Status *);
 
 template <typename FnPtr>
-inline FnPtr resolve_cached(std::atomic<FnPtr> &slot,
+struct CachedSymbol {
+    // 0 = 未解析，1 = 命中（fn 有效），2 = 未命中（err 有效）
+    std::atomic<uint8_t> state{0};
+    std::atomic<FnPtr> fn{nullptr};
+    std::mutex err_mutex;
+    std::string err;
+};
+
+template <typename FnPtr>
+inline FnPtr resolve_cached(CachedSymbol<FnPtr> &cache,
                             const char *mangled,
                             const char *human,
                             std::string &err_out) {
-    FnPtr cached = slot.load(std::memory_order_acquire);
-    if (cached != nullptr) {
-        return cached;
+    uint8_t st = cache.state.load(std::memory_order_acquire);
+    if (st == 1) {
+        return cache.fn.load(std::memory_order_relaxed);
     }
-    void *raw = resolve_private_symbol(mangled, human, err_out);
-    if (raw == nullptr) {
+    if (st == 2) {
+        std::lock_guard<std::mutex> lock(cache.err_mutex);
+        err_out = cache.err;
         return nullptr;
     }
-    FnPtr resolved = reinterpret_cast<FnPtr>(raw);
-    slot.store(resolved, std::memory_order_release);
-    return resolved;
+    // 绝不持有任何互斥锁或 once_flag 调用 dlsym()，避免与持有 glibc dl_load_lock
+    // 的 dlopen() 构造器形成循环等待。
+    std::string local_err;
+    void *raw = resolve_private_symbol(mangled, human, local_err);
+    if (raw != nullptr) {
+        FnPtr resolved = reinterpret_cast<FnPtr>(raw);
+        cache.fn.store(resolved, std::memory_order_relaxed);
+        cache.state.store(1, std::memory_order_release);
+        return resolved;
+    }
+    {
+        std::lock_guard<std::mutex> lock(cache.err_mutex);
+        if (cache.err.empty()) {
+            cache.err = local_err;
+        }
+        err_out = cache.err;
+    }
+    uint8_t expected = 0;
+    cache.state.compare_exchange_strong(
+        expected, 2, std::memory_order_release, std::memory_order_acquire);
+    return nullptr;
 }
 
 inline GetFunctionManagerFn resolve_get_function_manager(std::string &err_out) {
-    static std::atomic<GetFunctionManagerFn> slot{nullptr};
+    static CachedSymbol<GetFunctionManagerFn> cache;
     return resolve_cached(
-        slot, kSymGetFunctionManager, kHumanGetFunctionManager, err_out);
+        cache, kSymGetFunctionManager, kHumanGetFunctionManager, err_out);
 }
 
 inline AbstractRayRuntimeGetInstanceFn resolve_abstract_runtime_get_instance(
     std::string &err_out) {
-    static std::atomic<AbstractRayRuntimeGetInstanceFn> slot{nullptr};
-    return resolve_cached(slot,
+    static CachedSymbol<AbstractRayRuntimeGetInstanceFn> cache;
+    return resolve_cached(cache,
                           kSymAbstractRayRuntimeGetInstance,
                           kHumanAbstractRayRuntimeGetInstance,
                           err_out);
@@ -475,23 +503,23 @@ inline AbstractRayRuntimeGetInstanceFn resolve_abstract_runtime_get_instance(
 
 inline AbstractRayRuntimeGetGsaFn resolve_abstract_runtime_get_gsa(
     std::string &err_out) {
-    static std::atomic<AbstractRayRuntimeGetGsaFn> slot{nullptr};
+    static CachedSymbol<AbstractRayRuntimeGetGsaFn> cache;
     return resolve_cached(
-        slot, kSymAbstractRayRuntimeGetGsa, kHumanAbstractRayRuntimeGetGsa, err_out);
+        cache, kSymAbstractRayRuntimeGetGsa, kHumanAbstractRayRuntimeGetGsa, err_out);
 }
 
 inline GlobalStateAccessorGetInternalKVFn resolve_gsa_get_internal_kv(
     std::string &err_out) {
-    static std::atomic<GlobalStateAccessorGetInternalKVFn> slot{nullptr};
-    return resolve_cached(slot,
+    static CachedSymbol<GlobalStateAccessorGetInternalKVFn> cache;
+    return resolve_cached(cache,
                           kSymGlobalStateAccessorGetInternalKV,
                           kHumanGlobalStateAccessorGetInternalKV,
                           err_out);
 }
 
 inline GlobalStateAccessorDtorFn resolve_gsa_dtor(std::string &err_out) {
-    static std::atomic<GlobalStateAccessorDtorFn> slot{nullptr};
-    return resolve_cached(slot,
+    static CachedSymbol<GlobalStateAccessorDtorFn> cache;
+    return resolve_cached(cache,
                           kSymGlobalStateAccessorDtor,
                           kHumanGlobalStateAccessorDtor,
                           err_out);
@@ -499,40 +527,40 @@ inline GlobalStateAccessorDtorFn resolve_gsa_dtor(std::string &err_out) {
 
 inline CoreWorkerProcessIsInitializedFn resolve_core_worker_is_initialized(
     std::string &err_out) {
-    static std::atomic<CoreWorkerProcessIsInitializedFn> slot{nullptr};
-    return resolve_cached(slot,
+    static CachedSymbol<CoreWorkerProcessIsInitializedFn> cache;
+    return resolve_cached(cache,
                           kSymCoreWorkerProcessIsInitialized,
                           kHumanCoreWorkerProcessIsInitialized,
                           err_out);
 }
 
 inline CoreWorkerProcessGetCoreWorkerFn resolve_core_worker_get(std::string &err_out) {
-    static std::atomic<CoreWorkerProcessGetCoreWorkerFn> slot{nullptr};
-    return resolve_cached(slot,
+    static CachedSymbol<CoreWorkerProcessGetCoreWorkerFn> cache;
+    return resolve_cached(cache,
                           kSymCoreWorkerProcessGetCoreWorker,
                           kHumanCoreWorkerProcessGetCoreWorker,
                           err_out);
 }
 
 inline CoreWorkerPutFn resolve_core_worker_put(std::string &err_out) {
-    static std::atomic<CoreWorkerPutFn> slot{nullptr};
-    return resolve_cached(slot, kSymCoreWorkerPut, kHumanCoreWorkerPut, err_out);
+    static CachedSymbol<CoreWorkerPutFn> cache;
+    return resolve_cached(cache, kSymCoreWorkerPut, kHumanCoreWorkerPut, err_out);
 }
 
 inline CoreWorkerCancelTaskFn resolve_core_worker_cancel_task(std::string &err_out) {
-    static std::atomic<CoreWorkerCancelTaskFn> slot{nullptr};
+    static CachedSymbol<CoreWorkerCancelTaskFn> cache;
     return resolve_cached(
-        slot, kSymCoreWorkerCancelTask, kHumanCoreWorkerCancelTask, err_out);
+        cache, kSymCoreWorkerCancelTask, kHumanCoreWorkerCancelTask, err_out);
 }
 
 inline StatusDtorFn resolve_status_dtor(std::string &err_out) {
-    static std::atomic<StatusDtorFn> slot{nullptr};
-    return resolve_cached(slot, kSymStatusDtor, kHumanStatusDtor, err_out);
+    static CachedSymbol<StatusDtorFn> cache;
+    return resolve_cached(cache, kSymStatusDtor, kHumanStatusDtor, err_out);
 }
 
 inline StatusToStringFn resolve_status_to_string(std::string &err_out) {
-    static std::atomic<StatusToStringFn> slot{nullptr};
-    return resolve_cached(slot, kSymStatusToString, kHumanStatusToString, err_out);
+    static CachedSymbol<StatusToStringFn> cache;
+    return resolve_cached(cache, kSymStatusToString, kHumanStatusToString, err_out);
 }
 
 /// Empty deleter matching the layout and Itanium `sret` return convention of
@@ -584,9 +612,9 @@ using ProcessHelperCreateGsaFn = OwnedGlobalStateAccessor (*)(
 
 inline ProcessHelperCreateGsaFn resolve_process_helper_create_gsa(
     std::string &err_out) {
-    static std::atomic<ProcessHelperCreateGsaFn> slot{nullptr};
+    static CachedSymbol<ProcessHelperCreateGsaFn> cache;
     return resolve_cached(
-        slot, kSymProcessHelperCreateGsa, kHumanProcessHelperCreateGsa, err_out);
+        cache, kSymProcessHelperCreateGsa, kHumanProcessHelperCreateGsa, err_out);
 }
 
 inline bool create_temp_global_state_accessor(const std::string &gcs_host,

@@ -33,7 +33,8 @@
 //! 4. 两个引用计数入口（`ray_add_local_reference`、`ray_remove_local_reference`）在关闭
 //!    后返回 0，且 `ray_last_error_bytes()` 写出空指针与零长度。
 //! 5. `ray_is_local_mode()` 以及指标构造/名称读取/销毁入口（`ray_gauge_create`、
-//!    `ray_metric_get_name`、`ray_metric_destroy`）在关闭后不受关闭闸门拒绝且不记录错误。
+//!    `ray_metric_get_name`、`ray_metric_destroy`）在关闭后不受关闭闸门拒绝且不记录错误；
+//!    运行模式在关闭完成之后复位为 `false`，两种模式下都这样回答。
 //! 6. 关闭进行中的拒绝（仅在 local 模式运行）：提交一个 `sleep_for(1.5)` 任务，在另一
 //!    个线程释放句柄触发本地排空，主线程等待 300 ms 后调用 `ray_put`、`ray_put_xlang` 与
 //!    `ray_gauge_set`，验证排空期间已被关闭闸门以 `RAY_ERROR_KIND_RUNTIME` 拒绝，随后会合
@@ -616,7 +617,7 @@ fn main() {
         ));
     }
 
-    // 5. ray_is_local_mode() 仍然答得出
+    // 5. ray_is_local_mode() 仍然答得出，关闭完成后复位为 false
     println!("\n--- 5. ray_is_local_mode() stays readable without error ---");
     sys::clear_error();
     let reported_local = unsafe { sys::ray_is_local_mode() };
@@ -629,10 +630,10 @@ fn main() {
         err_mode.is_null(),
         err_mode_len
     );
-    if reported_local != is_local || !err_mode.is_null() || err_mode_len != 0 {
+    if reported_local || !err_mode.is_null() || err_mode_len != 0 {
         fail(format!(
-            "ray_is_local_mode expected {} with no error, got {}, len={}, err={:?}",
-            is_local,
+            "ray_is_local_mode expected false after shutdown with no error, got {}, len={}, \
+             err={:?}",
             reported_local,
             err_mode_len,
             sys::last_error()

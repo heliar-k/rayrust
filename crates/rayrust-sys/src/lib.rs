@@ -68,6 +68,16 @@ pub struct RayCallbackResult {
     pub len: usize,
 }
 
+/// Entry in the process-wide shared per-thread actor-lock reentrancy table.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RayHeldActorEntry {
+    /// Registered actor state handle ID.
+    pub actor_id: u64,
+    /// Process-wide live token ID tied to the owning lock guard.
+    pub token_id: u64,
+}
+
 /// Callback completed normally (`data`/`len` holds msgpack return bytes).
 pub const RAY_CALLBACK_OK: c_int = 0;
 /// Callback failed or panicked (`data`/`len` holds UTF-8 error text).
@@ -231,17 +241,67 @@ extern "C" {
     /// Register a free Rust remote task callback with Ray's `FunctionManager`.
     pub fn ray_register_function(
         func_name: *const c_char,
-        callback: extern "C" fn(args: *const RayBytes, arg_count: usize) -> RayCallbackResult,
+        callback: unsafe extern "C" fn(args: *const RayBytes, arg_count: usize) -> RayCallbackResult,
     );
     /// Register an actor member function callback with Ray's `FunctionManager`.
     pub fn ray_register_member_function(
         func_name: *const c_char,
-        callback: extern "C" fn(
+        callback: unsafe extern "C" fn(
             actor_ptr: u64,
             args: *const RayBytes,
             arg_count: usize,
         ) -> RayCallbackResult,
     );
+    /// Allocate a process-wide monotonically increasing, non-zero, never-reused actor state ID
+    /// shared across the host binary and all `dlopen`-loaded Rust worker libraries.
+    ///
+    /// Returns `0` if startup initialization of the shared counter failed or allocation throws.
+    pub fn ray_next_actor_state_id() -> u64;
+    /// Invoke `__rayrust_internal_release_all_actor_ptrs` in every loaded shared library
+    /// (such as `dlopen`-loaded Rust worker `.so` libraries) in the current process.
+    pub fn ray_run_actor_cleanup_hooks();
+    /// Allocate a process-wide live token ID (non-zero, never reused).
+    pub fn ray_ctx_alloc_token() -> u64;
+    /// Mark a previously allocated live token ID as expired.
+    pub fn ray_ctx_release_token(token_id: u64);
+    /// Return whether `token_id` is currently live in the shared process context.
+    pub fn ray_ctx_is_token_live(token_id: u64) -> bool;
+    /// Check reentrancy on the current OS thread and push `(actor_id, token_id)` if not held.
+    pub fn ray_ctx_held_actor_try_push(actor_id: u64, token_id: u64) -> bool;
+    /// Remove `(actor_id, token_id)` from the current OS thread's held-actor list.
+    pub fn ray_ctx_held_actor_pop(actor_id: u64, token_id: u64);
+    /// Snapshot the current OS thread's live held-actor entries as raw `RayHeldActorEntry` bytes.
+    pub fn ray_ctx_held_actor_snapshot() -> RayBytes;
+    /// Swap (or merge into) the current OS thread's held-actor list and return previous bytes.
+    pub fn ray_ctx_held_actor_swap(
+        entries: *const RayHeldActorEntry,
+        count: usize,
+        merge: bool,
+    ) -> RayBytes;
+    /// Snapshot the current OS thread's live callback/permit token IDs as raw `u64` bytes.
+    pub fn ray_ctx_cb_tokens_snapshot() -> RayBytes;
+    /// Swap (or merge into) the current OS thread's callback/permit token list and return previous bytes.
+    pub fn ray_ctx_cb_tokens_swap(tokens: *const u64, count: usize, merge: bool) -> RayBytes;
+    /// Increment the shared cross-dylib Tokio-executor depth for the current OS thread.
+    pub fn ray_ctx_executor_enter();
+    /// Decrement the shared cross-dylib Tokio-executor depth for the current OS thread.
+    pub fn ray_ctx_executor_leave();
+    /// Return whether the current OS thread is marked as running inline from a Tokio executor thread.
+    pub fn ray_ctx_is_on_tokio_executor() -> bool;
+    /// Replace the shared cross-dylib blocking-context depth for the current OS thread.
+    pub fn ray_ctx_blocking_depth_swap(new_depth: u32) -> u32;
+    /// Return the shared cross-dylib blocking-context depth for the current OS thread.
+    pub fn ray_ctx_blocking_depth_get() -> u32;
+    /// Return whether the current OS thread already has native-destructor-safe cleanup.
+    pub fn ray_ctx_has_thread_cleanup_key() -> bool;
+    /// Bind the current OS thread's context lifetime to a parent-owned `scope_token` and return its opaque thread key.
+    pub fn ray_ctx_bind_thread_scope(scope_token: u64) -> u64;
+    /// Purge all context entries for `tid` if still bound to `scope_token`.
+    pub fn ray_ctx_purge_thread_scope(tid: u64, scope_token: u64);
+    /// Finalize per-thread cross-dylib context cleanup for a detached OS thread
+    /// (clearing depth/scope immediately and indexing any still-live parent tokens
+    /// for O(1) amortized reaping upon token release).
+    pub fn ray_ctx_clear_current_thread();
 
     // Misc
     /// Return whether the currently executing actor was restarted.

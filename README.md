@@ -16,7 +16,8 @@ rayrust wraps the Ray C++ SDK (`libray_api.so`) via a C ABI layer, providing idi
 | `get_many_async` / `get_many_timeout_async` / `wait_async` (batch get and `Wait` on the tokio blocking pool) | ✅ | ✅ |
 | `#[remote]` sync task | ✅ | ✅ |
 | `#[remote]` async task (persistent runtime) | ✅ | ✅ |
-| `#[actor]` macro (auto-generate factory + methods) | ✅ | ✅ |
+| `#[actor]` / `#[actor(concurrent)]` macro (auto-generate factory + sync/`async fn` methods, optional `RwLock` concurrent `&self`) | ✅ | ✅ |
+| `ActorPool` (sync `submit`, sync/async `get_next*`/`get_next_unordered*`/`map*`/`map_unordered*`) | ✅ | ✅ |
 | `actor_call_async` (non-blocking) | ✅ | ✅ |
 | `get_async` (bounded `Get` on the tokio blocking pool) | ✅ | ✅ |
 | Python task (cross-language, complex types) | ✅ | ✅ |
@@ -166,6 +167,62 @@ async fn main() -> Result<(), RayError> {
     Ok(())
 }
 ```
+
+`#[rayrust::actor]` covers two further capabilities for instance methods:
+
+- **`async fn` methods.** `new` and instance methods may be `async fn`. As soon as one instance method is `async`, the actor state moves from `std::sync::Mutex` to `tokio::sync::Mutex` so the lock can be held across `.await`; synchronous methods in the same `impl` block take that same lock.
+- **`#[rayrust::actor(concurrent)]`.** The state moves to a read-write lock (`std::sync::RwLock`, or `tokio::sync::RwLock` when an instance method is `async`) and `T` gains a `Sync` bound, so `&self` calls share the read lock and run in parallel up to `ActorOptions::max_concurrency`, while `&mut self` calls take the write lock and stay exclusive.
+
+Both forms generate the same callers as the default mode: `{type}_{method}(&ray, &handle, args...)` returns a future, and `{type}_{method}_sync(...)` submits synchronously.
+
+```rust
+struct SharedCounter { value: i64 }
+
+#[rayrust::actor(concurrent)]
+impl SharedCounter {
+    async fn new(start: i64) -> Self {
+        SharedCounter { value: start }
+    }
+
+    async fn get(&self) -> i64 {
+        self.value
+    }
+
+    async fn add(&mut self, n: i64) -> i64 {
+        self.value += n;
+        self.value
+    }
+}
+
+let opts = ActorOptions::new().max_concurrency(4);
+let handle = sharedcounter_actor_create(&ray, &opts, 10)?;
+let v: i64 = sharedcounter_get(&ray, &handle).await?.get_async().await?;
+```
+
+When a synchronous method finds its `std::sync` lock contended while running on a Tokio executor thread, it returns an error naming the call instead of blocking that thread; run such calls inside `tokio::task::spawn_blocking` wrapped in `rayrust::with_blocking_context` to wait for the lock normally.
+
+### Actor Pools
+
+`ActorPool` mirrors Python's `ray.util.ActorPool`. A pool keeps at most one task in flight per actor: `submit` dispatches to an idle actor immediately and queues the closure in FIFO order once every actor is busy.
+
+```rust
+let actors = vec![
+    counter_actor_create(&ray, &ActorOptions::new(), 0)?,
+    counter_actor_create(&ray, &ActorOptions::new(), 0)?,
+];
+let mut pool: ActorPool<'_, i64> = ActorPool::new(&ray, actors);
+
+// Collect one result in submission order
+pool.submit(|actor| counter_increment_sync(&ray, actor, 1))?;
+let first = pool.get_next(None)?;
+
+// Backpressured map: one task per actor, results in input order
+let ordered = pool.map(vec![1i64, 2, 3, 4, 5], |actor, n| {
+    counter_increment_sync(&ray, actor, n)
+})?;
+```
+
+`get_next` / `get_next_unordered` take the timeout in milliseconds with `Ray::wait`'s convention (`None` and `Some(-1)` wait forever), `get_next_async` / `get_next_unordered_async` take `Option<Duration>`, and `map_async` / `map_unordered_async` are the async twins of `map` / `map_unordered`. `get_next*` returns results in submission order and `get_next_unordered*` returns whichever task `Ray::wait` reports ready; a returned result retires its entry and gives the actor back to the idle queue, while a timeout leaves the task in flight. `push`, `pop_idle`, `has_free`, `has_next`, `idle_count`, `in_flight_count`, `pending_count`, `len`, `is_empty` and `into_actors` manage pool membership. A pool is `!Send` because queued submissions carry no `Send` bound.
 
 ### Cross-language (Python)
 
@@ -570,7 +627,7 @@ Additional `*_test` binaries under `crates/rayrust/examples/` are standalone int
 GitHub Actions (`.github/workflows/ci.yml`) runs on `ubuntu-24.04` (`linux/x86_64` only; macOS, Windows, and `linux/aarch64` are not tested in CI) using `actions/setup-python@v7` (Python 3.12):
 
 - **`build` job** — downloads and extracts the `ray-cpp` wheel for each Ray version in the matrix (`2.56.1`, `2.58.2`, `2.60.1`), sets `RAY_CPP_DIR` to the extracted `ray/cpp`, and runs `cargo build --release --all-targets`, `cargo test`, `cargo test --release`, `cargo test --doc`, and `RUSTDOCFLAGS="-D missing_docs -D rustdoc::broken_intra_doc_links" cargo doc --no-deps --workspace`. On the `2.60.1` matrix entry it also unsets `RAY_CPP_DIR` with a fresh `RAYRUST_CACHE_DIR` and `RAYRUST_DOWNLOAD=1` to verify the opt-in PyPI download branch on a cold cache (the warning names the wheel digest: `(from download, Ray 2.60.1, sha256 <digest>)`) followed by cache reuse (`(from cache, Ray 2.60.1, sha256 <digest>)`).
-- **`cluster` job** — installs `ray[cpp]==2.56.1` via `actions/setup-python@v7` (Python 3.12) without setting `RAY_CPP_DIR` (exercising `python3` SDK discovery), sets `RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE=1` so an object store larger than `/dev/shm` falls back to Ray's own temporary directory, starts a single-node Ray cluster (`ray start --head --num-cpus=2`), runs the `full_test`, `actor_e2e`, `async_demo`, `error_kinds_test`, `mixed_batch_test`, `worker_runtime_test`, `actor_soundness_test`, `xlang_decode_test`, `object_ref_args_test`, and `shutdown_gate_test` examples, and stops the cluster with `ray stop --force`.
+- **`cluster` job** — installs `ray[cpp]==2.56.1` via `actions/setup-python@v7` (Python 3.12) without setting `RAY_CPP_DIR` (exercising `python3` SDK discovery), sets `RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE=1` so an object store larger than `/dev/shm` falls back to Ray's own temporary directory, starts a single-node Ray cluster (`ray start --head --num-cpus=2`), runs the `full_test`, `actor_e2e`, `async_demo`, `error_kinds_test`, `mixed_batch_test`, `worker_runtime_test`, `actor_soundness_test`, `actor_async_concurrent_test`, `actor_pool_test`, `xlang_decode_test`, `object_ref_args_test`, and `shutdown_gate_test` examples, and stops the cluster with `ray stop --force`.
 
 `cargo fmt --check` and `cargo clippy` are omitted because the repository carries pre-existing `rustfmt` diffs and `clippy` warnings on `main`.
 

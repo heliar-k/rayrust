@@ -68,7 +68,9 @@ Note: async task submission entry points (`fn_remote_async`, `fn_remote_async_wi
 
 | Capability | Rust (`rayrust`) | Python (`ray`) | C++ SDK (`ray::`) |
 | --- | --- | --- | --- |
-| Declare actor | `#[rayrust::actor]` on inherent `impl` with `new(...) -> Self` | `@ray.remote class Foo:` | `RAY_REMOTE(Foo::FactoryCreate, &Foo::Method)` |
+| Declare actor | `#[rayrust::actor]` or `#[rayrust::actor(concurrent)]` on inherent `impl` with `new(...) -> Self` (sync or `async fn`) | `@ray.remote class Foo:` | `RAY_REMOTE(Foo::FactoryCreate, &Foo::Method)` |
+| Concurrent `&self` / async actor methods | `#[rayrust::actor(concurrent)]` uses a read-write lock for concurrent `&self` calls (`T: Send + Sync + 'static`); both `#[rayrust::actor]` and `#[rayrust::actor(concurrent)]` support `async fn` constructors and methods (`tokio::sync::Mutex` / `RwLock`) | `async def` actor methods / `max_concurrency` | C++ `max_concurrency` threads (manual sync) |
+| Actor pool | `ActorPool::new(&ray, actors)` (`submit`, `get_next*`, `get_next_unordered*`, `map*`, `map_unordered*`, `push`, `pop_idle`) | `ray.util.ActorPool(actors)` | — |
 | Create actor | `{type}_actor_create(&ray, &opts, ...)` / `ray.actor_create(...)` | `Foo.options(...).remote(...)` | `ray::Actor(Foo::FactoryCreate).Set...().Remote(...)` |
 | Call actor method (async, `'static` future) | `{type}_{method}(&ray, &handle, ...).await` / `ray.actor_call_async(...)` | `actor.method.remote(...)` | — |
 | Call actor method (sync) | `{type}_{method}_sync(&ray, &handle, ...)` / `ray.actor_call(...)` | `actor.method.remote(...)` | `handle.Task(&Foo::Method).Remote(...)` |
@@ -148,8 +150,9 @@ Note: upstream `ProcessHelper::RayStart` in the C++ SDK sets `CoreWorkerOptions:
    - Upstream's batch `Get` dereferences a null `RayObject` on mixed batches containing an exception object. `rayrust` runs a deduplicated `Wait` followed by per-element `Get` calls. If the batch-level `Wait` itself fails (for example, an unowned 28-byte ID triggers `ObjectUnknownOwner`), that error is returned immediately without an element index; once `Wait` succeeds, the per-element fetch stage waits until all elements are ready or the deadline expires, then returns the first error in input order without partial results.
 4. **Pre-FFI validation instead of process abort**:
    - Binary ID widths (28 bytes for `ObjectID`, 16 bytes for `ActorID`, 18 bytes for `PlacementGroupID`), `ActorOptions` ranges (`max_restarts >= -1`, `max_concurrency >= 1`), `ActorHandle::from_serialized` protobuf structure and non-nil IDs, `RayConfig::address` format, `ray_wait` bounds and uniqueness, and interior NUL bytes are checked before entering the C++ SDK instead of hitting `RAY_CHECK` aborts (returning `RayError::Ffi`, except `register_member_function`, which returns `RayError::NullByte` for interior NUL bytes).
-5. **Actor concurrency with `#[rayrust::actor]`**:
-   - Instance state is wrapped in `Box<std::sync::Mutex<T>>` (`T: Send + 'static`). Even when `ActorOptions::max_concurrency(n)` is set to `n > 1`, `&self` and `&mut self` methods execute serially on that mutex; only associated functions without `self` run concurrently.
+5. **Actor concurrency and async locking with `#[rayrust::actor]`**:
+   - By default, `#[rayrust::actor]` wraps sync-only actor state in `Arc<std::sync::Mutex<T>>` (`T: Send + 'static`), so `&self` and `&mut self` methods execute serially even when `ActorOptions::max_concurrency(n)` is `n > 1` (only associated functions without `self` run concurrently). When the `impl` contains any `async fn` instance method, state switches to `Arc<tokio::sync::Mutex<T>>` (still requiring only `T: Send + 'static`).
+   - With `#[rayrust::actor(concurrent)]` (requiring `T: Send + Sync + 'static`), sync actors use `Arc<std::sync::RwLock<T>>` and actors with `async fn` instance methods use `Arc<tokio::sync::RwLock<T>>`, allowing `&self` methods to run concurrently under a shared read lock while `&mut self` holds an exclusive write lock.
 6. **Returned `ObjectRef` IDs from Rust tasks**:
    - C++ `TaskExecutor` passes an empty nested-reference table on task return, so returning raw ID bytes from a Rust task does not transfer owner metadata to the driver. Reading a returned ID still succeeds if the driver's CoreWorker already knows the owner (for example it still holds the original `ObjectRef`), and returns `ObjectUnknownOwner` in cluster mode when the local CoreWorker lacks an owner entry. Put shared objects on the driver or return values directly.
 7. **Local mode limitations**:
@@ -163,7 +166,6 @@ Note: upstream `ProcessHelper::RayStart` in the C++ SDK sets `CoreWorkerOptions:
 
 The following Ray Python or C++ SDK features are not currently exposed in `rayrust`:
 - Java cross-language calls (`JavaFunction`, `JavaActorClass`, `JavaActorMethod`)
-- `ActorPool`, async actors (`async def` actor methods — `#[rayrust::actor]` supports sync methods; `#[rayrust::remote]` supports both sync and `async fn`), and threaded actor concurrent `&self` reads without mutex serialization
 - Streaming generators (`yield` tasks / `ObjectRefGenerator`), Ray Data, Ray Train, Ray Tune, and Ray Serve
 - Node affinity and custom scheduling strategies beyond placement groups, task retries (`max_retries` / `retry_exceptions`), and actor `max_task_retries` / `max_pending_calls`
 - Runtime context fields beyond `namespace` and `was_current_actor_restarted` (such as `get_job_id`, `get_task_id`, `get_node_id`, `get_actor_id`)

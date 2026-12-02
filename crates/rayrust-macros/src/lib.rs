@@ -20,11 +20,22 @@
 //! variants take `&TaskOptions` after `ray` and before the task arguments; the shorter
 //! callers forward `&TaskOptions::new()`.
 //!
-//! ## `#[rayrust::actor]`
+//! ## `#[rayrust::actor]` and `#[rayrust::actor(concurrent)]`
 //!
 //! Marks an `impl` block as a Ray actor. Generates:
-//! - A factory callback returning `RayCallbackResult` that calls `new()` inside
-//!   `catch_unwind` and stores `Box<std::sync::Mutex<T>>` (enforcing `T: Send + 'static`)
+//! - A factory callback returning `RayCallbackResult` that calls `new()` (sync or `async`) inside
+//!   `catch_unwind` and stores the actor state under a validated, non-reused `u64` handle ID
+//!   according to the concurrency mode and whether any instance method (`&self` / `&mut self`)
+//!   is `async`:
+//!   - Default sync (`#[rayrust::actor]`): `Arc<std::sync::Mutex<T>>` (`T: Send + 'static`)
+//!   - Concurrent sync (`#[rayrust::actor(concurrent)]`): `Arc<std::sync::RwLock<T>>`
+//!     (`T: Send + Sync + 'static`), allowing parallel `&self` calls while `&mut self` remains
+//!     exclusive
+//!   - Default async (`#[rayrust::actor]` with an `async` instance method):
+//!     `Arc<tokio::sync::Mutex<T>>` (`T: Send + 'static`)
+//!   - Concurrent async (`#[rayrust::actor(concurrent)]` with an `async` instance method):
+//!     `Arc<tokio::sync::RwLock<T>>` (`T: Send + Sync + 'static`), allowing parallel `async`
+//!     `&self` calls across `.await` points
 //! - Member function callbacks returning `RayCallbackResult` for each method
 //!   (excluding `new`; by-value `self` methods are rejected at macro expansion time)
 //! - `#[ctor]` auto-registration of all callbacks
@@ -32,12 +43,11 @@
 //! - `{Type}_{method}()` async caller to call methods
 //! - `{Type}_{method}_sync()` sync caller to call methods
 //!
-//! Member callbacks unpack and deserialize arguments before acquiring the mutex, so a bad
-//! argument payload cannot poison the actor's mutex. Methods with `&self` or `&mut self`
-//! borrow the state serially via `Mutex::lock()` and release the lock before serializing the
-//! return value; associated functions without `self` do not touch the instance pointer or
-//! lock. Panics inside a method are caught by `catch_unwind` and reported through
-//! `RAY_CALLBACK_ERROR`; later calls that encounter a poisoned mutex log a diagnostic and
+//! Member callbacks unpack and deserialize arguments before acquiring the state lock, so a bad
+//! argument payload cannot poison or contend on the lock. Methods with `&self` or `&mut self`
+//! release the lock before serializing the return value; associated functions without `self` do
+//! not touch the instance pointer or lock. Panics inside a method are caught by `catch_unwind`
+//! and reported through `RAY_CALLBACK_ERROR`; poisoned `std::sync` locks log a diagnostic and
 //! recover via `into_inner()`.
 //!
 //! ## Naming requirements
@@ -277,17 +287,25 @@ pub fn remote(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     };
 
-    let expanded = quote! {
-        // Keep the original function unchanged
-        #input_fn
-
-        /// C-compatible callback invoked by Ray's FunctionManager.
-        #[no_mangle]
-        #[allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
-        pub extern "C" fn #callback_fn_name(
-            __rayrust_args: *const ::rayrust::sys::RayBytes,
-            __rayrust_arg_count: usize,
-        ) -> ::rayrust::sys::RayCallbackResult {
+    let callback_body = if is_async {
+        quote! {
+            unsafe {
+                ::rayrust::callback::invoke_callback(
+                    __rayrust_args,
+                    __rayrust_arg_count,
+                    #expected_arg_count,
+                    #fn_name_str,
+                    |__rayrust_raw_args| {
+                        ::rayrust::callback::run_task_callback(#fn_name_str, || {
+                            #( #arg_deserialize )*
+                            ::std::result::Result::Ok(#call_expr)
+                        })
+                    },
+                )
+            }
+        }
+    } else {
+        quote! {
             ::rayrust::callback::run_task_callback(#fn_name_str, || {
                 let __rayrust_raw_args = unsafe {
                     ::rayrust::callback::unpack_args(
@@ -300,6 +318,27 @@ pub fn remote(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #( #arg_deserialize )*
                 ::std::result::Result::Ok(#call_expr)
             })
+        }
+    };
+
+    let expanded = quote! {
+        // Keep the original function unchanged
+        #input_fn
+
+        /// C-compatible callback invoked by Ray's FunctionManager.
+        ///
+        /// # Safety
+        ///
+        /// When `__rayrust_arg_count > 0`, `__rayrust_args` must be a valid, properly aligned
+        /// pointer to `__rayrust_arg_count` initialized `RayBytes` entries whose non-empty
+        /// `data` pointers are readable for `len` bytes during this call.
+        #[no_mangle]
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        pub unsafe extern "C" fn #callback_fn_name(
+            __rayrust_args: *const ::rayrust::sys::RayBytes,
+            __rayrust_arg_count: usize,
+        ) -> ::rayrust::sys::RayCallbackResult {
+            #callback_body
         }
 
         /// Register this function with Ray's FunctionManager.
@@ -416,17 +455,29 @@ fn factory_name(type_name: &str) -> String {
     format!("__rayrust_actor_factory_{}", type_name.to_lowercase())
 }
 
-/// Marks a non-generic inherent `impl` block with a `new(...) -> Self`
+/// Marks a non-generic inherent `impl` block with a `new(...) -> Self` (sync or `async`)
 /// constructor as a Ray actor.
 ///
-/// Generates `#[ctor]`-registered factory and member callbacks storing the
-/// instance in `Box<std::sync::Mutex<T>>` (enforcing `T: Send + 'static`), plus
-/// typed convenience callers `{type}_actor_create`, `{type}_{method}` (async),
-/// and `{type}_{method}_sync` (sync) where `{type}` is the lowercased type name.
+/// Supports optional `#[rayrust::actor(concurrent)]` for concurrent `&self` execution and
+/// supports `async fn` constructors, instance methods (`&self` / `&mut self`), and associated
+/// functions:
+/// - `#[rayrust::actor]` without `async` instance methods stores `Arc<std::sync::Mutex<T>>`
+///   (`T: Send + 'static`) and serializes all `&self` and `&mut self` calls.
+/// - `#[rayrust::actor(concurrent)]` without `async` instance methods stores
+///   `Arc<std::sync::RwLock<T>>` (`T: Send + Sync + 'static`), permitting concurrent `&self`
+///   calls when configured with `ActorOptions::max_concurrency`.
+/// - Adding any `async fn` instance method switches the backing lock to
+///   `Arc<tokio::sync::Mutex<T>>` (default) or `Arc<tokio::sync::RwLock<T>>` (`concurrent`) so
+///   locks may be held across `.await` points via `rayrust::block_on_async`, while sync methods
+///   in the same `impl` block share the same lock.
 ///
-/// Rejects generic `impl` blocks and methods taking `self` by value. Unqualified
-/// lowercased type names must be unique across the program because they
-/// determine the exported factory and member callback symbols.
+/// Generates `#[ctor]`-registered factory and member callbacks plus typed convenience callers
+/// `{type}_actor_create`, `{type}_{method}` (async), and `{type}_{method}_sync` (sync) where
+/// `{type}` is the lowercased type name.
+///
+/// Rejects unknown attribute arguments, generic `impl` blocks, `unsafe fn`, generic methods,
+/// and methods taking `self` by value. Unqualified lowercased type names must be unique across
+/// the program because they determine the exported factory and member callback symbols.
 ///
 /// # Example
 ///
@@ -437,13 +488,16 @@ fn factory_name(type_name: &str) -> String {
 ///     value: i64,
 /// }
 ///
-/// #[rayrust::actor]
+/// #[rayrust::actor(concurrent)]
 /// impl Counter {
-///     fn new(start: i64) -> Self {
+///     async fn new(start: i64) -> Self {
 ///         Self { value: start }
 ///     }
-///     fn increment(&mut self, delta: i64) -> i64 {
+///     async fn increment(&mut self, delta: i64) -> i64 {
 ///         self.value += delta;
+///         self.value
+///     }
+///     async fn get(&self) -> i64 {
 ///         self.value
 ///     }
 /// }
@@ -455,14 +509,22 @@ fn factory_name(type_name: &str) -> String {
 /// ```
 #[proc_macro_attribute]
 pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
-    if !attr.is_empty() {
-        return syn::Error::new_spanned(
-            proc_macro2::TokenStream::from(attr),
-            "#[rayrust::actor] does not accept any arguments",
-        )
-        .to_compile_error()
-        .into();
-    }
+    let concurrent = if attr.is_empty() {
+        false
+    } else {
+        let attr_ts = proc_macro2::TokenStream::from(attr);
+        match syn::parse2::<syn::Ident>(attr_ts.clone()) {
+            Ok(ident) if ident == "concurrent" => true,
+            _ => {
+                return syn::Error::new_spanned(
+                    attr_ts,
+                    "#[rayrust::actor] only accepts no arguments or `concurrent`",
+                )
+                .to_compile_error()
+                .into();
+            }
+        }
+    };
     let input = parse_macro_input!(item as ItemImpl);
 
     // 泛型 impl 块不支持：生成的自由回调与注册函数无法携带类型参数。
@@ -515,33 +577,22 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     // Find `new` constructor and collect methods
-    type MethodInfo = (syn::Ident, Vec<Type>, Type, SelfKind);
+    type MethodInfo = (syn::Ident, Vec<Type>, Type, SelfKind, bool);
     let mut methods: Vec<MethodInfo> = Vec::new();
     let mut new_args: Vec<Type> = Vec::new();
     let mut has_new = false;
+    let mut new_is_async = false;
 
     for item in &input.items {
         if let ImplItem::Fn(method) = item {
             let method_name = method.sig.ident.unraw().to_string();
+            let is_async = method.sig.asyncness.is_some();
             if let Some(unsafety) = method.sig.unsafety {
                 return syn::Error::new_spanned(
                     unsafety,
                     "#[rayrust::actor] methods cannot be `unsafe fn`: generated actor callbacks \
                      invoke the method with deserialized inputs without verifying safety \
                      preconditions; wrap the unsafe operation inside a safe method",
-                )
-                .to_compile_error()
-                .into();
-            }
-            // `async` 方法在宏展开后会被直接调用，`R` 被推断成返回的 `Future`，
-            // 在 `R: Serialize` 上才报错，离原因很远。`#[remote]` 路径用
-            // `block_on_async` 包一层，actor 方法不支持这个写法。
-            if let Some(asyncness) = method.sig.asyncness {
-                return syn::Error::new_spanned(
-                    asyncness,
-                    "#[rayrust::actor] methods cannot be `async`: the generated member callback \
-                     calls the method directly and its return value must be serializable; use a \
-                     sync method or a #[rayrust::remote] task",
                 )
                 .to_compile_error()
                 .into();
@@ -604,6 +655,7 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
                     .into();
                 }
                 has_new = true;
+                new_is_async = is_async;
                 for arg in method.sig.inputs.iter() {
                     if let FnArg::Typed(pat_type) = arg {
                         new_args.push(*pat_type.ty.clone());
@@ -670,7 +722,13 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
                     ReturnType::Type(_, ty) => (**ty).clone(),
                 };
 
-                methods.push((method.sig.ident.clone(), m_args, ret_type, self_kind));
+                methods.push((
+                    method.sig.ident.clone(),
+                    m_args,
+                    ret_type,
+                    self_kind,
+                    is_async,
+                ));
             }
         }
     }
@@ -683,6 +741,19 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
         .to_compile_error()
         .into();
     }
+
+    // 只有包含 async 实例方法（`&self` / `&mut self`）时才切换到 tokio 锁，
+    // 保证纯同步 actor 维持原有的 `std::sync` 锁实现。
+    let has_async_instance_method = methods
+        .iter()
+        .any(|(_, _, _, self_kind, is_async)| *is_async && !matches!(self_kind, SelfKind::Static));
+
+    let factory_runner = match (concurrent, has_async_instance_method) {
+        (false, false) => quote! { ::rayrust::callback::run_factory_callback },
+        (true, false) => quote! { ::rayrust::callback::run_rw_factory_callback },
+        (false, true) => quote! { ::rayrust::callback::run_async_factory_callback },
+        (true, true) => quote! { ::rayrust::callback::run_async_rw_factory_callback },
+    };
 
     // Generate factory callback
     let new_expected_count = new_args.len();
@@ -707,7 +778,7 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     // Generate member callbacks
     let member_callbacks: Vec<_> = methods
         .iter()
-        .map(|(method_ident, m_args, _ret_type, self_kind)| {
+        .map(|(method_ident, m_args, _ret_type, self_kind, is_async)| {
             let method_raw = method_ident.unraw().to_string();
             let cb_name = callback_name(&type_name, &method_raw);
             let cb_ident = format_ident!("{}", cb_name);
@@ -731,39 +802,100 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
                 })
                 .collect();
 
-            let call_expr = match self_kind {
-                SelfKind::Mut => quote! {
-                    unsafe {
-                        ::rayrust::callback::with_actor_mut::<#self_ty, _>(
-                            __rayrust_actor_ptr,
-                            #method_full_name,
-                            |__rayrust_self| __rayrust_self.#method_ident(#(#m_cb_arg_idents),*),
-                        )
-                    }
-                },
-                SelfKind::Ref => quote! {
-                    unsafe {
-                        ::rayrust::callback::with_actor_ref::<#self_ty, _>(
-                            __rayrust_actor_ptr,
-                            #method_full_name,
-                            |__rayrust_self| __rayrust_self.#method_ident(#(#m_cb_arg_idents),*),
-                        )
-                    }
-                },
-                SelfKind::Static => quote! {
+            let call_expr = match (self_kind, *is_async) {
+                (SelfKind::Static, false) => quote! {
                     ::std::result::Result::Ok(<#self_ty>::#method_ident(#(#m_cb_arg_idents),*))
                 },
+                (SelfKind::Static, true) => quote! {
+                    ::std::result::Result::Ok(::rayrust::block_on_async(
+                        <#self_ty>::#method_ident(#(#m_cb_arg_idents),*)
+                    ))
+                },
+                (SelfKind::Ref, false) => {
+                    let helper = match (concurrent, has_async_instance_method) {
+                        (false, false) => quote! { ::rayrust::callback::with_actor_ref },
+                        (true, false) => quote! { ::rayrust::callback::with_actor_rw_read },
+                        (false, true) => quote! { ::rayrust::callback::with_async_actor_ref_sync },
+                        (true, true) => quote! { ::rayrust::callback::with_async_actor_rw_read_sync },
+                    };
+                    quote! {
+                        #helper::<#self_ty, _>(
+                            __rayrust_actor_ptr,
+                            #method_full_name,
+                            |__rayrust_self| __rayrust_self.#method_ident(#(#m_cb_arg_idents),*),
+                        )
+                    }
+                }
+                (SelfKind::Mut, false) => {
+                    let helper = match (concurrent, has_async_instance_method) {
+                        (false, false) => quote! { ::rayrust::callback::with_actor_mut },
+                        (true, false) => quote! { ::rayrust::callback::with_actor_rw_write },
+                        (false, true) => quote! { ::rayrust::callback::with_async_actor_mut_sync },
+                        (true, true) => quote! { ::rayrust::callback::with_async_actor_rw_write_sync },
+                    };
+                    quote! {
+                        #helper::<#self_ty, _>(
+                            __rayrust_actor_ptr,
+                            #method_full_name,
+                            |__rayrust_self| __rayrust_self.#method_ident(#(#m_cb_arg_idents),*),
+                        )
+                    }
+                }
+                (SelfKind::Ref, true) => {
+                    let lock_helper = if concurrent {
+                        quote! { ::rayrust::callback::lock_async_actor_rw_read }
+                    } else {
+                        quote! { ::rayrust::callback::lock_async_actor }
+                    };
+                    quote! {
+                        ::rayrust::block_on_async(async {
+                            let __rayrust_guard =
+                                #lock_helper::<#self_ty>(__rayrust_actor_ptr, #method_full_name)
+                                    .await?;
+                            ::std::result::Result::Ok(
+                                (&*__rayrust_guard).#method_ident(#(#m_cb_arg_idents),*).await
+                            )
+                        })
+                    }
+                }
+                (SelfKind::Mut, true) => {
+                    let lock_helper = if concurrent {
+                        quote! { ::rayrust::callback::lock_async_actor_rw_write }
+                    } else {
+                        quote! { ::rayrust::callback::lock_async_actor }
+                    };
+                    quote! {
+                        ::rayrust::block_on_async(async {
+                            let mut __rayrust_guard =
+                                #lock_helper::<#self_ty>(__rayrust_actor_ptr, #method_full_name)
+                                    .await?;
+                            ::std::result::Result::Ok(
+                                (&mut *__rayrust_guard).#method_ident(#(#m_cb_arg_idents),*).await
+                            )
+                        })
+                    }
+                }
             };
 
-            quote! {
-                /// C-compatible member callback invoked by Ray's FunctionManager.
-                #[no_mangle]
-                #[allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
-                pub extern "C" fn #cb_ident(
-                    __rayrust_actor_ptr: u64,
-                    __rayrust_args: *const ::rayrust::sys::RayBytes,
-                    __rayrust_arg_count: usize,
-                ) -> ::rayrust::sys::RayCallbackResult {
+            let member_body = if *is_async {
+                quote! {
+                    unsafe {
+                        ::rayrust::callback::invoke_callback(
+                            __rayrust_args,
+                            __rayrust_arg_count,
+                            #m_expected_count,
+                            #method_full_name,
+                            move |__rayrust_raw_args| {
+                                ::rayrust::callback::run_member_callback(#method_full_name, || {
+                                    #( #m_arg_deserialize )*
+                                    #call_expr
+                                })
+                            },
+                        )
+                    }
+                }
+            } else {
+                quote! {
                     ::rayrust::callback::run_member_callback(#method_full_name, || {
                         let __rayrust_raw_args = unsafe {
                             ::rayrust::callback::unpack_args(
@@ -777,6 +909,25 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
                         #call_expr
                     })
                 }
+            };
+
+            quote! {
+                /// C-compatible member callback invoked by Ray's FunctionManager.
+                ///
+                /// # Safety
+                ///
+                /// When `__rayrust_arg_count > 0`, `__rayrust_args` must be a valid, properly
+                /// aligned pointer to `__rayrust_arg_count` initialized `RayBytes` entries whose
+                /// non-empty `data` pointers are readable for `len` bytes during this call.
+                #[no_mangle]
+                #[allow(clippy::not_unsafe_ptr_arg_deref)]
+                pub unsafe extern "C" fn #cb_ident(
+                    __rayrust_actor_ptr: u64,
+                    __rayrust_args: *const ::rayrust::sys::RayBytes,
+                    __rayrust_arg_count: usize,
+                ) -> ::rayrust::sys::RayCallbackResult {
+                    #member_body
+                }
             }
         })
         .collect();
@@ -784,7 +935,7 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     // Generate registration
     let reg_names: Vec<_> = methods
         .iter()
-        .map(|(method_ident, _, _, _)| {
+        .map(|(method_ident, _, _, _, _)| {
             let method_raw = method_ident.unraw().to_string();
             let name = format!("{}::{}", factory_str, method_raw);
             let cb_name = callback_name(&type_name, &method_raw);
@@ -823,7 +974,7 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let method_callers: Vec<_> = methods
         .iter()
-        .map(|(method_ident, m_args, ret_type, _)| {
+        .map(|(method_ident, m_args, ret_type, _, _)| {
             let method_raw = method_ident.unraw().to_string();
             let caller_name = format_ident!("{}_{}", type_name_lower, method_raw);
             let caller_sync_name = format_ident!("{}_{}_sync", type_name_lower, method_raw);
@@ -917,18 +1068,38 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
         })
         .collect();
 
-    let expanded = quote! {
-        // Keep the original impl block unchanged
-        #input
+    let new_call_expr = if new_is_async {
+        quote! {
+            ::std::result::Result::Ok(::rayrust::block_on_async(
+                <#self_ty>::new(#(#new_cb_arg_idents),*)
+            ))
+        }
+    } else {
+        quote! {
+            ::std::result::Result::Ok(<#self_ty>::new(#(#new_cb_arg_idents),*))
+        }
+    };
 
-        /// C-compatible factory callback invoked by Ray's FunctionManager.
-        #[no_mangle]
-        #[allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
-        pub extern "C" fn #factory_ident(
-            __rayrust_args: *const ::rayrust::sys::RayBytes,
-            __rayrust_arg_count: usize,
-        ) -> ::rayrust::sys::RayCallbackResult {
-            ::rayrust::callback::run_factory_callback::<#self_ty>(#factory_str, || {
+    let factory_body = if new_is_async {
+        quote! {
+            unsafe {
+                ::rayrust::callback::invoke_callback(
+                    __rayrust_args,
+                    __rayrust_arg_count,
+                    #new_expected_count,
+                    #factory_str,
+                    |__rayrust_raw_args| {
+                        #factory_runner::<#self_ty>(#factory_str, || {
+                            #( #new_arg_deserialize )*
+                            #new_call_expr
+                        })
+                    },
+                )
+            }
+        }
+    } else {
+        quote! {
+            #factory_runner::<#self_ty>(#factory_str, || {
                 let __rayrust_raw_args = unsafe {
                     ::rayrust::callback::unpack_args(
                         __rayrust_args,
@@ -938,8 +1109,29 @@ pub fn actor(attr: TokenStream, item: TokenStream) -> TokenStream {
                     )?
                 };
                 #( #new_arg_deserialize )*
-                ::std::result::Result::Ok(<#self_ty>::new(#(#new_cb_arg_idents),*))
+                #new_call_expr
             })
+        }
+    };
+
+    let expanded = quote! {
+        // Keep the original impl block unchanged
+        #input
+
+        /// C-compatible factory callback invoked by Ray's FunctionManager.
+        ///
+        /// # Safety
+        ///
+        /// When `__rayrust_arg_count > 0`, `__rayrust_args` must be a valid, properly aligned
+        /// pointer to `__rayrust_arg_count` initialized `RayBytes` entries whose non-empty
+        /// `data` pointers are readable for `len` bytes during this call.
+        #[no_mangle]
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        pub unsafe extern "C" fn #factory_ident(
+            __rayrust_args: *const ::rayrust::sys::RayBytes,
+            __rayrust_arg_count: usize,
+        ) -> ::rayrust::sys::RayCallbackResult {
+            #factory_body
         }
 
         // Member callbacks

@@ -47,7 +47,7 @@
 //! fn main() {}
 //! ```
 //!
-//! A struct containing a `!Send` field (such as `std::rc::Rc<i32>`) cannot be stored in `Box<Mutex<T>>`:
+//! A struct containing a `!Send` field (such as `std::rc::Rc<i32>`) cannot be stored in `Arc<Mutex<T>>`:
 //! ```compile_fail
 //! use std::rc::Rc;
 //!
@@ -109,7 +109,7 @@
 //! fn main() {}
 //! ```
 //!
-//! Neither attribute macro accepts arguments:
+//! `#[rayrust::remote]` accepts no arguments, and `#[rayrust::actor]` rejects unknown arguments:
 //! ```compile_fail
 //! #[rayrust::remote(unknown = 1)]
 //! fn bad_attr() {}
@@ -128,7 +128,53 @@
 //! fn main() {}
 //! ```
 //!
-//! Macro-expanded code does not depend on the `std` prelude and compiles under `#![no_implicit_prelude]`:
+//! `#[rayrust::actor(concurrent)]` accepts a `Send + Sync + 'static` struct so `&self` methods
+//! can execute concurrently:
+//! ```no_run
+//! struct ConcurrentSafeActor {
+//!     count: i64,
+//! }
+//!
+//! #[rayrust::actor(concurrent)]
+//! impl ConcurrentSafeActor {
+//!     fn new(start: i64) -> Self {
+//!         ConcurrentSafeActor { count: start }
+//!     }
+//!     fn get(&self) -> i64 {
+//!         self.count
+//!     }
+//!     fn inc(&mut self, delta: i64) -> i64 {
+//!         self.count += delta;
+//!         self.count
+//!     }
+//! }
+//! fn main() {}
+//! ```
+//!
+//! A `Send` but `!Sync` struct (such as one containing `std::cell::RefCell<i32>`) is rejected
+//! by `#[rayrust::actor(concurrent)]`:
+//! ```compile_fail
+//! use std::cell::RefCell;
+//!
+//! struct NotSyncActor {
+//!     inner: RefCell<i32>,
+//! }
+//!
+//! #[rayrust::actor(concurrent)]
+//! impl NotSyncActor {
+//!     fn new() -> Self {
+//!         NotSyncActor { inner: RefCell::new(0) }
+//!     }
+//!     fn get(&self) -> i32 {
+//!         *self.inner.borrow()
+//!     }
+//! }
+//! fn main() {}
+//! ```
+//!
+//! Macro-expanded code (including `#[rayrust::actor]` and `#[rayrust::actor(concurrent)]` with
+//! `async fn` constructors, instance methods, and associated functions) does not depend on the
+//! `std` prelude and compiles under `#![no_implicit_prelude]`:
 //! ```no_run
 //! #![no_implicit_prelude]
 //! extern crate rayrust;
@@ -150,10 +196,52 @@
 //!         self.0
 //!     }
 //! }
+//!
+//! struct NoPreludeAsyncActor(i32);
+//!
+//! #[rayrust::actor]
+//! impl NoPreludeAsyncActor {
+//!     async fn new(v: i32) -> Self {
+//!         Self(v)
+//!     }
+//!     async fn add(&mut self, delta: i32) -> i32 {
+//!         self.0 += delta;
+//!         self.0
+//!     }
+//!     async fn read(&self) -> i32 {
+//!         self.0
+//!     }
+//!     fn snapshot(&self) -> i32 {
+//!         self.0
+//!     }
+//!     async fn version() -> i32 {
+//!         1
+//!     }
+//! }
+//!
+//! struct NoPreludeConcurrentAsyncActor(i32);
+//!
+//! #[rayrust::actor(concurrent)]
+//! impl NoPreludeConcurrentAsyncActor {
+//!     async fn new(v: i32) -> Self {
+//!         Self(v)
+//!     }
+//!     async fn read(&self) -> i32 {
+//!         self.0
+//!     }
+//!     async fn write(&mut self, delta: i32) -> i32 {
+//!         self.0 += delta;
+//!         self.0
+//!     }
+//!     fn snapshot(&self) -> i32 {
+//!         self.0
+//!     }
+//! }
 //! fn main() {}
 //! ```
 
 pub mod actor_exit;
+pub mod actor_pool;
 pub(crate) mod actor_registry;
 pub mod async_runtime;
 pub mod callback;
@@ -170,6 +258,7 @@ pub use rayrust_sys as sys;
 /// Re-export ctor for macro-generated code.
 pub use ctor;
 
+pub use actor_pool::ActorPool;
 pub use error::RayError;
 pub use metric::{Counter, Gauge, Histogram, Sum};
 pub use object_ref::ObjectRef;
@@ -181,8 +270,12 @@ pub use task_args::{TaskArg, TaskArgs};
 /// Terminate the currently executing actor intentionally from inside an actor method.
 pub use actor_exit::exit_actor;
 
-/// Re-export block_on_async for the `#[remote]` proc macro.
+/// Re-export block_on_async for the `#[remote]` and `#[actor]` proc macros.
 pub use async_runtime::block_on_async;
+
+/// Spawn a Tokio task while propagating live local-mode actor reentrancy context, or mark an
+/// off-executor blocking thread (`tokio::task::spawn_blocking`) as safe for synchronous waits.
+pub use callback::{spawn_in_actor_context, with_blocking_context, ActorContextJoinHandle};
 
 /// Re-export rmpv so users can use `rmpv::Value` for dynamic deserialization
 /// without adding rmpv as their own dependency.
@@ -233,6 +326,7 @@ pub fn register_member_function(
 
 /// Convenience module for common imports.
 pub mod prelude {
+    pub use crate::actor_pool::ActorPool;
     pub use crate::error::RayError;
     pub use crate::metric::{Counter, Gauge, Histogram, Sum};
     pub use crate::object_ref::ObjectRef;
@@ -244,6 +338,9 @@ pub mod prelude {
         serialize_xlang,
     };
     pub use crate::task_args::{TaskArg, TaskArgs};
-    pub use crate::{exit_actor, register_member_function, rmpv};
+    pub use crate::{
+        exit_actor, register_member_function, rmpv, spawn_in_actor_context, with_blocking_context,
+        ActorContextJoinHandle,
+    };
     pub use rayrust_macros::{actor, remote};
 }
