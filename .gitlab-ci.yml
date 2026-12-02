@@ -30,6 +30,11 @@ workflow:
 
 default:
   interruptible: true
+  # 两个副本各存一份本地缓存，pod 被重启或驱逐时缓存和作业一起消失。这类失败与代码
+  # 无关，重试两次；脚本自己失败（script_failure）不重试。
+  retry:
+    max: 2
+    when: [runner_system_failure, stuck_or_timeout_failure, unknown_failure, job_execution_timeout]
   # 两条作业用的是同一套工具链，构建产物不进缓存（全量 release 构建不到一分钟，
   # 为 target/ 存几个 GB 不划算），所以共用一份缓存键。
   cache:
