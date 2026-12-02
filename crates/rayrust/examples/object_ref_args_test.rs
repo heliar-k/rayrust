@@ -540,14 +540,15 @@ async fn returned_ref_is_unusable(ray: &Ray) {
     let rebuilt: ObjectRef<i32> = ObjectRef::from(worker_id.clone());
     let started = Instant::now();
     match rebuilt.get_timeout(PROBE_TIMEOUT_MS) {
-        Err(RayError::Ffi(msg)) => {
+        // `ObjectUnknownOwner` 是 Ray 接口层的 `RayException` 基类，记录为 `RAY_ERROR_KIND_RAY`
+        Err(RayError::Ray(msg)) => {
             let elapsed = started.elapsed();
             assert!(
                 elapsed < Duration::from_secs(1),
                 "expected fast failure, waited {:?}",
                 elapsed
             );
-            println!("  driver get on same id -> Ffi after {:?}", elapsed);
+            println!("  driver get on same id -> Ray after {:?}", elapsed);
             println!("  ({})", msg);
         }
         Ok(value) => panic!("driver unexpectedly read worker-put object: {}", value),

@@ -52,8 +52,8 @@
 //! 本地引用：构造时不加、`Clone` 时不加、`Drop` 时不减，与 Python 前端的
 //! `ray.ObjectRef(id_bytes)` 一致。对象能不能活到你读它的时候，取决于别处是否
 //! 还有引用。已释放的 id 在本地 core worker 的引用表里不存在，读取会立即返回
-//! `RayError::Ffi`（`ObjectUnknownOwner`）；对可能已释放的对象用 `get_timeout`，
-//! 没有期限的 `get` 只在对象迟迟不就绪时不返回。
+//! `RayError::Ray`（`ObjectUnknownOwner`，Ray 接口层的 `RayException` 基类）；对可能已释放的
+//! 对象用 `get_timeout`，没有期限的 `get` 只在对象迟迟不就绪时不返回。
 //!
 //! 转成字节（`impl From<ObjectRef<T>> for Vec<u8>`）之后引用不再由 Rust 管理，
 //! 计数保持不变、对象活到作业结束：调用方拿着 id 提交任务时，靠这一个引用保证
