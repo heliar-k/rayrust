@@ -2,7 +2,8 @@
 //!
 //! 运行时是进程级的，这里的检查串行执行；每个检查各自建立并释放运行时。
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Barrier, Mutex, MutexGuard};
 
 use rayrust::prelude::*;
 
@@ -55,7 +56,29 @@ fn local_mode_reports_process_fields_and_none_for_task_and_actor_fields() {
     let _lock = lock_ray();
     assert_all_methods_refused("before init");
 
-    let ray = Ray::connect(&RayConfig::local().namespace("ctx-ns")).expect("local Ray");
+    let ready = Barrier::new(2);
+    let finished = AtomicBool::new(false);
+    let ray = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let ctx = get_runtime_context();
+            ready.wait();
+            while !finished.load(Ordering::Acquire) {
+                match ctx.namespace() {
+                    Ok(namespace) => assert_eq!(namespace, "ctx-ns"),
+                    Err(err) => assert_runtime_error("namespace during initialization", err),
+                }
+                match ctx.get_job_id() {
+                    Ok(job_id) => assert!(is_lower_hex(&job_id, 8)),
+                    Err(err) => assert_runtime_error("job id during initialization", err),
+                }
+            }
+        });
+        ready.wait();
+        let ray = Ray::connect(&RayConfig::local().namespace("ctx-ns"));
+        finished.store(true, Ordering::Release);
+        reader.join().expect("initialization query thread");
+        ray.expect("local Ray")
+    });
     let ctx = ray.runtime_context();
     assert_eq!(ctx, get_runtime_context());
 

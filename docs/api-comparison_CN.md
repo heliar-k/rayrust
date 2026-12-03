@@ -103,7 +103,7 @@
 
 线程与异步边界：`job_id`、`worker_id`、`actor_id`、`actor_name` 与 `namespace` 是进程级字段，任意线程读到的值相同。`task_id`、`task_name` 与 `is_canceled` 只在 Ray 派发任务的那条线程上有答案：在任务或 Actor 内部用 `std::thread::spawn` 或 `tokio::spawn` 派生出的线程里，`get_task_id()` 与 `get_task_name()` 返回 `None`，`is_canceled()` 返回 `Err(RayError::Runtime)`，不会读到 Ray 为未登记线程懒分配的随机任务 ID。在 `async fn` 任务或 Actor 方法内，任务标识在 `.await` 前后保持一致。
 
-这些查询通过 `dlsym` 从 `libray_api.so` 解析 `WorkerContext`、`CoreWorker` 与 `TaskSpecification` 的成员函数，Ray 升级导致其中某个符号缺失或改名时，由 ABI 守卫测试与 `Ray::connect` 的符号预热报告，不会等到链接期才暴露。
+这些查询通过 `dlsym` 从 `libray_api.so` 解析 `WorkerContext`、`CoreWorker` 与 `TaskSpecification` 的成员函数。Ray 升级移除符号或更改符号名称时，ABI 守卫测试和依赖该符号的查询会报告缺失的符号名称。
 
 ## 跨语言调用（Python）
 

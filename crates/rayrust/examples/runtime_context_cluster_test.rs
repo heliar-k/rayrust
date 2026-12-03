@@ -9,9 +9,12 @@
 //! ray stop --force
 //! ```
 
+use std::time::{Duration, Instant};
+
 use rayrust::prelude::*;
 
 const TIMEOUT_MS: i32 = 20_000;
+const COUNTER_FACTORY: &str = "__rayrust_actor_factory_counter";
 const CONTEXT_ACTOR_FACTORY: &str = "__rayrust_actor_factory_contextactor";
 const ANON_ACTOR_FACTORY: &str = "__rayrust_actor_factory_anonymouscontextactor";
 const CONCURRENT_ACTOR_FACTORY: &str = "__rayrust_actor_factory_concurrentcontextactor";
@@ -35,13 +38,20 @@ struct WorkerContextSnapshot {
     restarted: bool,
     capture_children: bool,
     canceled: Result<bool, String>,
-    spawned_task_id: Option<String>,
-    spawned_task_name: Option<String>,
-    spawned_job_id: String,
-    spawned_actor_id: Option<String>,
-    tokio_task_id: Option<String>,
-    tokio_canceled: Result<bool, String>,
-    tokio_thread_is_new: bool,
+    spawned: SpawnedContext,
+    tokio_spawned: SpawnedContext,
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct SpawnedContext {
+    job_id: String,
+    worker_id: String,
+    actor_id: Option<String>,
+    actor_name: Option<String>,
+    namespace: String,
+    task_id: Option<String>,
+    task_name: Option<String>,
+    canceled: Result<bool, String>,
 }
 
 /// 与 worker .so 的 `CtorContext` 同一字段集。
@@ -89,16 +99,71 @@ fn check_task_snapshot(snapshot: &WorkerContextSnapshot, driver: &DriverFacts, l
 
 /// 派生线程边界：进程级字段一致，线程级字段为 `None`，`is_canceled` 为错误。
 fn check_spawned_threads(snapshot: &WorkerContextSnapshot, label: &str) {
-    assert_eq!(snapshot.spawned_task_id, None, "{label}: std::thread task id must be None");
-    assert_eq!(snapshot.spawned_task_name, None, "{label}: std::thread task name must be None");
-    assert_eq!(snapshot.spawned_job_id, snapshot.job_id, "{label}: std::thread job id");
-    assert_eq!(snapshot.spawned_actor_id, snapshot.actor_id, "{label}: std::thread actor id");
-    assert_eq!(snapshot.tokio_task_id, None, "{label}: tokio task id must be None");
-    assert!(snapshot.tokio_thread_is_new, "{label}: tokio task did not run on another OS thread");
-    match &snapshot.tokio_canceled {
-        Err(msg) => assert!(msg.contains("Ray runtime error"), "{label}: tokio is_canceled error kind: {msg}"),
-        Ok(v) => panic!("{label}: tokio is_canceled returned Ok({v})"),
+    for (thread, spawned) in [
+        ("std::thread", &snapshot.spawned),
+        ("tokio", &snapshot.tokio_spawned),
+    ] {
+        assert_eq!(spawned.task_id, None, "{label}: {thread} task id");
+        assert_eq!(spawned.task_name, None, "{label}: {thread} task name");
+        assert_eq!(spawned.job_id, snapshot.job_id, "{label}: {thread} job id");
+        assert_eq!(spawned.worker_id, snapshot.worker_id, "{label}: {thread} worker id");
+        assert_eq!(spawned.actor_id, snapshot.actor_id, "{label}: {thread} actor id");
+        assert_eq!(spawned.actor_name, snapshot.actor_name, "{label}: {thread} actor name");
+        assert_eq!(spawned.namespace, snapshot.namespace, "{label}: {thread} namespace");
+        match &spawned.canceled {
+            Err(msg) => assert!(msg.contains("Ray runtime error"), "{label}: {thread} is_canceled: {msg}"),
+            Ok(v) => panic!("{label}: {thread} is_canceled returned Ok({v})"),
+        }
     }
+}
+
+fn wait_for_cancellation_start(ray: &Ray, counter: &ActorHandle) {
+    let method = format!("{COUNTER_FACTORY}::get");
+    let deadline = Instant::now() + Duration::from_millis(TIMEOUT_MS as u64);
+    loop {
+        let started = ray
+            .actor_call(counter.id(), &method, &[], &[])
+            .expect("submit cancellation start check")
+            .cast::<i64>()
+            .get_timeout(TIMEOUT_MS)
+            .expect("read cancellation counter");
+        match started {
+            1 => return,
+            0 => assert!(Instant::now() < deadline, "cancellation task did not start"),
+            other => panic!("unexpected cancellation counter: {other}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn check_shutdown_queries(ray: Ray, namespace: &str) {
+    let ctx = get_runtime_context();
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let reader = scope.spawn(move || {
+            assert_eq!(ctx.namespace().expect("namespace before shutdown"), namespace);
+            assert!(!ctx.was_current_actor_restarted().expect("restart flag before shutdown"));
+            ready_tx.send(()).expect("notify shutdown thread");
+            let deadline = Instant::now() + Duration::from_millis(TIMEOUT_MS as u64);
+            let (mut namespace_closed, mut restart_closed) = (false, false);
+            while !namespace_closed || !restart_closed {
+                match ctx.namespace() {
+                    Ok(value) => assert_eq!(value, namespace),
+                    Err(RayError::Runtime(_)) => namespace_closed = true,
+                    Err(err) => panic!("namespace during shutdown: {err}"),
+                }
+                match ctx.was_current_actor_restarted() {
+                    Ok(restarted) => assert!(!restarted),
+                    Err(RayError::Runtime(_)) => restart_closed = true,
+                    Err(err) => panic!("restart flag during shutdown: {err}"),
+                }
+                assert!(Instant::now() < deadline, "queries still accepted during shutdown");
+            }
+        });
+        ready_rx.recv().expect("start concurrent queries");
+        drop(ray);
+        reader.join().expect("shutdown query thread");
+    });
 }
 
 struct DriverFacts {
@@ -314,11 +379,16 @@ fn main() {
 
     // 9. 任务取消协作检测
     println!("\n--- 9. cancellation ---");
-    let max_polls = serialize(&250u32).expect("serialize max_polls");
+    let counter = ray
+        .actor_create(COUNTER_FACTORY, &[&serialize(&0i64).expect("serialize zero")], &ActorOptions::new())
+        .expect("create cancellation counter");
+    let serialized_counter = serialize(&counter.serialize().expect("serialize counter handle"))
+        .expect("encode counter handle argument");
+    let max_polls = serialize(&1000u32).expect("serialize max_polls");
     let pending = ray
-        .task_call("wait_for_cancellation", &[&max_polls], &[], &TaskOptions::new())
+        .task_call("wait_for_cancellation", &[&serialized_counter, &max_polls], &[], &TaskOptions::new())
         .expect("submit wait_for_cancellation");
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    wait_for_cancellation_start(&ray, &counter);
     ray.cancel(pending.id(), false, false).expect("cancel wait_for_cancellation");
     let observed = pending
         .cast::<Result<bool, String>>()
@@ -329,6 +399,7 @@ fn main() {
         Ok(false) => panic!("task never observed cancellation"),
         Err(msg) => panic!("wait_for_cancellation failed: {msg}"),
     }
+    ray.kill_actor(&counter, true).expect("kill cancellation counter");
 
     // 10. 可重启 actor：重启后 was_current_actor_restarted() 为 true
     println!("\n--- 10. restarted actor ---");
@@ -372,6 +443,6 @@ fn main() {
     ray.kill_actor(&concurrent, true).expect("kill concurrent");
     ray.kill_actor(&anon, true).expect("kill anon");
     ray.kill_actor(&actor, true).expect("kill actor");
-    drop(ray);
+    check_shutdown_queries(ray, &driver.namespace);
     println!("\nPASS: runtime_context_cluster_test all checks passed");
 }

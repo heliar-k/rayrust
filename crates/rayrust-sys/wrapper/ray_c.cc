@@ -790,6 +790,29 @@ struct RuntimeGate {
     std::condition_variable drained;
     int in_flight = 0;
     std::atomic<bool> closing{false};
+    bool initializing = false;
+};
+
+/// 运行时发布前拒绝上下文查询；在同一互斥锁下开始初始化和读取 SDK 的运行时指针。
+class RuntimeInitializationGuard {
+public:
+    explicit RuntimeInitializationGuard(RuntimeGate *gate) : gate_(gate) {
+        if (gate_) {
+            std::lock_guard<std::mutex> lock(gate_->mutex);
+            gate_->initializing = true;
+        }
+    }
+    ~RuntimeInitializationGuard() {
+        if (gate_) {
+            std::lock_guard<std::mutex> lock(gate_->mutex);
+            gate_->initializing = false;
+        }
+    }
+    RuntimeInitializationGuard(const RuntimeInitializationGuard &) = delete;
+    RuntimeInitializationGuard &operator=(const RuntimeInitializationGuard &) = delete;
+
+private:
+    RuntimeGate *gate_;
 };
 
 struct ProcessContextHub {
@@ -2188,7 +2211,8 @@ static int parse_bundle_index(const nlohmann::json &j) {
 /// 成员都没有默认成员初始化器（cpp/include/ray/api/task_options.h:100、:111），而
 /// `GetBundleID`（cpp/src/ray/runtime/task/native_task_submitter.cc:57-65）在组非空时
 /// 会读它。JSON 里没有这个键时就保持 -1。
-static std::shared_ptr<ray::internal::RayRuntime> process_runtime();
+static std::shared_ptr<ray::internal::RayRuntime> process_runtime(
+    rayrust_abi::AbstractRayRuntimeGetInstanceFn get_instance = nullptr);
 
 static void parse_placement_group_fields(ray::internal::RayRuntime *runtime,
                                          const nlohmann::json &j,
@@ -2799,6 +2823,7 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
                 RAY_ERROR_KIND_RUNTIME);
             return -1;
         }
+        RuntimeInitializationGuard initializing(already_initialized ? nullptr : &init_hub->runtime_gate);
         // 在 `ray::Init()` 之前冻结并排空所有在途 `ray_register_*` 写入，避免与派发竞态。
         // 若初始化失败且原先未初始化，RAII 析构自动解冻。
         RegistrationFreezeGuard reg_freeze(!already_initialized);
@@ -2864,16 +2889,14 @@ int ray_init(const char *address, int local_mode, const char *node_ip,
                 cur->IsLocalMode() ? 1 : 2, std::memory_order_release);
         }
         reg_freeze.commit();
-        open_runtime_gate();
         if (!already_initialized) {
             local_tasks().ids.clear();
             local_tasks().shutting_down = false;
-            // 新运行时建立成功之后才记录一份给本地模式的 `ray_get_namespace`；未传入时为空串。
-            // 关闭进行中被拒、参数校验失败、`ray::Init` 抛异常这三条路径都不会写到这里，
-            // 已初始化时的调用也不写：运行时不换，命名空间就不换。
+            // 本地 namespace 与运行时一起开放给查询。
             std::lock_guard<std::mutex> namespace_lock(init_namespace_mutex());
-            init_namespace() = config.ray_namespace;
+            init_namespace().swap(config.ray_namespace);
         }
+        open_runtime_gate();
         return 0;
     } RAY_CATCH
     return -1;
@@ -3006,11 +3029,12 @@ static std::shared_ptr<ray::internal::RayRuntime> borrowed_abstract_runtime() {
     return fn();
 }
 
-static std::shared_ptr<ray::internal::RayRuntime> process_runtime() {
+static std::shared_ptr<ray::internal::RayRuntime> process_runtime(
+    rayrust_abi::AbstractRayRuntimeGetInstanceFn get_instance) {
     if (auto runtime = ray::internal::GetRayRuntime()) {
         return runtime;
     }
-    return borrowed_abstract_runtime();
+    return get_instance ? get_instance() : borrowed_abstract_runtime();
 }
 
 /// 运行时是不是由别的 DSO 建的：本 .so 内联的 `RayRuntimeHolder` 为空，而
@@ -3084,7 +3108,8 @@ int ray_check_private_symbol(const char *mangled_name) {
 /// 取这次调用要用的运行时。先检查全进程共享的关闭闸门，再读取运行时指针，
 /// 避免关闭期间与 SDK 拆卸竞态或误报“未初始化”。关闭标志用 RAY_ERROR_KIND_RUNTIME 的
 /// 类别，Rust 侧据此得到 RayError::Runtime。共享 hub 不可用时干净报错而非终止进程。
-static std::shared_ptr<ray::internal::RayRuntime> runtime_for_call() {
+static std::shared_ptr<ray::internal::RayRuntime> runtime_for_call(
+    rayrust_abi::AbstractRayRuntimeGetInstanceFn get_instance = nullptr) {
     ProcessContextHub *hub = try_active_context_hub();
     if (hub == nullptr) {
         set_last_error("Ray runtime is not initialized");
@@ -3094,7 +3119,7 @@ static std::shared_ptr<ray::internal::RayRuntime> runtime_for_call() {
         set_last_error_kind(kRuntimeClosingMessage, RAY_ERROR_KIND_RUNTIME);
         return nullptr;
     }
-    auto runtime = process_runtime();
+    auto runtime = process_runtime(get_instance);
     if (!runtime) {
         set_last_error("Ray runtime is not initialized");
         return nullptr;
@@ -3103,6 +3128,62 @@ static std::shared_ptr<ray::internal::RayRuntime> runtime_for_call() {
 }
 
 namespace {
+
+/// 短查询在解析私有符号后进入关闭闸门，并与 `ray_init` 串行读取 SDK 运行时指针。
+class RuntimeContextCall {
+    std::optional<RefCountTicket> ticket_;
+    rayrust_abi::NativeRayRuntimeGetWorkerContextFn native_ = nullptr;
+    rayrust_abi::LocalModeRayRuntimeGetWorkerContextFn local_ = nullptr;
+    std::string native_error_;
+    std::string local_error_;
+
+public:
+    std::shared_ptr<ray::internal::RayRuntime> runtime;
+
+    explicit RuntimeContextCall(bool needs_worker_context = true) {
+        std::string err;
+        auto get_instance = rayrust_abi::resolve_abstract_runtime_get_instance(err);
+        if (!get_instance) {
+            set_last_error(err.c_str());
+            return;
+        }
+        if (needs_worker_context) {
+            native_ = rayrust_abi::resolve_native_get_worker_context(native_error_);
+            local_ = rayrust_abi::resolve_local_mode_get_worker_context(local_error_);
+        }
+        ticket_.emplace();
+        if (!ticket_->entered) {
+            ticket_->set_refusal_error();
+            return;
+        }
+        auto &gate = active_context_hub()->runtime_gate;
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        if (gate.initializing && !gate.closing) {
+            set_last_error_kind("the Ray runtime is still initializing", RAY_ERROR_KIND_RUNTIME);
+            return;
+        }
+        runtime = runtime_for_call(get_instance);
+        if (runtime && !ray::IsInitialized()) {
+            runtime.reset();
+            set_last_error("Ray runtime is not initialized");
+        }
+    }
+
+    const ray::core::WorkerContext *worker_context() const {
+        if (runtime->IsLocalMode()) {
+            if (local_) {
+                return &local_(reinterpret_cast<ray::internal::LocalModeRayRuntime *>(runtime.get()));
+            }
+            set_last_error(local_error_.c_str());
+        } else {
+            if (native_) {
+                return &native_(reinterpret_cast<ray::internal::NativeRayRuntime *>(runtime.get()));
+            }
+            set_last_error(native_error_.c_str());
+        }
+        return nullptr;
+    }
+};
 
 /// 提交普通任务；本地模式持锁检查关闭标志、按阈值裁剪并记录返回的 object id。
 /// 集群模式直接提交，由调用方在解析 options 之前已持有 `RefCountTicket`。
@@ -5268,10 +5349,10 @@ bool ray_is_local_mode(void) {
 ray_bytes_t ray_get_namespace(void) {
     ray_clear_error();
     try {
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-        if (runtime->IsLocalMode()) return dup_bytes(saved_init_namespace());
-        return dup_bytes(runtime->GetNamespace());
+        RuntimeContextCall call(/*needs_worker_context=*/false);
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        if (call.runtime->IsLocalMode()) return dup_bytes(saved_init_namespace());
+        return dup_bytes(call.runtime->GetNamespace());
     } catch (const std::exception &e) {
         set_last_error_exception(e);
     } catch (...) {
@@ -5433,21 +5514,6 @@ int ray_cancel(const char *id_data, size_t id_len, bool force_kill, bool recursi
 
 namespace {
 
-/// 取当前运行时的 `WorkerContext`。集群模式经 `NativeRayRuntime::GetWorkerContext()`，本地模式经
-/// `LocalModeRayRuntime::GetWorkerContext()`（它返回内联在运行时里的那一份的引用）；两条路径都由
-/// `dlsym` 解析，不依赖虚函数表槽位。符号未命中时返回 `nullptr`，原因在 `err_out`。
-const ray::core::WorkerContext *worker_context_for(
-    ray::internal::RayRuntime &runtime, std::string &err_out) {
-    if (runtime.IsLocalMode()) {
-        auto fn = rayrust_abi::resolve_local_mode_get_worker_context(err_out);
-        if (fn == nullptr) return nullptr;
-        return &fn(reinterpret_cast<ray::internal::LocalModeRayRuntime *>(&runtime));
-    }
-    auto fn = rayrust_abi::resolve_native_get_worker_context(err_out);
-    if (fn == nullptr) return nullptr;
-    return &fn(reinterpret_cast<ray::internal::NativeRayRuntime *>(&runtime));
-}
-
 /// 本地模式与集群模式都要解析的 `WorkerContext` 成员函数符号集合。调用方在持有
 /// `RefCountTicket` 之前调用，确保持有 ticket 期间绝不调用 `dlsym()`。
 struct WorkerContextSymbols {
@@ -5512,18 +5578,10 @@ ray_bytes_t ray_get_job_id(void) {
             set_last_error(sym_err.c_str());
             return ray_bytes_t{nullptr, 0};
         }
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            ticket.set_refusal_error();
-            return ray_bytes_t{nullptr, 0};
-        }
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-        const ray::core::WorkerContext *ctx = worker_context_for(*runtime, sym_err);
-        if (ctx == nullptr) {
-            set_last_error(sym_err.c_str());
-            return ray_bytes_t{nullptr, 0};
-        }
+        RuntimeContextCall call;
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        auto *ctx = call.worker_context();
+        if (!ctx) return ray_bytes_t{nullptr, 0};
         ray::JobID job_id = get_ctx(ctx);
         return dup_bytes(job_id.Binary());
     } RAY_CATCH
@@ -5539,18 +5597,10 @@ ray_bytes_t ray_get_worker_id(void) {
             set_last_error(sym_err.c_str());
             return ray_bytes_t{nullptr, 0};
         }
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            ticket.set_refusal_error();
-            return ray_bytes_t{nullptr, 0};
-        }
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-        const ray::core::WorkerContext *ctx = worker_context_for(*runtime, sym_err);
-        if (ctx == nullptr) {
-            set_last_error(sym_err.c_str());
-            return ray_bytes_t{nullptr, 0};
-        }
+        RuntimeContextCall call;
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        auto *ctx = call.worker_context();
+        if (!ctx) return ray_bytes_t{nullptr, 0};
         return dup_bytes(get_ctx(ctx).Binary());
     } RAY_CATCH
     return ray_bytes_t{nullptr, 0};
@@ -5565,19 +5615,11 @@ ray_bytes_t ray_get_task_id(void) {
             set_last_error(sym_err.c_str());
             return ray_bytes_t{nullptr, 0};
         }
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            ticket.set_refusal_error();
-            return ray_bytes_t{nullptr, 0};
-        }
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-        if (runtime->IsLocalMode()) return dup_bytes(std::string());
-        const ray::core::WorkerContext *ctx = worker_context_for(*runtime, sym_err);
-        if (ctx == nullptr) {
-            set_last_error(sym_err.c_str());
-            return ray_bytes_t{nullptr, 0};
-        }
+        RuntimeContextCall call;
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        if (call.runtime->IsLocalMode()) return dup_bytes(std::string());
+        auto *ctx = call.worker_context();
+        if (!ctx) return ray_bytes_t{nullptr, 0};
         if (!in_worker_task_context(*ctx, syms)) return dup_bytes(std::string());
         const ray::TaskID &task_id = syms.get_current_task_id(ctx);
         if (task_id.IsNil()) return dup_bytes(std::string());
@@ -5596,19 +5638,11 @@ ray_bytes_t ray_get_task_name(void) {
             set_last_error(sym_err.c_str());
             return ray_bytes_t{nullptr, 0};
         }
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            ticket.set_refusal_error();
-            return ray_bytes_t{nullptr, 0};
-        }
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-        if (runtime->IsLocalMode()) return dup_bytes(std::string());
-        const ray::core::WorkerContext *ctx = worker_context_for(*runtime, sym_err);
-        if (ctx == nullptr) {
-            set_last_error(sym_err.c_str());
-            return ray_bytes_t{nullptr, 0};
-        }
+        RuntimeContextCall call;
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        if (call.runtime->IsLocalMode()) return dup_bytes(std::string());
+        auto *ctx = call.worker_context();
+        if (!ctx) return ray_bytes_t{nullptr, 0};
         if (!in_worker_task_context(*ctx, syms)) return dup_bytes(std::string());
         std::shared_ptr<const ray::core::TaskSpecification> task = syms.get_current_task(ctx);
         return dup_bytes(get_name(task.get()));
@@ -5625,19 +5659,11 @@ ray_bytes_t ray_get_actor_id(void) {
             set_last_error(sym_err.c_str());
             return ray_bytes_t{nullptr, 0};
         }
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            ticket.set_refusal_error();
-            return ray_bytes_t{nullptr, 0};
-        }
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-        if (runtime->IsLocalMode()) return dup_bytes(std::string());
-        const ray::core::WorkerContext *ctx = worker_context_for(*runtime, sym_err);
-        if (ctx == nullptr) {
-            set_last_error(sym_err.c_str());
-            return ray_bytes_t{nullptr, 0};
-        }
+        RuntimeContextCall call;
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        if (call.runtime->IsLocalMode()) return dup_bytes(std::string());
+        auto *ctx = call.worker_context();
+        if (!ctx) return ray_bytes_t{nullptr, 0};
         const ray::ActorID &actor_id = get_ctx(ctx);
         if (actor_id.IsNil()) return dup_bytes(std::string());
         return dup_bytes(actor_id.Binary());
@@ -5665,19 +5691,11 @@ ray_bytes_t ray_get_actor_name(int *has_actor) {
             set_last_error(sym_err.c_str());
             return ray_bytes_t{nullptr, 0};
         }
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            ticket.set_refusal_error();
-            return ray_bytes_t{nullptr, 0};
-        }
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-        if (runtime->IsLocalMode()) return dup_bytes(std::string());
-        const ray::core::WorkerContext *ctx = worker_context_for(*runtime, sym_err);
-        if (ctx == nullptr) {
-            set_last_error(sym_err.c_str());
-            return ray_bytes_t{nullptr, 0};
-        }
+        RuntimeContextCall call;
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        if (call.runtime->IsLocalMode()) return dup_bytes(std::string());
+        auto *ctx = call.worker_context();
+        if (!ctx) return ray_bytes_t{nullptr, 0};
         // `CoreWorker::GetActorName()` 经 `ActorManager::GetActorHandle(actor_id_)` 取 handle，
         // 缺 handle 时 RAY_CHECK 终止进程（src/ray/core_worker/actor_manager.cc:52-59），
         // RAY_CATCH 拦不住。只有集群模式下、core worker 已初始化、进程是 WORKER 且
@@ -5702,19 +5720,11 @@ ray_bytes_t ray_get_placement_group_id(void) {
             set_last_error(sym_err.c_str());
             return ray_bytes_t{nullptr, 0};
         }
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            ticket.set_refusal_error();
-            return ray_bytes_t{nullptr, 0};
-        }
-        auto runtime = runtime_for_call();
-        if (!runtime) return ray_bytes_t{nullptr, 0};
-        if (runtime->IsLocalMode()) return dup_bytes(std::string());
-        const ray::core::WorkerContext *ctx = worker_context_for(*runtime, sym_err);
-        if (ctx == nullptr) {
-            set_last_error(sym_err.c_str());
-            return ray_bytes_t{nullptr, 0};
-        }
+        RuntimeContextCall call;
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        if (call.runtime->IsLocalMode()) return dup_bytes(std::string());
+        auto *ctx = call.worker_context();
+        if (!ctx) return ray_bytes_t{nullptr, 0};
         ray::PlacementGroupID pg_id = get_ctx(ctx);
         if (pg_id.IsNil()) return dup_bytes(std::string());
         return dup_bytes(pg_id.Binary());
@@ -5725,14 +5735,28 @@ ray_bytes_t ray_get_placement_group_id(void) {
 int ray_was_current_actor_restarted_checked(void) {
     ray_clear_error();
     try {
-        auto runtime = runtime_for_call();
-        if (!runtime) return -1;
-        return runtime->WasCurrentActorRestarted() ? 1 : 0;
-    } catch (const std::exception &e) {
-        set_last_error_exception(e);
-    } catch (...) {
-        set_last_error("unknown exception");
-    }
+        std::string sym_err;
+        auto worker_type = rayrust_abi::resolve_worker_context_get_worker_type(sym_err);
+        auto actor_id = worker_type
+                            ? rayrust_abi::resolve_worker_context_get_current_actor_id(sym_err)
+                            : nullptr;
+        if (!actor_id) {
+            set_last_error(sym_err.c_str());
+            return -1;
+        }
+        std::shared_ptr<ray::internal::RayRuntime> actor_runtime;
+        {
+            RuntimeContextCall call;
+            if (!call.runtime) return -1;
+            if (call.runtime->IsLocalMode()) return 0;
+            auto *ctx = call.worker_context();
+            if (!ctx) return -1;
+            if (worker_type(ctx) != ray::core::WORKER || actor_id(ctx).IsNil()) return 0;
+            actor_runtime = std::move(call.runtime);
+        }
+        // 只有 Ray 管理生命周期的 Actor worker 查询 GCS，驱动进程的关闭无需等待网络请求。
+        return actor_runtime->WasCurrentActorRestarted() ? 1 : 0;
+    } RAY_CATCH
     return -1;
 }
 
@@ -5746,18 +5770,10 @@ int ray_should_capture_child_tasks_in_placement_group(void) {
             set_last_error(sym_err.c_str());
             return -1;
         }
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            ticket.set_refusal_error();
-            return -1;
-        }
-        auto runtime = runtime_for_call();
-        if (!runtime) return -1;
-        const ray::core::WorkerContext *ctx = worker_context_for(*runtime, sym_err);
-        if (ctx == nullptr) {
-            set_last_error(sym_err.c_str());
-            return -1;
-        }
+        RuntimeContextCall call;
+        if (!call.runtime) return -1;
+        auto *ctx = call.worker_context();
+        if (!ctx) return -1;
         return should_capture(ctx) ? 1 : 0;
     } RAY_CATCH
     return -1;
@@ -5777,22 +5793,14 @@ int ray_is_current_task_canceled(void) {
             set_last_error(sym_err.c_str());
             return -1;
         }
-        RefCountTicket ticket;
-        if (!ticket.entered) {
-            ticket.set_refusal_error();
-            return -1;
-        }
-        auto runtime = runtime_for_call();
-        if (!runtime) return -1;
-        if (runtime->IsLocalMode()) {
+        RuntimeContextCall call;
+        if (!call.runtime) return -1;
+        if (call.runtime->IsLocalMode()) {
             set_last_error_kind(kNotInWorkerTaskMessage, RAY_ERROR_KIND_RUNTIME);
             return -1;
         }
-        const ray::core::WorkerContext *ctx = worker_context_for(*runtime, sym_err);
-        if (ctx == nullptr) {
-            set_last_error(sym_err.c_str());
-            return -1;
-        }
+        auto *ctx = call.worker_context();
+        if (!ctx) return -1;
         if (!in_worker_task_context(*ctx, syms) || !cw_is_init()) {
             set_last_error_kind(kNotInWorkerTaskMessage, RAY_ERROR_KIND_RUNTIME);
             return -1;

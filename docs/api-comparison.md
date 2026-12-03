@@ -103,7 +103,7 @@ Note: async task submission entry points (`fn_remote_async`, `fn_remote_async_wi
 
 Thread and async boundaries: `job_id`, `worker_id`, `actor_id`, `actor_name` and `namespace` are process-level and read the same on every thread. `task_id`, `task_name` and `is_canceled` answer only on the thread Ray dispatched the task to: inside a thread started with `std::thread::spawn` or `tokio::spawn` from a task or actor, `get_task_id()` and `get_task_name()` return `None` and `is_canceled()` returns `Err(RayError::Runtime)`, never the random task ID Ray assigns to an unannounced thread. Inside an `async fn` task or actor method the task identity stays the same across `.await` points.
 
-The queries resolve `WorkerContext`, `CoreWorker` and `TaskSpecification` members from `libray_api.so` through `dlsym`, so a Ray upgrade that drops or renames one of them is reported by the ABI guard test and by `Ray::connect`'s symbol warm-up instead of a link error.
+The queries resolve `WorkerContext`, `CoreWorker` and `TaskSpecification` members from `libray_api.so` through `dlsym`. If a Ray upgrade removes or renames a symbol, the ABI guard test and queries that need the symbol report the missing name.
 
 ## Cross-Language Calls (Python)
 

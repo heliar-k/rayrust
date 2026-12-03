@@ -1202,7 +1202,7 @@ ray_bytes_t ray_get_actor(const char *name, const char *ray_namespace,
 // ─── Runtime Context ──────────────────────────────────────────
 //
 // 运行时上下文查询。全部复用 `runtime_for_call()` 与全进程共享的 `RefCountTicket`
-// 关闭闸门，未初始化或关闭期间一律拒绝。集群模式下经 `dlsym` 调用
+// 关闭闸门，未初始化、正在初始化或关闭期间一律拒绝。私有符号在进入闸门前解析。集群模式下调用
 // `NativeRayRuntime::GetWorkerContext()`、本地模式下经 `LocalModeRayRuntime::GetWorkerContext()`
 // 取得 `WorkerContext`，再按 `runtime->IsLocalMode()` 与 `WorkerContext::GetWorkerType()`
 // 执行各入口的前置守卫。
@@ -1258,7 +1258,7 @@ ray_bytes_t ray_get_actor_name(int *has_actor);
 ray_bytes_t ray_get_placement_group_id(void);
 
 /// 当前 actor 是否重启过：1 = 是，0 = 否，-1 = 出错（类别与原因在错误通道）。
-/// 本地模式返回 0（与 `ray_was_current_actor_restarted` 一致）。
+/// 驱动、本地模式和普通任务返回 0；只有 Actor worker 在退出闸门后查询 GCS。
 int ray_was_current_actor_restarted_checked(void);
 
 /// 当前上下文是否把子任务捕获进 placement group：1 = 是，0 = 否，-1 = 出错。

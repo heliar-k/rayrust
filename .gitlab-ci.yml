@@ -100,6 +100,7 @@ cluster:
     - cargo run --release --example error_kinds_test
     - cargo run --release --example mixed_batch_test
     - cargo run --release --example worker_runtime_test
+    - cargo run --release --example runtime_context_cluster_test
     - cargo run --release --example actor_soundness_test
     - cargo run --release --example actor_soundness_test -- local
     - cargo run --release --example actor_async_concurrent_test
