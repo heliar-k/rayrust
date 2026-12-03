@@ -631,7 +631,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on `ubuntu-24.04` (`linux/x86_6
 
 `cargo fmt --check` and `cargo clippy` are omitted because the repository carries pre-existing `rustfmt` diffs and `clippy` warnings on `main`.
 
-GitLab CI (`.gitlab-ci.yml`) runs the same two jobs. The runner is a shell executor on a container that provides Python 3.10, g++ and git; that container has no Docker daemon, so the jobs declare no `image:` and there is no Python setup step. It carries no Rust toolchain, so every job installs the stable toolchain with `rustup` and extracts the `ray-cpp` wheel with `python3 -m zipfile`, caching the toolchain and the cargo registry in `.ci/` inside the project directory. Ray versions, build and test commands, and the `2.60.1` download-branch assertions match the GitHub workflow. The cluster job additionally sets `RAY_USAGE_STATS_ENABLED=0` to keep Ray's usage-stats reporting off the CI runs.
+GitLab CI (`.gitlab-ci.yml`) runs the same two jobs. The runner is a shell executor on the `rl_public_images/gitlab-ci-runner-rust` image (Dockerfile in `fuxi-rl/gitlab-ci/dockerfiles`), which provides Python 3.10, g++, git and a Rust stable toolchain; that container has no Docker daemon, so the jobs declare no `image:` and there is no Python setup step. Every job refreshes the toolchain with `rustup update stable` and extracts the `ray-cpp` wheel with `python3 -m zipfile`. Ray versions, build and test commands, and the `2.60.1` download-branch assertions match the GitHub workflow. The cluster job additionally sets `RAY_USAGE_STATS_ENABLED=0` to keep Ray's usage-stats reporting off the CI runs.
 
 ## License
 

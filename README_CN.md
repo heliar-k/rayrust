@@ -610,7 +610,7 @@ GitHub Actions（`.github/workflows/ci.yml`）在 `ubuntu-24.04` 上通过 `acti
 
 CI 未包含 `cargo fmt --check` 与 `cargo clippy`：仓库在 `main` 分支上已存在既有的 `rustfmt` 格式差异与 `clippy` 警告，`cargo fmt --check` 在 `main` 上无法通过。
 
-GitLab CI（`.gitlab-ci.yml`）运行同样的两条作业。runner 使用 shell executor，跑在一个提供 Python 3.10、g++ 与 git 的容器里；该容器没有 docker daemon，所以作业不声明 `image:`，也没有安装 Python 的步骤。容器里没有 Rust 工具链，所以每条作业都用 `rustup` 安装 stable 工具链、用 `python3 -m zipfile` 解开 `ray-cpp` 轮子，工具链与 cargo 注册表缓存在工程目录内的 `.ci/`。Ray 版本矩阵、构建与测试命令、以及 `2.60.1` 上对下载分支的断言都与 GitHub workflow 一致。集群作业另外设置 `RAY_USAGE_STATS_ENABLED=0`，关掉 Ray 的远程使用统计上报。
+GitLab CI（`.gitlab-ci.yml`）运行同样的两条作业。runner 使用 shell executor，跑在镜像 `rl_public_images/gitlab-ci-runner-rust` 里（Dockerfile 在 `fuxi-rl/gitlab-ci/dockerfiles`），该镜像提供 Python 3.10、g++、git 与 Rust stable；容器没有 docker daemon，所以作业不声明 `image:`，也没有安装 Python 的步骤。每条作业用 `rustup update stable` 跟上当前 stable，用 `python3 -m zipfile` 解开 `ray-cpp` 轮子。Ray 版本矩阵、构建与测试命令、以及 `2.60.1` 上对下载分支的断言都与 GitHub workflow 一致。集群作业另外设置 `RAY_USAGE_STATS_ENABLED=0`，关掉 Ray 的远程使用统计上报。
 
 ## License
 
