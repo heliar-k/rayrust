@@ -15,7 +15,7 @@ This guide maps `rayrust` APIs against Ray Python (`ray >= 2.56.1`) and the Ray 
 | Shutdown | Automatic on last `Ray` handle `Drop` (RAII) | `ray.shutdown()` | `ray::Shutdown()` |
 | Check initialization | `ray.is_initialized()` | `ray.is_initialized()` | `ray::IsInitialized()` |
 | Check local mode | `ray.is_local_mode()` | — | `ray::internal::GetRayRuntime()->IsLocalMode()` |
-| Current job namespace | `ray.namespace()` | `ray.get_runtime_context().namespace` | `ray::GetNamespace()` (cluster mode; accesses CoreWorker directly) |
+| Current job namespace | `ray.namespace()` / `get_runtime_context().namespace()` | `ray.get_runtime_context().namespace` | `ray::GetNamespace()` (cluster mode; accesses CoreWorker directly) |
 | Node IP | `RayConfig::node_ip(ip)` | `ray.init(_node_ip_address=ip)` | `ray::Init(config, argc, argv)` with `--ray_node_ip_address` (`RayConfig` has no field) |
 | Worker library search path | `RayConfig::code_search_path(paths)` | `ray.init(job_config=JobConfig(code_search_path=...))` | `config.code_search_path` |
 | Job runtime environment | `RayConfig::runtime_env(json)` | `ray.init(runtime_env={...})` | `config.runtime_env` |
@@ -80,8 +80,30 @@ Note: async task submission entry points (`fn_remote_async`, `fn_remote_async_wi
 | Look up named actor | `ray.get_actor(name, namespace)` (returns `Ok(None)` when absent) | `ray.get_actor(name, namespace=...)` (raises `ValueError` when absent) | `ray::GetActor<T>(name, namespace)` |
 | Kill actor | `ray.kill_actor(&handle, no_restart)` | `ray.kill(actor, no_restart=...)` | `handle.Kill(no_restart)` |
 | Intentional self-exit | `rayrust::exit_actor()` | `ray.actor.exit_actor()` | `ray::ExitActor()` |
-| Check actor restart | `ray.was_current_actor_restarted()` | `ray.get_runtime_context().was_current_actor_reconstructed` | `ray::WasCurrentActorRestarted()` |
+| Check actor restart | `ray.was_current_actor_restarted()` / `get_runtime_context().was_current_actor_restarted()` | `ray.get_runtime_context().was_current_actor_reconstructed` | `ray::WasCurrentActorRestarted()` |
 | Serialize / restore handle | `handle.serialize()` / `ActorHandle::from_serialized(bytes)` | Pickling an `ActorHandle` | `ray::ActorHandle<T>::FromBytes(bytes)`; low-level `ray::internal::RayRuntime::SerializeActorHandle` / `DeserializeAndRegisterActorHandle` |
+
+## Runtime Context
+
+`get_runtime_context()` (or `ray.runtime_context()`) returns a `Copy` handle whose methods query the calling process and thread. Unlike `Ray`, it needs no handle, so remote functions and actors call it directly inside the worker process; every method returns `RayError::Runtime` before `ray_init` and after shutdown.
+
+| Field | Rust (`RuntimeContext`) | Python (`ray.get_runtime_context()`) | C++ SDK (`ray::`) | Driver | Cluster task / actor | Local mode |
+| --- | --- | --- | --- | --- | --- | --- |
+| Job ID (8 hex chars) | `get_job_id()` | `get_job_id()` | `WorkerContext::GetCurrentJobID()` (private) | own job ID | same as driver | `01000000` |
+| Worker ID (56 hex chars) | `get_worker_id()` | `get_worker_id()` | `WorkerContext::GetWorkerID()` (private) | driver's own | distinct from driver | local `WorkerContext` value |
+| Task ID (48 hex chars) | `get_task_id()` | `get_task_id()` | `WorkerContext::GetCurrentTaskID()` (private) | `None` | `Some(id)`, distinct per task or actor method call | `None` |
+| Task name | `get_task_name()` | `get_task_name()` | `TaskSpecification::GetName()` (private) | `None` | `Some(name)` (registered name or `TaskOptions::name`; actor creation task is `<actor name>:<factory>`) | `None` |
+| Actor ID (32 hex chars) | `get_actor_id()` | `get_actor_id()` | `WorkerContext::GetCurrentActorID()` (private) | `None` | `Some(id)` matching the driver's `ActorHandle::id()` in an actor, `None` in a plain task | `None` |
+| Actor name | `get_actor_name()` | `get_actor_name()` | `CoreWorker::GetActorName()` (private) | `None` | `Some(name)` for a named actor, `Some("")` for an anonymous actor, `None` in a plain task | `None` |
+| Placement group ID (36 hex chars) | `get_placement_group_id()` | `get_placement_group_id()` | `WorkerContext::GetCurrentPlacementGroupId()` (private) | `None` | `Some(id)` when bound through `TaskOptions` / `ActorOptions`, else `None` | `None` |
+| Capture child tasks into placement group | `should_capture_child_tasks_in_placement_group()` | `should_capture_child_tasks_in_placement_group` | `WorkerContext::ShouldCaptureChildTasksInPlacementGroup()` (private) | `false` | reads the task spec's flag; the C++ SDK has no `capture_child_tasks` option, so actors created through it report `false` as well | `false` |
+| Was current actor restarted | `was_current_actor_restarted()` | `was_current_actor_reconstructed` | `ray::WasCurrentActorRestarted()` | `false` | `true` after a restart when `max_restarts > 0` | `false` |
+| Namespace | `namespace()` | `namespace` | `ray::GetNamespace()` | job namespace | same as driver | value passed to `RayConfig::namespace` |
+| Is current task canceled | `is_canceled()` | `is_canceled()` | `CoreWorker::IsTaskCanceled(const TaskID &)` (private) | `Err(RayError::Runtime)` | `Ok(true)` after `Ray::cancel` on the task | `Err(RayError::Runtime)` |
+
+Thread and async boundaries: `job_id`, `worker_id`, `actor_id`, `actor_name` and `namespace` are process-level and read the same on every thread. `task_id`, `task_name` and `is_canceled` answer only on the thread Ray dispatched the task to: inside a thread started with `std::thread::spawn` or `tokio::spawn` from a task or actor, `get_task_id()` and `get_task_name()` return `None` and `is_canceled()` returns `Err(RayError::Runtime)`, never the random task ID Ray assigns to an unannounced thread. Inside an `async fn` task or actor method the task identity stays the same across `.await` points.
+
+The queries resolve `WorkerContext`, `CoreWorker` and `TaskSpecification` members from `libray_api.so` through `dlsym`. If a Ray upgrade removes or renames a symbol, the ABI guard test and queries that need the symbol report the missing name.
 
 ## Cross-Language Calls (Python)
 
@@ -172,5 +194,5 @@ The following Ray Python or C++ SDK features are not currently exposed in `rayru
 - Java cross-language calls (`JavaFunction`, `JavaActorClass`, `JavaActorMethod`)
 - Streaming generators (`yield` tasks / `ObjectRefGenerator`), Ray Data, Ray Train, Ray Tune, and Ray Serve
 - Node affinity and custom scheduling strategies beyond placement groups, task retries (`max_retries` / `retry_exceptions`), and actor `max_task_retries` / `max_pending_calls`
-- Runtime context fields beyond `namespace` and `was_current_actor_restarted` (such as `get_job_id`, `get_task_id`, `get_node_id`, `get_actor_id`)
+- Runtime context fields beyond the table above (`get_node_id`, `get_temp_dir`, `get_session_name`, `get_assigned_resources`, `get_accelerator_ids`, `get_node_labels`, `get_runtime_env_string`, `current_actor`, `gcs_address`, `get_task_function_name`); `get_node_id` depends on upstream exporting `CoreWorker::GetCurrentNodeId()` (ray-project/ray#68777)
 - Reading nested `ObjectRef`s returned inside Python objects (`RayObject::GetNestedRefs` is not in the public C++ SDK headers)

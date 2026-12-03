@@ -327,6 +327,33 @@ extern "C" {
         ray_namespace: *const c_char,
         out_meta: *mut RayActorHandleMeta,
     ) -> RayBytes;
+
+    // Runtime Context
+    /// Return the current job ID as 4 raw binary bytes.
+    pub fn ray_get_job_id() -> RayBytes;
+    /// Return the current worker ID as 28 raw binary bytes.
+    pub fn ray_get_worker_id() -> RayBytes;
+    /// Return the current thread's task ID as 24 raw binary bytes, or a non-null zero-length
+    /// buffer when the thread is not executing a worker task.
+    pub fn ray_get_task_id() -> RayBytes;
+    /// Return the current thread's task name as UTF-8, or a non-null zero-length buffer when
+    /// the thread is not executing a worker task.
+    pub fn ray_get_task_name() -> RayBytes;
+    /// Return the current actor ID as 16 raw binary bytes, or a non-null zero-length buffer
+    /// when this process is not an actor.
+    pub fn ray_get_actor_id() -> RayBytes;
+    /// Return the current actor's name as UTF-8 and write `1` to `has_actor` when this process
+    /// is an actor (`0` otherwise; an anonymous actor yields a zero-length buffer with `1`).
+    pub fn ray_get_actor_name(has_actor: *mut c_int) -> RayBytes;
+    /// Return the bound placement group ID as 18 raw binary bytes, or a non-null zero-length
+    /// buffer when none is bound.
+    pub fn ray_get_placement_group_id() -> RayBytes;
+    /// Return whether the current actor was restarted (`1` yes, `0` no, `-1` error).
+    pub fn ray_was_current_actor_restarted_checked() -> c_int;
+    /// Return whether child tasks are captured into the placement group (`1` yes, `0` no, `-1` error).
+    pub fn ray_should_capture_child_tasks_in_placement_group() -> c_int;
+    /// Return whether the current worker task was cancelled (`1` yes, `0` no, `-1` error).
+    pub fn ray_is_current_task_canceled() -> c_int;
     /// Cancel a running or pending task by object ID (`0` on success, `-1` on error).
     pub fn ray_cancel(
         id_data: *const c_char,

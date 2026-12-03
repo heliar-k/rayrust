@@ -15,7 +15,7 @@
 | 关闭运行时 | 最后一个 `Ray` 句柄 `Drop` 时自动关闭（RAII） | `ray.shutdown()` | `ray::Shutdown()` |
 | 查询初始化状态 | `ray.is_initialized()` | `ray.is_initialized()` | `ray::IsInitialized()` |
 | 查询是否本地模式 | `ray.is_local_mode()` | 无 | `ray::internal::GetRayRuntime()->IsLocalMode()` |
-| 当前作业 namespace | `ray.namespace()` | `ray.get_runtime_context().namespace` | `ray::GetNamespace()`（集群模式可用，直接访问 CoreWorker） |
+| 当前作业 namespace | `ray.namespace()` / `get_runtime_context().namespace()` | `ray.get_runtime_context().namespace` | `ray::GetNamespace()`（集群模式可用，直接访问 CoreWorker） |
 | 节点 IP | `RayConfig::node_ip(ip)` | `ray.init(_node_ip_address=ip)` | 通过 `ray::Init(config, argc, argv)` 传入 `--ray_node_ip_address`（`RayConfig` 无此字段） |
 | worker 动态库路径 | `RayConfig::code_search_path(paths)` | `ray.init(job_config=JobConfig(code_search_path=...))` | `config.code_search_path` |
 | 作业级 runtime_env | `RayConfig::runtime_env(json)` | `ray.init(runtime_env={...})` | `config.runtime_env` |
@@ -80,8 +80,30 @@
 | 按名查找 Actor | `ray.get_actor(name, namespace)`（不存在时返回 `Ok(None)`） | `ray.get_actor(name, namespace=...)`（不存在时抛出 `ValueError`） | `ray::GetActor<T>(name, namespace)` |
 | 终止 Actor | `ray.kill_actor(&handle, no_restart)` | `ray.kill(actor, no_restart=...)` | `handle.Kill(no_restart)` |
 | Actor 主动退出 | `rayrust::exit_actor()` | `ray.actor.exit_actor()` | `ray::ExitActor()` |
-| 检查当前 Actor 是否重启过 | `ray.was_current_actor_restarted()` | `ray.get_runtime_context().was_current_actor_reconstructed` | `ray::WasCurrentActorRestarted()` |
+| 检查当前 Actor 是否重启过 | `ray.was_current_actor_restarted()` / `get_runtime_context().was_current_actor_restarted()` | `ray.get_runtime_context().was_current_actor_reconstructed` | `ray::WasCurrentActorRestarted()` |
 | 序列化与还原句柄 | `handle.serialize()` / `ActorHandle::from_serialized(bytes)` | pickle 序列化 `ActorHandle` | `ray::ActorHandle<T>::FromBytes(bytes)`；底层为 `ray::internal::RayRuntime::SerializeActorHandle` / `DeserializeAndRegisterActorHandle` |
+
+## 运行时上下文
+
+`get_runtime_context()`（或 `ray.runtime_context()`）返回一个 `Copy` 句柄，它的方法查询调用进程与调用线程的运行时上下文。与 `Ray` 不同，它不需要句柄，远程函数与 Actor 可以在 worker 进程里直接调用；`ray_init` 之前与关闭之后，每个方法都返回 `RayError::Runtime`。
+
+| 字段 | Rust（`RuntimeContext`） | Python（`ray.get_runtime_context()`） | C++ SDK（`ray::`） | 驱动进程 | 集群任务 / Actor | 本地模式 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 作业 ID（8 位十六进制） | `get_job_id()` | `get_job_id()` | `WorkerContext::GetCurrentJobID()`（私有） | 本作业的 ID | 与驱动一致 | `01000000` |
+| worker ID（56 位十六进制） | `get_worker_id()` | `get_worker_id()` | `WorkerContext::GetWorkerID()`（私有） | 驱动自己的 ID | 与驱动不同 | 本地 `WorkerContext` 的值 |
+| 任务 ID（48 位十六进制） | `get_task_id()` | `get_task_id()` | `WorkerContext::GetCurrentTaskID()`（私有） | `None` | `Some(id)`，每个任务或 Actor 方法调用各不相同 | `None` |
+| 任务名 | `get_task_name()` | `get_task_name()` | `TaskSpecification::GetName()`（私有） | `None` | `Some(name)`（注册名或 `TaskOptions::name`；Actor 创建任务名为 `<Actor 名>:<factory>`） | `None` |
+| Actor ID（32 位十六进制） | `get_actor_id()` | `get_actor_id()` | `WorkerContext::GetCurrentActorID()`（私有） | `None` | Actor 内为 `Some(id)`，与驱动手里 `ActorHandle::id()` 一致；普通任务内为 `None` | `None` |
+| Actor 名 | `get_actor_name()` | `get_actor_name()` | `CoreWorker::GetActorName()`（私有） | `None` | 命名 Actor 为 `Some(name)`，匿名 Actor 为 `Some("")`，普通任务为 `None` | `None` |
+| Placement Group ID（36 位十六进制） | `get_placement_group_id()` | `get_placement_group_id()` | `WorkerContext::GetCurrentPlacementGroupId()`（私有） | `None` | 通过 `TaskOptions` / `ActorOptions` 绑定时为 `Some(id)`，否则为 `None` | `None` |
+| 子任务是否捕获进 Placement Group | `should_capture_child_tasks_in_placement_group()` | `should_capture_child_tasks_in_placement_group` | `WorkerContext::ShouldCaptureChildTasksInPlacementGroup()`（私有） | `false` | 读取任务规格里的标志；C++ SDK 没有 `capture_child_tasks` 选项，经它创建的 Actor 同样读到 `false` | `false` |
+| 当前 Actor 是否重启过 | `was_current_actor_restarted()` | `was_current_actor_reconstructed` | `ray::WasCurrentActorRestarted()` | `false` | `max_restarts > 0` 时重启后为 `true` | `false` |
+| namespace | `namespace()` | `namespace` | `ray::GetNamespace()` | 作业 namespace | 与驱动一致 | 传给 `RayConfig::namespace` 的值 |
+| 当前任务是否被取消 | `is_canceled()` | `is_canceled()` | `CoreWorker::IsTaskCanceled(const TaskID &)`（私有） | `Err(RayError::Runtime)` | 对该任务调用 `Ray::cancel` 之后为 `Ok(true)` | `Err(RayError::Runtime)` |
+
+线程与异步边界：`job_id`、`worker_id`、`actor_id`、`actor_name` 与 `namespace` 是进程级字段，任意线程读到的值相同。`task_id`、`task_name` 与 `is_canceled` 只在 Ray 派发任务的那条线程上有答案：在任务或 Actor 内部用 `std::thread::spawn` 或 `tokio::spawn` 派生出的线程里，`get_task_id()` 与 `get_task_name()` 返回 `None`，`is_canceled()` 返回 `Err(RayError::Runtime)`，不会读到 Ray 为未登记线程懒分配的随机任务 ID。在 `async fn` 任务或 Actor 方法内，任务标识在 `.await` 前后保持一致。
+
+这些查询通过 `dlsym` 从 `libray_api.so` 解析 `WorkerContext`、`CoreWorker` 与 `TaskSpecification` 的成员函数。Ray 升级移除符号或更改符号名称时，ABI 守卫测试和依赖该符号的查询会报告缺失的符号名称。
 
 ## 跨语言调用（Python）
 
@@ -172,5 +194,5 @@
 - Java 跨语言调用（`JavaFunction`、`JavaActorClass`、`JavaActorMethod`）
 - 流式生成器（`yield` 任务 / `ObjectRefGenerator`），以及 Ray Data、Ray Train、Ray Tune、Ray Serve
 - 节点亲和性与 placement group 之外的自定义调度策略、任务自动重试（`max_retries` / `retry_exceptions`），以及 Actor 的 `max_task_retries` / `max_pending_calls`
-- 除 `namespace` 与 `was_current_actor_restarted` 以外的运行时上下文查询（如 `get_job_id`、`get_task_id`、`get_node_id`、`get_actor_id`）
+- 上表之外的运行时上下文字段（`get_node_id`、`get_temp_dir`、`get_session_name`、`get_assigned_resources`、`get_accelerator_ids`、`get_node_labels`、`get_runtime_env_string`、`current_actor`、`gcs_address`、`get_task_function_name`）；`get_node_id` 依赖上游导出 `CoreWorker::GetCurrentNodeId()`（ray-project/ray#68777）
 - 读取 Python 返回对象内部的嵌套 `ObjectRef`（`RayObject::GetNestedRefs` 未在公开 C++ SDK 头文件中暴露）

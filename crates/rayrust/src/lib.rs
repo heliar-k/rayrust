@@ -250,6 +250,7 @@ pub mod error;
 pub mod metric;
 pub mod object_ref;
 pub mod runtime;
+pub mod runtime_context;
 pub mod serialize;
 pub mod task_args;
 
@@ -266,6 +267,7 @@ pub use object_ref::ObjectRef;
 pub use runtime::{
     ActorHandle, ActorLifetime, ActorOptions, PlacementGroupInfo, Ray, RayConfig, TaskOptions,
 };
+pub use runtime_context::{get_runtime_context, RuntimeContext};
 pub use task_args::{TaskArg, TaskArgs};
 
 /// Terminate the currently executing actor intentionally from inside an actor method.
@@ -334,6 +336,7 @@ pub mod prelude {
     pub use crate::runtime::{
         ActorHandle, ActorLifetime, ActorOptions, PlacementGroupInfo, Ray, RayConfig, TaskOptions,
     };
+    pub use crate::runtime_context::{get_runtime_context, RuntimeContext};
     pub use crate::serialize::{
         deserialize, deserialize_value, deserialize_xlang, deserialize_xlang_value, serialize,
         serialize_xlang,

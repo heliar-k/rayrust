@@ -43,3 +43,6 @@ venv/
 
 # Ray
 ray_session/
+
+# 本地中间结果目录
+.scratch/

@@ -33,6 +33,7 @@ Ray 的 Rust SDK —— 通过 FFI 封装 Ray C++ SDK，提供地道的 Rust API
 | `put_xlang`（集群模式经 `CoreWorker::Put` 写入 9 字节 XLANG 头与 `XLANG` metadata；本地模式无 `CoreWorker` 与 Python 执行器，返回错误，见 #21） | ❌ | ✅ |
 | `ActorHandle::serialize()` / `ActorHandle::from_serialized()`（跨进程交接 actor 句柄；本地模式无 `CoreWorker`，返回 `RayError::Ffi`） | ❌ | ✅ |
 | `exit_actor()` / `ray.was_current_actor_restarted()`（actor 方法内的生命周期辅助接口；本地模式下 `exit_actor()` 为空操作且 `was_current_actor_restarted()` 始终返回 `false`） | ✅ | ✅ |
+| `RuntimeContext`（`get_runtime_context()` / `ray.runtime_context()`：作业、worker、任务、actor 与 placement group 的标识及 `is_canceled()`；远程任务与 actor 内部无需 `Ray` 句柄即可调用；任务级字段在驱动与派生线程上返回 `None`） | ✅ | ✅ |
 | 指标 API（基于 `libray_api.so` 的 `Gauge`、`Counter`、`Histogram`、`Sum`；本地模式空操作返回；上游将 `metrics_agent_port` 固定为 `-1`，仅在进程内注册与聚合） | ✅ | ✅ |
 | `ray_last_error_bytes()`（带长度的线程局部错误字节；Rust 提取格式化异常文本，失败时按 UTF-8 lossy 回退） | ✅ | ✅ |
 
@@ -345,6 +346,48 @@ sum.record(256.0, &[])?;
 ```
 
 指标句柄可在 `Ray::connect` 之前或任务与 actor 内部构造，并可跨越运行时关闭与重建周期复用。录制调用在参数校验之后受活跃运行时的关闭拦截保护：本地模式不启动 `CoreWorker` 且作为空操作返回 `Ok(())`，集群模式受上游 `ProcessHelper::RayStart` 将 `CoreWorkerOptions::metrics_agent_port` 固定设为 `-1` 的限制只在进程内完成注册与聚合。
+
+### 运行时上下文
+
+```rust
+use rayrust::prelude::*;
+
+#[rayrust::remote]
+fn trace_work(load: u64) -> Result<String, String> {
+    let ctx = rayrust::get_runtime_context();
+    let job_id = ctx.get_job_id().map_err(|e| e.to_string())?;
+    let task_id = ctx
+        .get_task_id()
+        .map_err(|e| e.to_string())?
+        .expect("runs inside a worker task");
+    Ok(format!("job {job_id} task {task_id}"))
+}
+
+struct Bounded;
+
+#[rayrust::actor]
+impl Bounded {
+    fn new() -> Self {
+        Bounded
+    }
+
+    fn run_until_cancelled(&self) -> Result<usize, String> {
+        let ctx = rayrust::get_runtime_context();
+        let actor_id = ctx
+            .get_actor_id()
+            .map_err(|e| e.to_string())?
+            .expect("runs inside an actor");
+        let mut rounds = 0;
+        while !ctx.is_canceled().map_err(|e| e.to_string())? {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            rounds += 1;
+        }
+        Ok(rounds)
+    }
+}
+```
+
+`RuntimeContext` 不需要 `Ray` 句柄，远程函数与 actor 可以在 worker 进程里直接调用。进程级字段（`get_job_id`、`get_worker_id`、`get_actor_id`、`get_actor_name`、`namespace`）在任意线程上读到的值相同；线程级字段（`get_task_id`、`get_task_name`、`is_canceled`）只在 Ray 派发任务的那条线程上有答案，在用 `std::thread::spawn` 或 `tokio::spawn` 启动的线程上返回 `None` / `RayError::Runtime`。`Ray::connect` 之前与关闭之后，每个方法都返回 `RayError::Runtime`。`docs/api-comparison_CN.md` 逐项列出每个字段在驱动、集群任务与 actor、本地模式下的取值。
 
 ## 示例
 

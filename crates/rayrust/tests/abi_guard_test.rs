@@ -8,7 +8,7 @@ use std::os::raw::c_char;
 use rayrust::sys::{self, CBytesGuard, ErrorKind, RayBytes};
 use rayrust::Ray;
 
-fn private_symbols_for_current_abi() -> [&'static str; 12] {
+fn private_symbols_for_current_abi() -> [&'static str; 25] {
     let (create_gsa, get_internal_kv, status_to_string) = match sys::BUILD_GLIBCXX_CXX11_ABI {
         "0" => (
             "_ZN3ray8internal13ProcessHelper25CreateGlobalStateAccessorERKSsi",
@@ -19,6 +19,17 @@ fn private_symbols_for_current_abi() -> [&'static str; 12] {
             "_ZN3ray8internal13ProcessHelper25CreateGlobalStateAccessorERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEi",
             "_ZN3ray3gcs19GlobalStateAccessor13GetInternalKVERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES9_",
             "_ZNK3ray6Status8ToStringB5cxx11Ev",
+        ),
+        other => panic!("unexpected BUILD_GLIBCXX_CXX11_ABI value: {other}"),
+    };
+    let (task_spec_get_name, core_worker_get_actor_name) = match sys::BUILD_GLIBCXX_CXX11_ABI {
+        "0" => (
+            "_ZNK3ray17TaskSpecification7GetNameEv",
+            "_ZNK3ray4core10CoreWorker12GetActorNameEv",
+        ),
+        "1" => (
+            "_ZNK3ray17TaskSpecification7GetNameB5cxx11Ev",
+            "_ZNK3ray4core10CoreWorker12GetActorNameB5cxx11Ev",
         ),
         other => panic!("unexpected BUILD_GLIBCXX_CXX11_ABI value: {other}"),
     };
@@ -35,6 +46,19 @@ fn private_symbols_for_current_abi() -> [&'static str; 12] {
         "_ZN3ray4core10CoreWorker10CancelTaskERKNS_8ObjectIDEbb",
         "_ZN3ray6StatusD1Ev",
         status_to_string,
+        "_ZN3ray8internal16NativeRayRuntime16GetWorkerContextEv",
+        "_ZN3ray8internal19LocalModeRayRuntime16GetWorkerContextEv",
+        "_ZNK3ray4core13WorkerContext13GetWorkerTypeEv",
+        "_ZNK3ray4core13WorkerContext11GetWorkerIDEv",
+        "_ZNK3ray4core13WorkerContext15GetCurrentJobIDEv",
+        "_ZNK3ray4core13WorkerContext16GetCurrentTaskIDEv",
+        "_ZNK3ray4core13WorkerContext17GetCurrentActorIDEv",
+        "_ZNK3ray4core13WorkerContext26GetCurrentPlacementGroupIdEv",
+        "_ZNK3ray4core13WorkerContext39ShouldCaptureChildTasksInPlacementGroupEv",
+        "_ZNK3ray4core13WorkerContext14GetCurrentTaskEv",
+        "_ZNK3ray4core10CoreWorker14IsTaskCanceledERKNS_6TaskIDE",
+        task_spec_get_name,
+        core_worker_get_actor_name,
     ]
 }
 

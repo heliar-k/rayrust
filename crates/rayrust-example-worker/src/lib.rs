@@ -1123,6 +1123,273 @@ pub extern "C" fn __rayrust_test_worker_drain_done() -> bool {
     WORKER_DRAIN_TASK_DONE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+// ─── RuntimeContext 集群模式验证 ────────────────────────────
+
+/// 一个普通任务在 worker 里看到的全部上下文，序列化后交回驱动逐项核对。
+#[derive(serde::Serialize)]
+pub struct WorkerContextSnapshot {
+    /// `get_job_id()`，应与驱动一致。
+    pub job_id: String,
+    /// `get_worker_id()`，应与驱动不同。
+    pub worker_id: String,
+    /// `get_task_id()` 的第一次读数。
+    pub task_id: Option<String>,
+    /// `get_task_id()` 的第二次读数，应与第一次相同。
+    pub task_id_again: Option<String>,
+    /// `get_task_name()`。
+    pub task_name: Option<String>,
+    /// `get_actor_id()`。
+    pub actor_id: Option<String>,
+    /// `get_actor_name()`。
+    pub actor_name: Option<String>,
+    /// `get_placement_group_id()`。
+    pub placement_group_id: Option<String>,
+    /// `namespace()`，应与驱动一致。
+    pub namespace: String,
+    /// `was_current_actor_restarted()`。
+    pub restarted: bool,
+    /// `should_capture_child_tasks_in_placement_group()`。
+    pub capture_children: bool,
+    /// `is_canceled()` 的结果文本。
+    pub canceled: Result<bool, String>,
+    /// `std::thread::spawn` 内查询到的上下文。
+    pub spawned: SpawnedContext,
+    /// `tokio::spawn` 内查询到的上下文。
+    pub tokio_spawned: SpawnedContext,
+}
+
+/// 派生线程观察到的运行时上下文。
+#[derive(serde::Serialize)]
+pub struct SpawnedContext {
+    job_id: String,
+    worker_id: String,
+    actor_id: Option<String>,
+    actor_name: Option<String>,
+    namespace: String,
+    task_id: Option<String>,
+    task_name: Option<String>,
+    canceled: Result<bool, String>,
+}
+
+fn ctx_err<E: std::fmt::Display>(e: E) -> String {
+    format!("{e}")
+}
+
+fn spawned_context() -> SpawnedContext {
+    let ctx = rayrust::get_runtime_context();
+    SpawnedContext {
+        job_id: ctx.get_job_id().expect("spawned job id"),
+        worker_id: ctx.get_worker_id().expect("spawned worker id"),
+        actor_id: ctx.get_actor_id().expect("spawned actor id"),
+        actor_name: ctx.get_actor_name().expect("spawned actor name"),
+        namespace: ctx.namespace().expect("spawned namespace"),
+        task_id: ctx.get_task_id().expect("spawned task id"),
+        task_name: ctx.get_task_name().expect("spawned task name"),
+        canceled: ctx.is_canceled().map_err(ctx_err),
+    }
+}
+
+/// 在 Ray 执行线程及两类派生线程上采集快照。
+fn snapshot_in_worker() -> WorkerContextSnapshot {
+    let ctx = rayrust::get_runtime_context();
+    let spawned = std::thread::spawn(spawned_context)
+        .join()
+        .expect("spawned thread");
+    WorkerContextSnapshot {
+        job_id: ctx.get_job_id().expect("job id"),
+        worker_id: ctx.get_worker_id().expect("worker id"),
+        task_id: ctx.get_task_id().expect("task id"),
+        task_id_again: ctx.get_task_id().expect("task id again"),
+        task_name: ctx.get_task_name().expect("task name"),
+        actor_id: ctx.get_actor_id().expect("actor id"),
+        actor_name: ctx.get_actor_name().expect("actor name"),
+        placement_group_id: ctx.get_placement_group_id().expect("pg id"),
+        namespace: ctx.namespace().expect("namespace"),
+        restarted: ctx.was_current_actor_restarted().expect("restarted"),
+        capture_children: ctx
+            .should_capture_child_tasks_in_placement_group()
+            .expect("capture flag"),
+        canceled: ctx.is_canceled().map_err(ctx_err),
+        spawned,
+        tokio_spawned: tokio_spawn_probe(),
+    }
+}
+
+/// 独立的 Tokio runtime 让 `tokio::spawn` 在 Ray 执行线程之外查询。
+fn tokio_spawn_probe() -> SpawnedContext {
+    let ray_thread = std::thread::current().id();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            tokio::spawn(async move {
+                assert_ne!(std::thread::current().id(), ray_thread);
+                spawned_context()
+            })
+            .await
+            .expect("tokio task")
+        })
+    })
+    .join()
+    .expect("probe thread")
+}
+
+/// 普通同步任务内的上下文快照。
+#[rayrust::remote]
+pub fn runtime_context_snapshot() -> Result<WorkerContextSnapshot, String> {
+    Ok(snapshot_in_worker())
+}
+
+/// `async fn` 任务内 `.await` 前后读到的上下文：两次读取的线程级字段必须一致。
+#[rayrust::remote]
+pub async fn runtime_context_async_snapshot() -> Result<WorkerContextSnapshot, String> {
+    let before = snapshot_in_worker();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let ctx = rayrust::get_runtime_context();
+    let after_task_id = ctx.get_task_id().map_err(ctx_err)?;
+    let after_task_name = ctx.get_task_name().map_err(ctx_err)?;
+    if before.task_id != after_task_id || before.task_name != after_task_name {
+        return Err(format!(
+            "task identity changed across .await: {:?}/{:?} -> {:?}/{:?}",
+            before.task_id, before.task_name, after_task_id, after_task_name
+        ));
+    }
+    Ok(before)
+}
+
+/// 通过 `Counter` 通知驱动任务已启动，然后在期限内等待取消。
+#[rayrust::remote]
+pub fn wait_for_cancellation(serialized_counter: Vec<u8>, max_polls: u32) -> Result<bool, String> {
+    let ctx = rayrust::get_runtime_context();
+    assert!(!ctx.is_canceled().map_err(ctx_err)?, "task starts uncancelled");
+    let (_, started) = call_actor_in_worker(serialized_counter, 1)?;
+    assert_eq!(started, 1, "cancellation task must signal exactly once");
+    for _ in 0..max_polls {
+        if ctx.is_canceled().map_err(ctx_err)? {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(false)
+}
+
+/// 带自定义名称的任务，核对 `get_task_name` 读到的是 `TaskOptions::name`。
+#[rayrust::remote]
+pub fn runtime_context_named_task() -> Result<Option<String>, String> {
+    rayrust::get_runtime_context().get_task_name().map_err(ctx_err)
+}
+
+/// 在 actor 构造函数里读到的 `actor_id` / `task_id`，供驱动与 handle 对照。
+#[derive(serde::Serialize, Clone)]
+pub struct CtorContext {
+    /// 构造函数里的 `get_actor_id()`，应与驱动手里的 handle id 一致。
+    pub actor_id: Option<String>,
+    /// 构造函数里的 `get_task_id()`：actor 创建任务也是一个任务，应有 id。
+    pub task_id: Option<String>,
+    /// 构造函数里的 `get_task_name()`：命名 actor 的创建任务名是 `<actor_name>:<factory>`。
+    pub task_name: Option<String>,
+}
+
+/// 上下文验证 actor：命名、同步方法。
+struct ContextActor {
+    ctor: CtorContext,
+}
+
+#[rayrust::actor]
+impl ContextActor {
+    fn new() -> Self {
+        let ctx = rayrust::get_runtime_context();
+        let ctor = CtorContext {
+            actor_id: ctx.get_actor_id().expect("ctor actor id"),
+            task_id: ctx.get_task_id().expect("ctor task id"),
+            task_name: ctx.get_task_name().expect("ctor task name"),
+        };
+        ContextActor { ctor }
+    }
+
+    fn ctor_context(&self) -> Result<CtorContext, String> {
+        Ok(CtorContext {
+            actor_id: self.ctor.actor_id.clone(),
+            task_id: self.ctor.task_id.clone(),
+            task_name: self.ctor.task_name.clone(),
+        })
+    }
+
+    fn snapshot(&self) -> Result<WorkerContextSnapshot, String> {
+        Ok(snapshot_in_worker())
+    }
+
+    async fn snapshot_async(&self) -> Result<WorkerContextSnapshot, String> {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        Ok(snapshot_in_worker())
+    }
+}
+
+/// 匿名、`async fn new` 的 actor，用来核对匿名 actor 的 `get_actor_name` 是 `Some("")`。
+struct AnonymousContextActor;
+
+#[rayrust::actor]
+impl AnonymousContextActor {
+    async fn new() -> Self {
+        AnonymousContextActor
+    }
+
+    async fn actor_name(&self) -> Result<Option<String>, String> {
+        rayrust::get_runtime_context()
+            .get_actor_name()
+            .map_err(ctx_err)
+    }
+}
+
+/// 并发 actor，用来核对 `concurrent` 模式下的上下文。
+struct ConcurrentContextActor;
+
+#[rayrust::actor(concurrent)]
+impl ConcurrentContextActor {
+    fn new() -> Self {
+        ConcurrentContextActor
+    }
+
+    fn snapshot(&self) -> Result<WorkerContextSnapshot, String> {
+        Ok(snapshot_in_worker())
+    }
+}
+
+/// 可重启 actor：方法里 panic 使进程退出，`max_restarts > 0` 时重启后
+/// `was_current_actor_restarted()` 应为 `true`。
+struct RestartableContextActor {
+    restarted: bool,
+}
+
+#[rayrust::actor]
+impl RestartableContextActor {
+    fn new() -> Self {
+        let restarted = rayrust::get_runtime_context()
+            .was_current_actor_restarted()
+            .expect("restarted flag in ctor");
+        RestartableContextActor { restarted }
+    }
+
+    fn restarted(&self) -> Result<bool, String> {
+        let ctx = rayrust::get_runtime_context();
+        let live = ctx.was_current_actor_restarted().map_err(ctx_err)?;
+        if live != self.restarted {
+            return Err(format!(
+                "ctor saw restarted={} but method saw restarted={}",
+                self.restarted, live
+            ));
+        }
+        Ok(live)
+    }
+
+    fn panic_once(&self) -> i32 {
+        42
+    }
+}
+
 /// 在宿主 `ray_shutdown()` 关门之后从 worker `.so` 调用 `ray_put`，
 /// 验证全进程共享 `RuntimeGate` 立即拒绝并返回关闭错误（而非“未初始化”）。
 #[no_mangle]
