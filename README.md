@@ -23,7 +23,7 @@ rayrust wraps the Ray C++ SDK (`libray_api.so`) via a C ABI layer, providing idi
 | Python task (cross-language, complex types) | ✅ | ✅ |
 | Python actor (cross-language; local mode refuses creation #68 and calls #59) | ❌ | ✅ |
 | Resource scheduling (`TaskOptions` / `ActorOptions` builder) | ✅ | ✅ |
-| `ActorOptions`: name, namespace, max_restarts, max_concurrency, runtime_env, placement_group | ✅ | ✅ |
+| `ActorOptions`: name, ray_namespace, max_restarts, max_concurrency, runtime_env, placement_group | ✅ | ✅ |
 | `ActorLifetime::Detached` (detached actors) | ✅ | ✅ |
 | `RayConfig.namespace` (job-level namespace) | ✅ | ✅ |
 | PlacementGroup (`create` / `remove` work in both modes; `wait_ready`, `placement_groups`, `by_id`, `by_name`, and `TaskOptions`/`ActorOptions` binding require cluster mode) | ✅ | ✅ |
@@ -34,7 +34,7 @@ rayrust wraps the Ray C++ SDK (`libray_api.so`) via a C ABI layer, providing idi
 | `rmpv::Value` dynamic deserialization | ✅ | ✅ |
 | `put_xlang` (writes the 9-byte XLANG header and `XLANG` metadata via `CoreWorker::Put` in cluster mode; local mode has no `CoreWorker` or Python executor and returns an error, see #21) | ❌ | ✅ |
 | `ActorHandle::serialize()` / `ActorHandle::from_serialized()` (actor handle handoff across processes; local mode has no `CoreWorker` and returns `RayError::Ffi`) | ❌ | ✅ |
-| `exit_actor()` / `Ray::was_current_actor_restarted()` (actor lifecycle helpers inside actor methods; local mode treats `exit_actor()` as a no-op and `was_current_actor_restarted()` always returns `false`) | ✅ | ✅ |
+| `exit_actor()` / `ray.was_current_actor_restarted()` (actor lifecycle helpers inside actor methods; local mode treats `exit_actor()` as a no-op and `was_current_actor_restarted()` always returns `false`) | ✅ | ✅ |
 | Metrics (`Gauge`, `Counter`, `Histogram`, `Sum` via `libray_api.so`; local mode is a no-op; upstream `metrics_agent_port = -1` skips agent export) | ✅ | ✅ |
 | `ray_last_error_bytes()` (thread-local error bytes + length; Rust extracts formatted exception text with UTF-8 lossy fallback) | ✅ | ✅ |
 
@@ -199,7 +199,7 @@ let handle = sharedcounter_actor_create(&ray, &opts, 10)?;
 let v: i64 = sharedcounter_get(&ray, &handle).await?.get_async().await?;
 ```
 
-When a synchronous method finds its `std::sync` lock contended while running on a Tokio executor thread, it returns an error naming the call instead of blocking that thread; run such calls inside `tokio::task::spawn_blocking` wrapped in `rayrust::with_blocking_context` to wait for the lock normally.
+In local mode, invoking an actor synchronously (`{type}_{method}_sync` or `Ray::actor_call`) directly from a Tokio executor thread returns an error naming the call whenever the actor lock (`std::sync` or `tokio::sync`, for either sync or `async fn` methods) is contended, preventing the executor thread from stalling. Prefer the generated async caller (`{type}_{method}(&ray, &handle, ...).await`), or wrap blocking calls inside `tokio::task::spawn_blocking` with `rayrust::with_blocking_context`. When an `async fn` actor method running in local mode spawns a Tokio subtask that issues nested actor calls, use `rayrust::spawn_in_actor_context` so the child task inherits the live actor lock and callback context.
 
 ### Actor Pools
 
@@ -381,9 +381,9 @@ Rust application code
     v
 rayrust (safe Rust API)
     Ray (RAII context: connect / drop)
-    ObjectRef<T>, ActorHandle, ActorOptions, TaskOptions
+    ObjectRef<T>, ActorHandle, ActorPool, ActorOptions, TaskOptions
     TaskArg / TaskArgs (value or &ObjectRef<T> per argument)
-    #[remote]/#[actor] macros → &Ray callers
+    #[remote] / #[actor] / #[actor(concurrent)] macros → &Ray callers
     get_async (bounded `Get` on the tokio blocking pool), persistent tokio runtime
     |
     v

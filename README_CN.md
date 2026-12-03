@@ -21,7 +21,7 @@ Ray 的 Rust SDK —— 通过 FFI 封装 Ray C++ SDK，提供地道的 Rust API
 | Python 任务（跨语言，复杂类型） | ✅ | ✅ |
 | Python Actor（跨语言；本地模式拒绝创建（#68）与调用（#59）） | ❌ | ✅ |
 | 资源调度（`TaskOptions` / `ActorOptions` builder） | ✅ | ✅ |
-| `ActorOptions`：name、namespace、max_restarts、max_concurrency、runtime_env、placement_group | ✅ | ✅ |
+| `ActorOptions`：name、ray_namespace、max_restarts、max_concurrency、runtime_env、placement_group | ✅ | ✅ |
 | `ActorLifetime::Detached`（detached actor） | ✅ | ✅ |
 | `RayConfig.namespace`（job 级命名空间） | ✅ | ✅ |
 | PlacementGroup（`create` / `remove` 在两种模式下可用；`wait_ready`、`placement_groups`、`by_id`、`by_name` 以及 `TaskOptions`/`ActorOptions` 绑定需集群模式） | ✅ | ✅ |
@@ -32,7 +32,7 @@ Ray 的 Rust SDK —— 通过 FFI 封装 Ray C++ SDK，提供地道的 Rust API
 | `rmpv::Value` 动态反序列化 | ✅ | ✅ |
 | `put_xlang`（集群模式经 `CoreWorker::Put` 写入 9 字节 XLANG 头与 `XLANG` metadata；本地模式无 `CoreWorker` 与 Python 执行器，返回错误，见 #21） | ❌ | ✅ |
 | `ActorHandle::serialize()` / `ActorHandle::from_serialized()`（跨进程交接 actor 句柄；本地模式无 `CoreWorker`，返回 `RayError::Ffi`） | ❌ | ✅ |
-| `exit_actor()` / `Ray::was_current_actor_restarted()`（actor 方法内的生命周期辅助接口；本地模式下 `exit_actor()` 为空操作且 `was_current_actor_restarted()` 始终返回 `false`） | ✅ | ✅ |
+| `exit_actor()` / `ray.was_current_actor_restarted()`（actor 方法内的生命周期辅助接口；本地模式下 `exit_actor()` 为空操作且 `was_current_actor_restarted()` 始终返回 `false`） | ✅ | ✅ |
 | 指标 API（基于 `libray_api.so` 的 `Gauge`、`Counter`、`Histogram`、`Sum`；本地模式空操作返回；上游将 `metrics_agent_port` 固定为 `-1`，仅在进程内注册与聚合） | ✅ | ✅ |
 | `ray_last_error_bytes()`（带长度的线程局部错误字节；Rust 提取格式化异常文本，失败时按 UTF-8 lossy 回退） | ✅ | ✅ |
 
@@ -197,7 +197,7 @@ let handle = sharedcounter_actor_create(&ray, &opts, 10)?;
 let v: i64 = sharedcounter_get(&ray, &handle).await?.get_async().await?;
 ```
 
-在 Tokio 执行器线程上调用同步方法、而 `std::sync` 锁正被其他任务持有时，该调用返回带方法名的错误，不会阻塞这个执行器线程；需要正常等锁时，把调用放进 `tokio::task::spawn_blocking`，并在闭包内套一层 `rayrust::with_blocking_context`。
+在本地模式下，直接在 Tokio 执行器线程上通过同步调用器（`{type}_{method}_sync` 或 `Ray::actor_call`）调用 Actor 方法时，无论底层锁是 `std::sync` 还是 `tokio::sync`、也无论目标方法是同步还是 `async fn`，只要遇到锁争用都会返回带方法名的错误，避免阻塞执行器线程。优先改用生成的异步调用器（`{type}_{method}(&ray, &handle, ...).await`），或把同步调用放进 `tokio::task::spawn_blocking` 并在闭包内套一层 `rayrust::with_blocking_context`。本地模式下在 `async fn` Actor 方法内派生会发起嵌套 Actor 调用的 Tokio 子任务时，使用 `rayrust::spawn_in_actor_context` 让子任务继承当前的 Actor 锁与回调上下文。
 
 ### Actor 池
 
@@ -360,9 +360,9 @@ Rust 应用代码
     v
 rayrust（安全 Rust API）
     Ray (RAII context: connect / drop)
-    ObjectRef<T>, ActorHandle, ActorOptions, TaskOptions
+    ObjectRef<T>, ActorHandle, ActorPool, ActorOptions, TaskOptions
     TaskArg / TaskArgs（每个参数是值或 &ObjectRef<T>）
-    #[remote]/#[actor] 宏 → &Ray 调用器
+    #[remote] / #[actor] / #[actor(concurrent)] 宏 → &Ray 调用器
     get_async (带期限的 `Get` 跑在 tokio blocking pool 上), 持久化 tokio runtime
     |
     v

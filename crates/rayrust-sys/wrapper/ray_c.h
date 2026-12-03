@@ -51,7 +51,7 @@ typedef struct {
 /// - `RAY_CALLBACK_OK`（0）：正常返回，`data`/`len` 为 msgpack 序列化的返回值，C 侧
 ///   拷入 `msgpack::sbuffer` 返回。
 /// - `RAY_CALLBACK_ERROR`（1）：回调失败（参数个数不符、参数反序列化失败、空指针
-///   参数或空 actor 指针、用户代码 `panic!`、actor 互斥锁中毒、返回值序列化失败），
+///   参数或空 actor 指针、用户代码 `panic!`、返回值序列化失败），
 ///   `data`/`len` 为不含内部 NUL 字节的 UTF-8 错误文本；C 侧抛出
 ///   `ray::internal::RayException`。
 ///   - 集群模式下 `GetExecuteResult`（`cpp/src/ray/runtime/task/task_executor.cc:80-118`）
@@ -274,8 +274,11 @@ void ray_shutdown(void);
 ///   `QuickExit()`。关闭开始之后的新调用由代次（`check_epoch`）与关闭闸门挡成
 ///   `RayError::Runtime`。Ray 自己的 C++ 前端同样不会等待在途的 `Get`。
 /// - 不被拒绝的入口：`ray_is_local_mode` 不被拒绝（无错误通道，直接无锁读取全进程
-///   缓存的原子运行模式，关闭完成后复位为 `false`，绝不触碰非原子 SDK 指针）；`ray_register_function` 与
-///   `ray_register_member_function` 只写 `FunctionManager`，不访问运行时；
+///   缓存的原子运行模式，关闭完成后复位为 `false`，绝不触碰非原子 SDK 指针）；
+///   `ray_register_function` 与 `ray_register_member_function` 受进程级
+///   `RegistrationGate` 约束：在 `ray_init` 到 `ray_shutdown` 完成期间处于冻结状态并
+///   通过延迟登记错误通道拒绝写入，`ray_shutdown` 完成后解冻（不受关闭后保持置位的
+///   关闭标志拒绝）；
 ///   `ray_gauge_create`、`ray_counter_create`、`ray_histogram_create`、
 ///   `ray_sum_create`、`ray_metric_get_name` 与 `ray_metric_destroy` 只构造、读取或
 ///   释放 `ray::Metric` 对象，不访问 `RayRuntime`；`ray_build_sdk_version`、

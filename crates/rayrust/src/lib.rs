@@ -5,7 +5,8 @@
 //! - Object store (put/get/wait) — sync and async
 //! - Remote tasks — sync and async
 //! - Cross-language calls (Python tasks + actors)
-//! - Actors
+//! - Actors (`#[actor]` / `#[actor(concurrent)]`, sync and `async fn` methods)
+//! - Actor pools (`ActorPool`)
 //! - Placement groups
 //! - Metrics (Gauge, Counter, Histogram, Sum)
 //!

@@ -153,10 +153,12 @@
 5. **`#[rayrust::actor]` 的并发与异步锁模型**：
    - 默认 `#[rayrust::actor]` 将仅含同步实例方法的 Actor 装在 `Arc<std::sync::Mutex<T>>`（要求 `T: Send + 'static`），即便 `ActorOptions::max_concurrency(n)` 设为大于 1，`&self` 与 `&mut self` 方法也在互斥锁上串行执行（无 `self` 的关联函数可并发）。含 `async fn` 实例方法时切换为 `Arc<tokio::sync::Mutex<T>>`（仍仅要求 `T: Send + 'static`）。
    - 使用 `#[rayrust::actor(concurrent)]` 时（要求 `T: Send + Sync + 'static`），同步 Actor 使用 `Arc<std::sync::RwLock<T>>`，含 `async fn` 实例方法时使用 `Arc<tokio::sync::RwLock<T>>`：`&self` 方法持读锁并发执行，`&mut self` 方法持写锁独占执行。
+   - 本地模式下，直接在 Tokio 执行器线程上同步调用 Actor（`*_sync` / `Ray::actor_call`）时，上述四类锁在争用时均直接返回错误，避免阻塞执行器线程；应改用生成的异步调用器（`{type}_{method}(...).await`），或在 `tokio::task::spawn_blocking` 中套 `rayrust::with_blocking_context`。本地模式 `async fn` Actor 方法内部派生会发起嵌套 Actor 调用的子任务时，使用 `rayrust::spawn_in_actor_context` 传播当前 Actor 锁与回调上下文。
 6. **Rust 任务交回 `ObjectRef` ID 的限制**：
    - C++ `TaskExecutor` 返回对象时传入空的嵌套引用表，因此 Rust 任务交回的 ID 字节不会向驱动端传递 owner 信息。如果驱动端 CoreWorker 已知该对象的 owner（例如驱动仍持有原 `ObjectRef`），读取交回的 ID 仍能成功；集群模式下仅当读取方 CoreWorker 缺少 owner 记录时才会返回 `RayError::Ray`（`ObjectUnknownOwner`）。需要共享对象时在驱动端 `put`，或直接返回值本身。
 7. **本地模式差异**：
    - 上游本地提交器会忽略 `TaskOptions` 的 `name`、`resources`、`runtime_env`；传入 `placement_group_id` 会返回 `RayError::Ffi`。
+   - 本地模式通过每个 Actor 独立的信号量在顶层调用上执行 `ActorOptions::max_concurrency` 并发限流；来自活跃本地回调或 Actor 方法内部的嵌套调用会绕过该信号量，防止重入互锁。
    - 本地模式下 `placement_group_wait_ready`、`placement_groups`、`placement_group_by_id`、`placement_group_by_name`、`ActorHandle::serialize`、`ActorHandle::from_serialized`、`kill_actor`、`cancel`、`put_xlang`、`actor_create_python` 与 `actor_call_python` 均返回 `RayError::Ffi`。
    - `task_call_python` 与 `task_call_python_with_options` 在本地模式下若函数名与已注册的 Rust 函数冲突会拒绝提交；其余有效输入仍可能交给本地 C++ 提交器，Python 函数不会执行（读取结果会在解码阶段失败，例如返回 `RayError::Serialization`）。
    - `exit_actor()` 在本地模式下为空操作。
