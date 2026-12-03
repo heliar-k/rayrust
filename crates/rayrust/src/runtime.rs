@@ -12,6 +12,7 @@ use rayrust_sys::{self, build_args_array, to_cstring, CBytesGuard, ErrorKind, Ra
 use crate::actor_registry::{self, ActorLanguage};
 use crate::error::RayError;
 use crate::object_ref::{check_epoch, ObjectRef};
+use crate::runtime_context::{get_runtime_context, RuntimeContext};
 use crate::serialize::serialize;
 use crate::task_args::TaskArgs;
 
@@ -1601,6 +1602,14 @@ impl Ray {
     /// touch the core worker.
     pub fn was_current_actor_restarted(&self) -> bool {
         was_current_actor_restarted()
+    }
+
+    /// The runtime context of this process; see [`RuntimeContext`].
+    ///
+    /// Equivalent to [`get_runtime_context`]. Inside a worker process use
+    /// [`get_runtime_context`] directly, since no `Ray` handle exists there.
+    pub fn runtime_context(&self) -> RuntimeContext {
+        get_runtime_context()
     }
 
     /// Check if Ray is initialized.

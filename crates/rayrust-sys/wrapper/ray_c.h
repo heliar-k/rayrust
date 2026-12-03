@@ -232,7 +232,7 @@ void ray_shutdown(void);
 /// 或 `CoreWorkerProcess::EnsureInitialized`（同文件 `:842-856`）里调用 `QuickExit()`
 /// （`_Exit(1)`，`src/ray/util/process.cc:845-848`）终止进程，`RAY_CATCH` 无法捕获。
 ///
-/// - 关闭期间被拒绝的入口（共 29 个）：`ray_put`、`ray_put_xlang`、`ray_get`、
+/// - 关闭期间被拒绝的入口（共 41 个）：`ray_put`、`ray_put_xlang`、`ray_get`、
 ///   `ray_wait`、`ray_get_many`、`ray_task_call_with_options`、`ray_task_call_python`、
 ///   `ray_task_call_python_with_options`、`ray_actor_create_with_options`、
 ///   `ray_actor_create_python_with_options`、`ray_actor_call`、
@@ -242,7 +242,12 @@ void ray_shutdown(void);
 ///   `ray_placement_group_get_all`、`ray_placement_group_get_by_id`、
 ///   `ray_placement_group_get_by_name`、`ray_was_current_actor_restarted`、
 ///   `ray_get_namespace`、`ray_get_actor`、`ray_cancel`、`ray_gauge_set`、
-///   `ray_counter_inc`、`ray_histogram_observe`、`ray_metric_record`。被拒绝时返回
+///   `ray_counter_inc`、`ray_histogram_observe`、`ray_metric_record`、
+///   `ray_get_job_id`、`ray_get_worker_id`、`ray_get_task_id`、`ray_get_task_name`、
+///   `ray_get_actor_id`、`ray_get_actor_name`、`ray_get_placement_group_id`、
+///   `ray_was_current_actor_restarted_checked`、
+///   `ray_should_capture_child_tasks_in_placement_group`、
+///   `ray_is_current_task_canceled`。被拒绝时返回
 ///   各自的空值或错误码，错误类别为 `RAY_ERROR_KIND_RUNTIME`，`ray_last_error_bytes()`
 ///   消息原文为：
 ///   `the Ray runtime is shutting down or has shut down: calls are refused until a new runtime is initialized`。
@@ -1193,6 +1198,79 @@ ray_bytes_t ray_get_namespace(void);
 /// 关闭期间拒绝（返回 data=NULL），类别是 `RAY_ERROR_KIND_RUNTIME`。
 ray_bytes_t ray_get_actor(const char *name, const char *ray_namespace,
                           ray_actor_handle_meta_t *out_meta);
+
+// ─── Runtime Context ──────────────────────────────────────────
+//
+// 运行时上下文查询。全部复用 `runtime_for_call()` 与全进程共享的 `RefCountTicket`
+// 关闭闸门，未初始化或关闭期间一律拒绝。集群模式下经 `dlsym` 调用
+// `NativeRayRuntime::GetWorkerContext()`、本地模式下经 `LocalModeRayRuntime::GetWorkerContext()`
+// 取得 `WorkerContext`，再按 `runtime->IsLocalMode()` 与 `WorkerContext::GetWorkerType()`
+// 执行各入口的前置守卫。
+//
+// 返回 `ray_bytes_t` 的入口沿用 `ray_get_namespace` 与 `ray_get_actor` 的约定：`data == NULL`
+// 表示出错（错误类别与文本记录在线程局部错误通道）；非空且 `len == 0` 表示合法的空值
+// 或缺失。二进制 ID 原样返回，由 Rust 侧转成小写十六进制。
+//
+// `WorkerContext::GetThreadContext()`（`src/ray/core_worker/context.cc`）在尚未执行
+// `SetCurrentTask()` 的线程上（驱动线程、本地模式、worker 内用户派生的后台线程）会以
+// `TaskID::FromRandom(job_id)` 懒初始化一个非 nil 的随机任务 ID，所以涉及线程级任务字段的
+// 入口都先确认 `GetCurrentTask() != nullptr`，绝不把那个随机值当成当前任务交出去。
+
+/// 当前作业的 ID（4 字节原始二进制，`JobID::kLength`）。
+/// 集群模式读 `WorkerContext::GetCurrentJobID()`，驱动与 worker 都适用；本地模式读本地
+/// 运行时的 `WorkerContext`。
+ray_bytes_t ray_get_job_id(void);
+
+/// 当前进程的 worker ID（28 字节原始二进制，`WorkerID::kLength`）。
+/// 集群模式下驱动与 worker 各有自己的 ID；本地模式读本地运行时构造的 `WorkerContext`。
+ray_bytes_t ray_get_worker_id(void);
+
+/// 当前线程正在执行的任务 ID（24 字节原始二进制，`TaskID::kLength`）。
+/// 仅在集群模式、`WorkerType == WORKER` 且 `GetCurrentTask() != nullptr` 时返回 ID；驱动进程、
+/// 本地模式、以及 worker 内脱离任务执行线程（`std::thread::spawn`、`tokio::spawn`）的调用
+/// 返回非空零长缓冲（表示缺失），不会返回 `GetThreadContext()` 懒初始化的随机值。
+ray_bytes_t ray_get_task_id(void);
+
+/// 当前线程正在执行的任务名称（UTF-8）。
+/// 守卫与 `ray_get_task_id` 相同：满足条件时返回 `TaskSpecification::GetName()`，否则返回
+/// 非空零长缓冲表示缺失。
+ray_bytes_t ray_get_task_name(void);
+
+/// 当前进程所属 actor 的 ID（16 字节原始二进制，`ActorID::kLength`）。
+/// 集群模式读 `WorkerContext::GetCurrentActorID()`，为 nil（全 `0xFF`）时返回非空零长缓冲
+/// 表示非 actor；本地模式恒返回零长缓冲。
+ray_bytes_t ray_get_actor_id(void);
+
+/// 当前 actor 的名称（UTF-8）。
+/// `has_actor` 必须是非空指针，写入 1 表示当前进程是 actor、0 表示不是。非 actor 时返回
+/// 非空零长缓冲且 `*has_actor == 0`；匿名 actor 返回非空零长缓冲且 `*has_actor == 1`；命名
+/// actor 返回名称且 `*has_actor == 1`。
+/// 守卫：仅当集群模式、`CoreWorkerProcess::IsInitialized()`、`WorkerType == WORKER` 且
+/// `GetCurrentActorID()` 非 nil 时才调用 `CoreWorker::GetActorName()`。该函数内部经
+/// `ActorManager::GetActorHandle(actor_id_)` 取 handle，没有 handle 时触发 `RAY_CHECK` 终止
+/// 进程（`src/ray/core_worker/actor_manager.cc:52-59`），`RAY_CATCH` 无法捕获，所以守卫之外
+/// 一律按非 actor 回答。
+ray_bytes_t ray_get_actor_name(int *has_actor);
+
+/// 当前任务或 actor 绑定的 placement group ID（18 字节原始二进制）。
+/// 集群模式读 `WorkerContext::GetCurrentPlacementGroupId()`，为 nil 时返回非空零长缓冲；
+/// 本地模式恒返回零长缓冲。
+ray_bytes_t ray_get_placement_group_id(void);
+
+/// 当前 actor 是否重启过：1 = 是，0 = 否，-1 = 出错（类别与原因在错误通道）。
+/// 本地模式返回 0（与 `ray_was_current_actor_restarted` 一致）。
+int ray_was_current_actor_restarted_checked(void);
+
+/// 当前上下文是否把子任务捕获进 placement group：1 = 是，0 = 否，-1 = 出错。
+/// 集群模式与本地模式都读 `WorkerContext::ShouldCaptureChildTasksInPlacementGroup()`。
+int ray_should_capture_child_tasks_in_placement_group(void);
+
+/// 当前线程正在执行的任务是否被取消：1 = 已取消，0 = 未取消，-1 = 出错。
+/// 仅在集群模式、`WorkerType == WORKER`、`GetCurrentTask() != nullptr` 且
+/// `CoreWorkerProcess::IsInitialized()` 时，以当前任务 ID 调用
+/// `CoreWorker::IsTaskCanceled(const TaskID &)`。驱动进程、本地模式、以及 worker 内脱离任务
+/// 执行线程的调用返回 -1，消息说明任务取消检测只在 worker 侧执行中的任务内可用。
+int ray_is_current_task_canceled(void);
 
 /// Cancel a remote task by object ID.
 /// `id_data` must be exactly 28 bytes (the Ray 2.51.1 ObjectID length); any

@@ -10,7 +10,7 @@
 /// - `_GLIBCXX_USE_CXX11_ABI` is probed from `libray_api.so` by `build.rs` and
 ///   verified here with `static_assert`.
 /// - Minimal layout stand-ins carry compile-time `static_assert` checks.
-/// - All 12 non-public `libray_api.so` symbols are resolved at runtime via
+/// - All 25 non-public `libray_api.so` symbols are resolved at runtime via
 ///   `dlsym`, leaving zero undefined private C++ symbols in `libray_c.a`.
 /// - On Linux, `_ZL11kRayVersion` (`src/ray/common/constants.h:68`, referenced
 ///   at `src/ray/core_worker/core_worker_process.cc:780-785`) is read from the
@@ -113,22 +113,32 @@ static_assert(sizeof(ray::Buffer) == sizeof(void *),
               "ray::Buffer stand-in does not match the SDK layout");
 
 #pragma pack(push, 1)
-/// Stand-in for `ray::ObjectID` (`src/ray/common/id.h:85`, `:369-370`, `:516-525`):
-/// `BaseID<ObjectID>` under `#pragma pack(1)` with `mutable size_t hash_` at
-/// byte offset 0 followed by `uint8_t id_[28]` at byte offset `sizeof(size_t)`.
-class __attribute__((visibility("hidden"))) ObjectID {
+/// `ray::BaseID<T>`（`src/ray/common/id.h:85-112`）的替身：`#pragma pack(1)` 下偏移 0 是
+/// `mutable size_t hash_`，偏移 `sizeof(size_t)` 是 `uint8_t id_[KLength]`。`JobID`（4 字节）、
+/// `ActorID`（16 字节）、`PlacementGroupID`（18 字节）、`TaskID`（24 字节）、`WorkerID` 与
+/// `ObjectID`（各 28 字节）只有 `kLength` 不同，布局完全一致。
+template <typename Tag, size_t KLength>
+class __attribute__((visibility("hidden"))) BaseID {
 public:
-    static constexpr size_t kLength = 28;
+    static constexpr size_t kLength = KLength;
 
-    constexpr ObjectID() noexcept : hash_(0), id_{} {}
+    constexpr BaseID() noexcept : hash_(0), id_{} {}
 
-    ObjectID(const char *data, size_t len) noexcept : hash_(0), id_{} {
-        // `id_` 是 packed（align 1）的 ABI 关键布局里的固定 28 字节数组；`len` 超出
-        // 会写穿到对象之外，且仍然满足下面每一条只检查类型的 static_assert。
-        // 当前调用点都先经 `check_object_id` 的 `len == kLength`，这里是最后一道防线。
+    BaseID(const char *data, size_t len) noexcept : hash_(0), id_{} {
+        // `id_` 是 packed（align 1）的 ABI 关键布局里的固定字节数组；`len` 超出会写穿到对象
+        // 之外，且仍然满足下面每一条只检查类型的 static_assert。
+        // 当前调用点都先经 `check_*_id` 的 `len == kLength`，这里是最后一道防线。
         if (data != nullptr && len <= kLength) {
             std::memcpy(id_, data, len);
         }
+    }
+
+    /// 与上游 `BaseID::IsNil()`（`src/ray/common/id.h:119-124`）同一判定：全部字节都是 `0xFF`。
+    bool IsNil() const noexcept {
+        for (size_t i = 0; i < kLength; ++i) {
+            if (id_[i] != 0xFF) return false;
+        }
+        return true;
     }
 
     std::string Binary() const {
@@ -136,24 +146,60 @@ public:
     }
 
     static constexpr bool verify_field_offsets() noexcept {
-        return offsetof(ObjectID, hash_) == 0 &&
-               offsetof(ObjectID, id_) == sizeof(size_t);
+        return offsetof(BaseID, hash_) == 0 &&
+               offsetof(BaseID, id_) == sizeof(size_t);
     }
 
 private:
     mutable size_t hash_;
     uint8_t id_[kLength];
 };
+
+struct ObjectIDTag {};
+struct JobIDTag {};
+struct ActorIDTag {};
+struct PlacementGroupIDTag {};
+struct TaskIDTag {};
+struct WorkerIDTag {};
+
+using ObjectID = BaseID<ObjectIDTag, 28>;
+using JobID = BaseID<JobIDTag, 4>;
+using ActorID = BaseID<ActorIDTag, 16>;
+using PlacementGroupID = BaseID<PlacementGroupIDTag, 18>;
+using TaskID = BaseID<TaskIDTag, 24>;
+using WorkerID = BaseID<WorkerIDTag, 28>;
 #pragma pack(pop)
 
-static_assert(std::is_standard_layout_v<ray::ObjectID>,
-              "ray::ObjectID stand-in must have standard layout");
-static_assert(alignof(ray::ObjectID) == 1,
-              "ray::ObjectID stand-in must be 1-byte packed");
-static_assert(sizeof(ray::ObjectID) == ray::ObjectID::kLength + sizeof(size_t),
-              "ray::ObjectID stand-in size must equal 28 + sizeof(size_t)");
-static_assert(ray::ObjectID::verify_field_offsets(),
-              "ray::ObjectID stand-in field offsets must place hash_ at 0 and id_ at sizeof(size_t)");
+template <typename Tag, size_t KLength>
+constexpr bool verify_base_id_layout() noexcept {
+    return std::is_standard_layout_v<BaseID<Tag, KLength>> &&
+           alignof(BaseID<Tag, KLength>) == 1 &&
+           sizeof(BaseID<Tag, KLength>) == KLength + sizeof(size_t) &&
+           BaseID<Tag, KLength>::verify_field_offsets();
+}
+
+static_assert(verify_base_id_layout<ObjectIDTag, 28>(),
+              "ray::ObjectID stand-in must be standard-layout, 1-byte packed, 28 + sizeof(size_t) bytes, "
+              "with hash_ at 0 and id_ at sizeof(size_t)");
+static_assert(verify_base_id_layout<JobIDTag, 4>(),
+              "ray::JobID stand-in must be standard-layout, 1-byte packed, 4 + sizeof(size_t) bytes, "
+              "with hash_ at 0 and id_ at sizeof(size_t)");
+static_assert(verify_base_id_layout<ActorIDTag, 16>(),
+              "ray::ActorID stand-in must be standard-layout, 1-byte packed, 16 + sizeof(size_t) bytes, "
+              "with hash_ at 0 and id_ at sizeof(size_t)");
+static_assert(verify_base_id_layout<PlacementGroupIDTag, 18>(),
+              "ray::PlacementGroupID stand-in must be standard-layout, 1-byte packed, 18 + sizeof(size_t) bytes, "
+              "with hash_ at 0 and id_ at sizeof(size_t)");
+static_assert(verify_base_id_layout<TaskIDTag, 24>(),
+              "ray::TaskID stand-in must be standard-layout, 1-byte packed, 24 + sizeof(size_t) bytes, "
+              "with hash_ at 0 and id_ at sizeof(size_t)");
+static_assert(verify_base_id_layout<WorkerIDTag, 28>(),
+              "ray::WorkerID stand-in must be standard-layout, 1-byte packed, 28 + sizeof(size_t) bytes, "
+              "with hash_ at 0 and id_ at sizeof(size_t)");
+
+static_assert(sizeof(ray::JobID) == 12, "ray::JobID must be 12 bytes (returned in %rax + %edx)");
+static_assert(sizeof(ray::PlacementGroupID) == 26,
+              "ray::PlacementGroupID must be 26 bytes (returned via sret)");
 
 /// Stand-in for `ray::Status` (`src/ray/common/status.h:285-524`)。
 ///
@@ -241,7 +287,26 @@ static_assert(ray::RayObject::verify_field_offsets(),
 
 namespace ray::core {
 class CoreWorker;
+class TaskSpecification;
+
+/// `ray::core::WorkerType`（`src/ray/common/grpc_common.h`）。`GetWorkerType()` 返回这个枚举的
+/// `int32_t` 值，这里只用到 `WORKER` 与 `DRIVER` 两个分支的判定。
+enum WorkerType : int32_t {
+    WORKER = 0,
+    DRIVER = 1,
+    SPILL_WORKER = 2,
+    RESTORE_WORKER = 3,
+};
+
+/// `ray::core::WorkerContext`（`src/ray/core_worker/worker_context.h`）只做不完整类型声明：
+/// 全部访问都经 `dlsym` 解析的成员函数完成，不依赖成员偏移。
+class WorkerContext;
 }  // namespace ray::core
+
+namespace ray::internal {
+class LocalModeRayRuntime;
+class NativeRayRuntime;
+}  // namespace ray::internal
 
 namespace ray::gcs {
 class GlobalStateAccessor;
@@ -275,7 +340,7 @@ private:
     std::vector<uint8_t> bytes_;
 };
 
-// ─── Private symbol table (12 symbols in libray_api.so) ───────
+// ─── Private symbol table (25 symbols in libray_api.so) ───────
 
 inline constexpr const char *kSymGetFunctionManager =
     "_ZN3ray8internal18GetFunctionManagerEv";
@@ -342,12 +407,74 @@ inline constexpr const char *kSymStatusDtor = "_ZN3ray6StatusD1Ev";
 inline constexpr const char *kHumanStatusDtor = "ray::Status::~Status()";
 inline constexpr const char *kHumanStatusToString = "ray::Status::ToString() const";
 
+// 运行时上下文查询用到的私有符号。`GetWorkerContext()` 按 `runtime->IsLocalMode()` 二选一，
+// 不经虚函数表槽位。
+inline constexpr const char *kSymNativeRayRuntimeGetWorkerContext =
+    "_ZN3ray8internal16NativeRayRuntime16GetWorkerContextEv";
+inline constexpr const char *kHumanNativeRayRuntimeGetWorkerContext =
+    "ray::internal::NativeRayRuntime::GetWorkerContext()";
+inline constexpr const char *kSymLocalModeRayRuntimeGetWorkerContext =
+    "_ZN3ray8internal19LocalModeRayRuntime16GetWorkerContextEv";
+inline constexpr const char *kHumanLocalModeRayRuntimeGetWorkerContext =
+    "ray::internal::LocalModeRayRuntime::GetWorkerContext()";
+inline constexpr const char *kSymWorkerContextGetWorkerType =
+    "_ZNK3ray4core13WorkerContext13GetWorkerTypeEv";
+inline constexpr const char *kHumanWorkerContextGetWorkerType =
+    "ray::core::WorkerContext::GetWorkerType() const";
+inline constexpr const char *kSymWorkerContextGetWorkerID =
+    "_ZNK3ray4core13WorkerContext11GetWorkerIDEv";
+inline constexpr const char *kHumanWorkerContextGetWorkerID =
+    "ray::core::WorkerContext::GetWorkerID() const";
+inline constexpr const char *kSymWorkerContextGetCurrentJobID =
+    "_ZNK3ray4core13WorkerContext15GetCurrentJobIDEv";
+inline constexpr const char *kHumanWorkerContextGetCurrentJobID =
+    "ray::core::WorkerContext::GetCurrentJobID() const";
+inline constexpr const char *kSymWorkerContextGetCurrentTaskID =
+    "_ZNK3ray4core13WorkerContext16GetCurrentTaskIDEv";
+inline constexpr const char *kHumanWorkerContextGetCurrentTaskID =
+    "ray::core::WorkerContext::GetCurrentTaskID() const";
+inline constexpr const char *kSymWorkerContextGetCurrentActorID =
+    "_ZNK3ray4core13WorkerContext17GetCurrentActorIDEv";
+inline constexpr const char *kHumanWorkerContextGetCurrentActorID =
+    "ray::core::WorkerContext::GetCurrentActorID() const";
+inline constexpr const char *kSymWorkerContextGetCurrentPlacementGroupId =
+    "_ZNK3ray4core13WorkerContext26GetCurrentPlacementGroupIdEv";
+inline constexpr const char *kHumanWorkerContextGetCurrentPlacementGroupId =
+    "ray::core::WorkerContext::GetCurrentPlacementGroupId() const";
+inline constexpr const char *kSymWorkerContextShouldCaptureChildTasksInPlacementGroup =
+    "_ZNK3ray4core13WorkerContext39ShouldCaptureChildTasksInPlacementGroupEv";
+inline constexpr const char *kHumanWorkerContextShouldCaptureChildTasksInPlacementGroup =
+    "ray::core::WorkerContext::ShouldCaptureChildTasksInPlacementGroup() const";
+inline constexpr const char *kSymWorkerContextGetCurrentTask =
+    "_ZNK3ray4core13WorkerContext14GetCurrentTaskEv";
+inline constexpr const char *kHumanWorkerContextGetCurrentTask =
+    "ray::core::WorkerContext::GetCurrentTask() const";
+inline constexpr const char *kSymCoreWorkerIsTaskCanceled =
+    "_ZNK3ray4core10CoreWorker14IsTaskCanceledERKNS_6TaskIDE";
+inline constexpr const char *kHumanCoreWorkerIsTaskCanceled =
+    "ray::core::CoreWorker::IsTaskCanceled(const ray::TaskID &) const";
+
+#if RAYRUST_GLIBCXX_CXX11_ABI == 0
+inline constexpr const char *kSymTaskSpecificationGetName =
+    "_ZNK3ray17TaskSpecification7GetNameEv";
+inline constexpr const char *kSymCoreWorkerGetActorName =
+    "_ZNK3ray4core10CoreWorker12GetActorNameEv";
+#else
+inline constexpr const char *kSymTaskSpecificationGetName =
+    "_ZNK3ray17TaskSpecification7GetNameB5cxx11Ev";
+inline constexpr const char *kSymCoreWorkerGetActorName =
+    "_ZNK3ray4core10CoreWorker12GetActorNameB5cxx11Ev";
+#endif
+inline constexpr const char *kHumanTaskSpecificationGetName =
+    "ray::TaskSpecification::GetName() const";
+inline constexpr const char *kHumanCoreWorkerGetActorName = "ray::core::CoreWorker::GetActorName() const";
+
 struct PrivateSymbolDescriptor {
     const char *mangled;
     const char *human;
 };
 
-inline constexpr PrivateSymbolDescriptor kPrivateSymbols[12] = {
+inline constexpr PrivateSymbolDescriptor kPrivateSymbols[25] = {
     {kSymGetFunctionManager, kHumanGetFunctionManager},
     {kSymAbstractRayRuntimeGetInstance, kHumanAbstractRayRuntimeGetInstance},
     {kSymAbstractRayRuntimeGetGsa, kHumanAbstractRayRuntimeGetGsa},
@@ -360,6 +487,20 @@ inline constexpr PrivateSymbolDescriptor kPrivateSymbols[12] = {
     {kSymCoreWorkerCancelTask, kHumanCoreWorkerCancelTask},
     {kSymStatusDtor, kHumanStatusDtor},
     {kSymStatusToString, kHumanStatusToString},
+    {kSymNativeRayRuntimeGetWorkerContext, kHumanNativeRayRuntimeGetWorkerContext},
+    {kSymLocalModeRayRuntimeGetWorkerContext, kHumanLocalModeRayRuntimeGetWorkerContext},
+    {kSymWorkerContextGetWorkerType, kHumanWorkerContextGetWorkerType},
+    {kSymWorkerContextGetWorkerID, kHumanWorkerContextGetWorkerID},
+    {kSymWorkerContextGetCurrentJobID, kHumanWorkerContextGetCurrentJobID},
+    {kSymWorkerContextGetCurrentTaskID, kHumanWorkerContextGetCurrentTaskID},
+    {kSymWorkerContextGetCurrentActorID, kHumanWorkerContextGetCurrentActorID},
+    {kSymWorkerContextGetCurrentPlacementGroupId, kHumanWorkerContextGetCurrentPlacementGroupId},
+    {kSymWorkerContextShouldCaptureChildTasksInPlacementGroup,
+     kHumanWorkerContextShouldCaptureChildTasksInPlacementGroup},
+    {kSymWorkerContextGetCurrentTask, kHumanWorkerContextGetCurrentTask},
+    {kSymCoreWorkerIsTaskCanceled, kHumanCoreWorkerIsTaskCanceled},
+    {kSymTaskSpecificationGetName, kHumanTaskSpecificationGetName},
+    {kSymCoreWorkerGetActorName, kHumanCoreWorkerGetActorName},
 };
 
 inline const char *human_name_for_symbol(const char *mangled_name) {
@@ -561,6 +702,142 @@ inline StatusDtorFn resolve_status_dtor(std::string &err_out) {
 inline StatusToStringFn resolve_status_to_string(std::string &err_out) {
     static CachedSymbol<StatusToStringFn> cache;
     return resolve_cached(cache, kSymStatusToString, kHumanStatusToString, err_out);
+}
+
+// ─── Runtime context queries (WorkerContext / CoreWorker / TaskSpecification) ──
+
+using NativeRayRuntimeGetWorkerContextFn = const ray::core::WorkerContext &(*)(
+    ray::internal::NativeRayRuntime *);
+using LocalModeRayRuntimeGetWorkerContextFn = const ray::core::WorkerContext &(*)(
+    ray::internal::LocalModeRayRuntime *);
+using WorkerContextGetWorkerTypeFn = int32_t (*)(const ray::core::WorkerContext *);
+using WorkerContextGetWorkerIDFn = const ray::WorkerID &(*)(const ray::core::WorkerContext *);
+using WorkerContextGetCurrentJobIDFn = ray::JobID (*)(const ray::core::WorkerContext *);
+using WorkerContextGetCurrentTaskIDFn = const ray::TaskID &(*)(const ray::core::WorkerContext *);
+using WorkerContextGetCurrentActorIDFn = const ray::ActorID &(*)(const ray::core::WorkerContext *);
+using WorkerContextGetCurrentPlacementGroupIdFn = ray::PlacementGroupID (*)(
+    const ray::core::WorkerContext *);
+using WorkerContextShouldCaptureChildTasksInPlacementGroupFn = bool (*)(
+    const ray::core::WorkerContext *);
+using WorkerContextGetCurrentTaskFn = std::shared_ptr<const ray::core::TaskSpecification> (*)(
+    const ray::core::WorkerContext *);
+using CoreWorkerIsTaskCanceledFn = bool (*)(const ray::core::CoreWorker *, const ray::TaskID &);
+using TaskSpecificationGetNameFn = std::string (*)(const ray::core::TaskSpecification *);
+using CoreWorkerGetActorNameFn = std::string (*)(const ray::core::CoreWorker *);
+
+inline NativeRayRuntimeGetWorkerContextFn resolve_native_get_worker_context(
+    std::string &err_out) {
+    static CachedSymbol<NativeRayRuntimeGetWorkerContextFn> cache;
+    return resolve_cached(cache,
+                          kSymNativeRayRuntimeGetWorkerContext,
+                          kHumanNativeRayRuntimeGetWorkerContext,
+                          err_out);
+}
+
+inline LocalModeRayRuntimeGetWorkerContextFn resolve_local_mode_get_worker_context(
+    std::string &err_out) {
+    static CachedSymbol<LocalModeRayRuntimeGetWorkerContextFn> cache;
+    return resolve_cached(cache,
+                          kSymLocalModeRayRuntimeGetWorkerContext,
+                          kHumanLocalModeRayRuntimeGetWorkerContext,
+                          err_out);
+}
+
+inline WorkerContextGetWorkerTypeFn resolve_worker_context_get_worker_type(
+    std::string &err_out) {
+    static CachedSymbol<WorkerContextGetWorkerTypeFn> cache;
+    return resolve_cached(cache,
+                          kSymWorkerContextGetWorkerType,
+                          kHumanWorkerContextGetWorkerType,
+                          err_out);
+}
+
+inline WorkerContextGetWorkerIDFn resolve_worker_context_get_worker_id(
+    std::string &err_out) {
+    static CachedSymbol<WorkerContextGetWorkerIDFn> cache;
+    return resolve_cached(cache,
+                          kSymWorkerContextGetWorkerID,
+                          kHumanWorkerContextGetWorkerID,
+                          err_out);
+}
+
+inline WorkerContextGetCurrentJobIDFn resolve_worker_context_get_current_job_id(
+    std::string &err_out) {
+    static CachedSymbol<WorkerContextGetCurrentJobIDFn> cache;
+    return resolve_cached(cache,
+                          kSymWorkerContextGetCurrentJobID,
+                          kHumanWorkerContextGetCurrentJobID,
+                          err_out);
+}
+
+inline WorkerContextGetCurrentTaskIDFn resolve_worker_context_get_current_task_id(
+    std::string &err_out) {
+    static CachedSymbol<WorkerContextGetCurrentTaskIDFn> cache;
+    return resolve_cached(cache,
+                          kSymWorkerContextGetCurrentTaskID,
+                          kHumanWorkerContextGetCurrentTaskID,
+                          err_out);
+}
+
+inline WorkerContextGetCurrentActorIDFn resolve_worker_context_get_current_actor_id(
+    std::string &err_out) {
+    static CachedSymbol<WorkerContextGetCurrentActorIDFn> cache;
+    return resolve_cached(cache,
+                          kSymWorkerContextGetCurrentActorID,
+                          kHumanWorkerContextGetCurrentActorID,
+                          err_out);
+}
+
+inline WorkerContextGetCurrentPlacementGroupIdFn
+resolve_worker_context_get_current_placement_group_id(std::string &err_out) {
+    static CachedSymbol<WorkerContextGetCurrentPlacementGroupIdFn> cache;
+    return resolve_cached(cache,
+                          kSymWorkerContextGetCurrentPlacementGroupId,
+                          kHumanWorkerContextGetCurrentPlacementGroupId,
+                          err_out);
+}
+
+inline WorkerContextShouldCaptureChildTasksInPlacementGroupFn
+resolve_worker_context_should_capture_child_tasks(std::string &err_out) {
+    static CachedSymbol<WorkerContextShouldCaptureChildTasksInPlacementGroupFn> cache;
+    return resolve_cached(
+        cache,
+        kSymWorkerContextShouldCaptureChildTasksInPlacementGroup,
+        kHumanWorkerContextShouldCaptureChildTasksInPlacementGroup,
+        err_out);
+}
+
+inline WorkerContextGetCurrentTaskFn resolve_worker_context_get_current_task(
+    std::string &err_out) {
+    static CachedSymbol<WorkerContextGetCurrentTaskFn> cache;
+    return resolve_cached(cache,
+                          kSymWorkerContextGetCurrentTask,
+                          kHumanWorkerContextGetCurrentTask,
+                          err_out);
+}
+
+inline CoreWorkerIsTaskCanceledFn resolve_core_worker_is_task_canceled(std::string &err_out) {
+    static CachedSymbol<CoreWorkerIsTaskCanceledFn> cache;
+    return resolve_cached(cache,
+                          kSymCoreWorkerIsTaskCanceled,
+                          kHumanCoreWorkerIsTaskCanceled,
+                          err_out);
+}
+
+inline TaskSpecificationGetNameFn resolve_task_spec_get_name(std::string &err_out) {
+    static CachedSymbol<TaskSpecificationGetNameFn> cache;
+    return resolve_cached(cache,
+                          kSymTaskSpecificationGetName,
+                          kHumanTaskSpecificationGetName,
+                          err_out);
+}
+
+inline CoreWorkerGetActorNameFn resolve_core_worker_get_actor_name(std::string &err_out) {
+    static CachedSymbol<CoreWorkerGetActorNameFn> cache;
+    return resolve_cached(cache,
+                          kSymCoreWorkerGetActorName,
+                          kHumanCoreWorkerGetActorName,
+                          err_out);
 }
 
 /// Empty deleter matching the layout and Itanium `sret` return convention of

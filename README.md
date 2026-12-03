@@ -35,6 +35,7 @@ rayrust wraps the Ray C++ SDK (`libray_api.so`) via a C ABI layer, providing idi
 | `put_xlang` (writes the 9-byte XLANG header and `XLANG` metadata via `CoreWorker::Put` in cluster mode; local mode has no `CoreWorker` or Python executor and returns an error, see #21) | ❌ | ✅ |
 | `ActorHandle::serialize()` / `ActorHandle::from_serialized()` (actor handle handoff across processes; local mode has no `CoreWorker` and returns `RayError::Ffi`) | ❌ | ✅ |
 | `exit_actor()` / `ray.was_current_actor_restarted()` (actor lifecycle helpers inside actor methods; local mode treats `exit_actor()` as a no-op and `was_current_actor_restarted()` always returns `false`) | ✅ | ✅ |
+| `RuntimeContext` via `get_runtime_context()` / `ray.runtime_context()` (job, worker, task, actor and placement group identity, `is_canceled()`; usable inside remote tasks and actors without a `Ray` handle; task-level fields answer `None` in the driver and on spawned threads) | ✅ | ✅ |
 | Metrics (`Gauge`, `Counter`, `Histogram`, `Sum` via `libray_api.so`; local mode is a no-op; upstream `metrics_agent_port = -1` skips agent export) | ✅ | ✅ |
 | `ray_last_error_bytes()` (thread-local error bytes + length; Rust extracts formatted exception text with UTF-8 lossy fallback) | ✅ | ✅ |
 
@@ -376,6 +377,48 @@ sum.record(256.0, &[])?;
 ```
 
 Metric handles can be constructed before `Ray::connect` or inside tasks and actors, and reused across runtime shutdown and re-initialization cycles. Recording calls validate arguments first and are protected by the shutdown gate on an active runtime: local mode starts no `CoreWorker` and returns `Ok(())` as a no-op, while cluster mode registers and aggregates views in-process because upstream `ProcessHelper::RayStart` fixes `CoreWorkerOptions::metrics_agent_port` to `-1`.
+
+### Runtime context
+
+```rust
+use rayrust::prelude::*;
+
+#[rayrust::remote]
+fn trace_work(load: u64) -> Result<String, String> {
+    let ctx = rayrust::get_runtime_context();
+    let job_id = ctx.get_job_id().map_err(|e| e.to_string())?;
+    let task_id = ctx
+        .get_task_id()
+        .map_err(|e| e.to_string())?
+        .expect("runs inside a worker task");
+    Ok(format!("job {job_id} task {task_id}"))
+}
+
+struct Bounded;
+
+#[rayrust::actor]
+impl Bounded {
+    fn new() -> Self {
+        Bounded
+    }
+
+    fn run_until_cancelled(&self) -> Result<usize, String> {
+        let ctx = rayrust::get_runtime_context();
+        let actor_id = ctx
+            .get_actor_id()
+            .map_err(|e| e.to_string())?
+            .expect("runs inside an actor");
+        let mut rounds = 0;
+        while !ctx.is_canceled().map_err(|e| e.to_string())? {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            rounds += 1;
+        }
+        Ok(rounds)
+    }
+}
+```
+
+`RuntimeContext` needs no `Ray` handle, so remote functions and actors call it directly inside the worker process. Process-level fields (`get_job_id`, `get_worker_id`, `get_actor_id`, `get_actor_name`, `namespace`) read the same on every thread; thread-level fields (`get_task_id`, `get_task_name`, `is_canceled`) answer only on the thread Ray dispatched the task to and return `None` / `RayError::Runtime` on threads started with `std::thread::spawn` or `tokio::spawn`. Every method returns `RayError::Runtime` before `Ray::connect` and after shutdown. `docs/api-comparison.md` lists each field's value in the driver, in cluster tasks and actors, and in local mode.
 
 ## Examples
 

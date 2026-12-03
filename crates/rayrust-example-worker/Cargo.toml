@@ -15,7 +15,9 @@ name = "rayrust_worker"
 [dependencies]
 rayrust = { path = "../rayrust", version = "0.2.1" }
 # `ctor` 不需要直接依赖：宏生成的是 `#[::rayrust::ctor::ctor]`，走 `rayrust` 的重导出。
-# `serde` 也不需要：反序列化走 `::rayrust::callback::deserialize_arg` 与 `::rayrust::serialize`。
+# 反序列化走 `::rayrust::callback::deserialize_arg` 与 `::rayrust::serialize`；只有交回驱动的
+# 自定义返回类型（`WorkerContextSnapshot`、`CtorContext`）需要 `serde::Serialize` 派生。
+serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["rt", "time"] }
 
 [build-dependencies]

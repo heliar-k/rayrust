@@ -23,6 +23,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "
 libc = "0.2"
 
 [dev-dependencies]
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # 仅补上正常依赖没有的 `#[tokio::main]` 等宏；其余特性由 `[dependencies]` 合并进来。
 tokio = { version = "1", features = ["macros"] }
