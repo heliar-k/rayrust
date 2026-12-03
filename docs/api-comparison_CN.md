@@ -106,8 +106,8 @@
 | 按 ID 查询 | `ray.placement_group_by_id(&id)` | `ray.util.placement_group_table(pg)` | `ray::GetPlacementGroupById(id)` |
 | 按名称查询 | `ray.placement_group_by_name(name)` | `ray.util.get_placement_group(name)` | `ray::GetPlacementGroup(name)` |
 
-`strategy` 整数编码与 `ray::PlacementStrategy` 一致：`0 = PACK`、`1 = SPREAD`、`2 = STRICT_PACK`、`3 = STRICT_SPREAD`。
-`PlacementGroupInfo::state` 与 `ray::PlacementGroupState` 一致：`0 = PENDING`、`1 = PREPARED`、`2 = CREATED`、`3 = REMOVED`、`4 = RESCHEDULING`、`-1 = UNRECOGNIZED`。
+- `strategy` 整数编码与 `ray::PlacementStrategy` 一致：`0 = PACK`、`1 = SPREAD`、`2 = STRICT_PACK`、`3 = STRICT_SPREAD`。
+- `PlacementGroupInfo::state` 与 `ray::PlacementGroupState` 一致：`0 = PENDING`、`1 = PREPARED`、`2 = CREATED`、`3 = REMOVED`、`4 = RESCHEDULING`、`-1 = UNRECOGNIZED`。
 
 ## 指标（Metrics）
 

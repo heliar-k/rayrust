@@ -26,7 +26,8 @@
 - `cargo:warning=Using Ray C++ SDK at <dir> (from python3, Ray <ver>)`
 - `cargo:warning=Using Ray C++ SDK at <dir> (from download, Ray <ver>, sha256 <64 个十六进制字符的摘要>)`
 
-构建期 `rayrust-sys/build.rs` 从 `libray_api.so` 的 ELF64 `SHT_SYMTAB` 提取 `_ZL11kRayVersion`（无符号表时读取 `../_version.py`），校验版本 `>= 2.56.1` 并记录为 `RAYRUST_BUILD_RAY_VERSION`，同时通过 `ray::RuntimeEnv::Deserialize` 导出符号探测 `_GLIBCXX_USE_CXX11_ABI` 并校验 136 字节 `ray::RayObject` 布局。运行期 `Ray::connect` 与工人回调核对已加载 `libray_api.so` 的 `kRayVersion` 与构建版本一致；集群模式下连接时通过 `dlsym` 解析的 `ray::gcs::GlobalStateAccessor::GetInternalKV` 自动读取 GCS 内部 KV `("cluster", "CLUSTER_METADATA")`，校验集群 `ray_version` 与构建版本一致（低于 `2.56.1` 时同时指明最低版本要求 `Ray >= 2.56.1`）。调用方也可通过 `Ray::sdk_version()` 与 `Ray::loaded_sdk_version()` 查询构建期与运行期加载的 SDK 版本。
+- **构建期校验**：`rayrust-sys/build.rs` 从 `libray_api.so` 的 ELF64 `SHT_SYMTAB` 提取 `_ZL11kRayVersion`（无符号表时读取 `../_version.py`），校验版本 `>= 2.56.1` 并记录为 `RAYRUST_BUILD_RAY_VERSION`，同时通过 `ray::RuntimeEnv::Deserialize` 导出符号探测 `_GLIBCXX_USE_CXX11_ABI` 并校验 136 字节 `ray::RayObject` 布局。
+- **运行期校验**：`Ray::connect` 与工人回调核对已加载 `libray_api.so` 的 `kRayVersion` 与构建版本一致；集群模式下连接时通过 `dlsym` 解析的 `ray::gcs::GlobalStateAccessor::GetInternalKV` 自动读取 GCS 内部 KV `("cluster", "CLUSTER_METADATA")`，校验集群 `ray_version` 与构建版本一致（低于 `2.56.1` 时同时指明最低版本要求 `Ray >= 2.56.1`）。调用方也可通过 `Ray::sdk_version()` 与 `Ray::loaded_sdk_version()` 查询构建期与运行期加载的 SDK 版本。
 
 ## 关键设计决策
 
@@ -85,4 +86,17 @@ let futs = (0..10).map(|i| add_remote_async(&ray, i, 1));
 
 ### 错误处理 —— 全部 `Result`，无隐藏 panic
 
-`put`、`kill_actor`、`get_actor` 与全部宏生成的调用器都返回 `Result`：参数序列化错误与任务、actor 提交错误都回到调用方，不变成 panic。`Ray::connect` 在进入 SDK 之前校验 `RayConfig::address` 与 `RayConfig::runtime_env`，畸形 `runtime_env` JSON（或非对象的合法 JSON 值）返回 `Err`，不会终止进程。在 Ray worker 进程（`default_worker`）内调用 `Ray::connect` 或 `Ray::local`、以及在运行时初始化之后手动调用 `register_member_function` 都会返回 `RayError::Runtime`；`ActorOptions` 在进入 SDK 之前校验 `max_restarts >= -1` 与 `max_concurrency >= 1`，越界值返回 `RayError::Ffi`。`TaskOptions::resource` 与 `ActorOptions::resource` 的资源值按 Ray Python 层的规则在提交时校验：必须是有限非负数，非零小数的精度不能超过 0.0001，`GPU`/`neuron_cores`/`TPU`/`NPU`/`HPU`/`RBLN`/`FURIOSA` 从 1 起必须是整数（`TPU` 另外只接受 1、2、4、8），因此 `("GPU", 1.5)` 会像 Python 层拒绝 `num_gpus=1.5` 那样被拒绝，`("GPU", 0.5)` 与 `("CPU", 0.5)` 则像 Python 层一样原样交给调度器。`RayError::Ffi` 覆盖 C 包装层自己写出的全部拒绝（参数校验、本地模式不支持的操作、字符串内的 NUL 字节）；Ray 接口层抛出、又归不进更具体变体的 `RayException`（例如空任务名或空 actor 方法名触发的 `Function not found`）以 `RayError::Ray` 返回，调用方按变体即可区分两种来源。C ABI 的线程局部 `last_error()` 在 FFI 调用后检查，调用前 `clear_error()` 防止残留错误。失败的任务与 actor 从错误载荷中提取格式化异常文本（如 Python traceback），无法提取时按 UTF-8 lossy 呈现原始字节。C++ SDK 未翻译的错误类型以 `RayError::Unclassified` 返回：不带错误文本的对象（如已取消的任务）由消息说明该情况并点名 `TASK_CANCELLED`；携带错误帧的对象（如 `runtime_env` 安装失败）在解码之前就被识别，因此 `get`、`get_value`、`Vec<u8>` 以及批量与异步入口都返回 Ray 记录的错误文本，不把帧字节当成值解出来。判定要求载荷严格满足帧规则（总长为 `9 + N`、正文是 msgpack `bin`、protobuf 顶层字段号与 wire type 都在允许集合内、文本非空且是合法 UTF-8），正常值不会被改判；恰好满足这些规则的载荷会以 `RayError::Unclassified` 返回，该载荷因此不再参与解码。`#[remote]` 与 `#[actor]` 生成的工人回调将参数解码错误与函数体 `panic!` 捕获并通过回调错误通道回传为任务错误，不会跨 `extern "C"` 终止工人进程。
+- **全入口返回 `Result`**：`put`、`kill_actor`、`get_actor` 与全部宏生成的调用器都返回 `Result`，参数序列化错误与任务、actor 提交错误都会回到调用方，不会触发 `panic!`。
+- **进入 SDK 前置校验**：
+  - `Ray::connect` 在进入 SDK 之前校验 `RayConfig::address` 与 `RayConfig::runtime_env`，畸形 `runtime_env` JSON（或非对象的合法 JSON 值）返回 `Err`，不会终止进程。
+  - 在 Ray worker 进程（`default_worker`）内调用 `Ray::connect` 或 `Ray::local`、以及在运行时初始化之后手动调用 `register_member_function` 都会返回 `RayError::Runtime`。
+  - `ActorOptions` 在进入 SDK 之前校验 `max_restarts >= -1` 与 `max_concurrency >= 1`，越界值返回 `RayError::Ffi`。
+  - `TaskOptions::resource` 与 `ActorOptions::resource` 的资源值按 Ray Python 层的规则在提交时校验：必须是有限非负数，非零小数的精度不能超过 `0.0001`，`GPU`/`neuron_cores`/`TPU`/`NPU`/`HPU`/`RBLN`/`FURIOSA` 从 `1` 起必须是整数（`TPU` 另外只接受 `1`、`2`、`4`、`8`）。因此 `("GPU", 1.5)` 会像 Python 层拒绝 `num_gpus=1.5` 那样被拒绝，`("GPU", 0.5)` 与 `("CPU", 0.5)` 则像 Python 层一样原样交给调度器。
+- **错误来源区分与文本提取**：
+  - `RayError::Ffi` 覆盖 C 包装层自己写出的全部拒绝（参数校验、本地模式不支持的操作、字符串内的 NUL 字节）；Ray 接口层抛出、又归不进更具体变体的 `RayException`（例如空任务名或空 actor 方法名触发的 `Function not found`）以 `RayError::Ray` 返回，调用方按变体即可区分两种来源。
+  - C ABI 的线程局部 `last_error()` 在 FFI 调用后检查，调用前先执行 `clear_error()` 防止残留错误。
+  - 失败的任务与 actor 从错误载荷中提取格式化异常文本（如 Python traceback），无法提取时按 UTF-8 lossy 呈现原始字节。
+- **未归类错误与错误帧（`RayError::Unclassified`）**：
+  - 不带错误文本的对象（如已取消的任务）由 `RayError::Unclassified` 消息说明该情况并点名 `TASK_CANCELLED`。
+  - 携带错误帧的对象（如 `runtime_env` 安装失败）在解码之前就被识别，因此 `get`、`get_value`、`Vec<u8>` 以及批量与异步入口都返回 Ray 记录的错误文本，不把帧字节当成值解出来。判定要求载荷严格满足帧规则（总长为 `9 + N`、正文是 msgpack `bin`、protobuf 顶层字段号与 wire type 都在允许集合内、文本非空且是合法 UTF-8），正常值不会被改判；恰好满足这些规则的载荷会以 `RayError::Unclassified` 返回，不再参与解码。
+- **Worker 回调异常捕获**：`#[remote]` 与 `#[actor]` 生成的工人回调将参数解码错误与函数体 `panic!` 捕获并通过回调错误通道回传为任务错误，不会跨 `extern "C"` 终止工人进程。

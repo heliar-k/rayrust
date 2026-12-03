@@ -120,7 +120,10 @@ let v: i32 = sum.get_async().await?;                 // 42
 
 宏生成的调用器都返回 `Result`：参数序列化错误与提交错误都回到调用方，不变成 panic。actor 方法的引用参数写法相同（`counter_increment(&ray, &handle, &a)`）。
 
-这条能力有两条限制。Rust 任务与 actor 只接收 `Ray::put` 等非跨语言引用（C++ 工人不剥离 9 字节 XLANG 头，`TaskArg` 会将 `Ray::put_xlang` 句柄拒绝为 `RayError::Serialization`）；集群模式下向 Python 任务或 actor 按引用传参须使用 `Ray::put_xlang` 写入 `XLANG` metadata（`Ray::put` 不写 metadata，Python 侧会拒绝）。Rust 任务也不能把可用的引用交回来：它交回的 id 不附带嵌套引用，驱动侧也没有这个 id 的 owner 路径，所以读这个 id 得到 `ObjectUnknownOwner`，对象活着也一样。详见 `rayrust::TaskArg` 的文档。
+`ObjectRef` 参数的两条限制（详见 `rayrust::TaskArg` 文档）：
+
+- **Rust 与 Python 引用区分**：Rust 任务与 actor 只接收 `Ray::put` 等非跨语言引用（C++ 工人不剥离 9 字节 XLANG 头，`TaskArg` 会将 `Ray::put_xlang` 句柄拒绝为 `RayError::Serialization`）；集群模式下向 Python 任务或 actor 按引用传参须使用 `Ray::put_xlang` 写入 `XLANG` metadata（`Ray::put` 不写 metadata，Python 侧会拒绝）。
+- **Rust 任务不能交回可用引用**：Rust 任务交回的 id 不附带嵌套引用，驱动侧也没有这个 id 的 owner 路径，因此读取该 id 会得到 `ObjectUnknownOwner`，对象活着也一样。
 
 ### Actor（`#[actor]` 宏）
 
@@ -197,7 +200,10 @@ let handle = sharedcounter_actor_create(&ray, &opts, 10)?;
 let v: i64 = sharedcounter_get(&ray, &handle).await?.get_async().await?;
 ```
 
-在本地模式下，直接在 Tokio 执行器线程上通过同步调用器（`{type}_{method}_sync` 或 `Ray::actor_call`）调用 Actor 方法时，无论底层锁是 `std::sync` 还是 `tokio::sync`、也无论目标方法是同步还是 `async fn`，只要遇到锁争用都会返回带方法名的错误，避免阻塞执行器线程。优先改用生成的异步调用器（`{type}_{method}(&ray, &handle, ...).await`），或把同步调用放进 `tokio::task::spawn_blocking` 并在闭包内套一层 `rayrust::with_blocking_context`。本地模式下在 `async fn` Actor 方法内派生会发起嵌套 Actor 调用的 Tokio 子任务时，使用 `rayrust::spawn_in_actor_context` 让子任务继承当前的 Actor 锁与回调上下文。
+本地模式下调用 Actor 的注意事项：
+
+- 直接在 Tokio 执行器线程上通过同步调用器（`{type}_{method}_sync` 或 `Ray::actor_call`）调用 Actor 方法时，无论底层锁是 `std::sync` 还是 `tokio::sync`、也无论目标方法是同步还是 `async fn`，只要遇到锁争用都会返回带方法名的错误，避免阻塞执行器线程。优先改用生成的异步调用器（`{type}_{method}(&ray, &handle, ...).await`），或把同步调用放进 `tokio::task::spawn_blocking` 并在闭包内套一层 `rayrust::with_blocking_context`。
+- 在 `async fn` Actor 方法内派生会发起嵌套 Actor 调用的 Tokio 子任务时，使用 `rayrust::spawn_in_actor_context` 让子任务继承当前的 Actor 锁与回调上下文。
 
 ### Actor 池
 
@@ -220,7 +226,9 @@ let ordered = pool.map(vec![1i64, 2, 3, 4, 5], |actor, n| {
 })?;
 ```
 
-`get_next` / `get_next_unordered` 的超时参数是毫秒，与 `Ray::wait` 一致（`None` 与 `Some(-1)` 表示一直等）；`get_next_async` / `get_next_unordered_async` 收 `Option<Duration>`；`map_async` / `map_unordered_async` 是 `map` / `map_unordered` 的异步版本。`get_next*` 按提交顺序返回，`get_next_unordered*` 返回 `Ray::wait` 报告已就绪的任意一个；拿到结果时退役该条目并把 Actor 还给空闲队列，超时则任务继续在途。池成员变更与状态查询用 `push`、`pop_idle`、`has_free`、`has_next`、`idle_count`、`in_flight_count`、`pending_count`、`len`、`is_empty`、`into_actors`。池类型不是 `Send`，因为排队的提交闭包没有 `Send` 约束。
+- **超时与变体**：`get_next` / `get_next_unordered` 的超时参数是毫秒，与 `Ray::wait` 一致（`None` 与 `Some(-1)` 表示一直等）；`get_next_async` / `get_next_unordered_async` 接收 `Option<Duration>`；`map_async` / `map_unordered_async` 是 `map` / `map_unordered` 的异步版本。
+- **顺序与退役**：`get_next*` 按提交顺序返回，`get_next_unordered*` 返回 `Ray::wait` 报告已就绪的任意一个；拿到结果时退役该条目并把 Actor 还给空闲队列，超时则任务继续在途。
+- **成员管理与 `Send`**：池成员变更与状态查询用 `push`、`pop_idle`、`has_free`、`has_next`、`idle_count`、`in_flight_count`、`pending_count`、`len`、`is_empty`、`into_actors`。池类型不是 `Send`，因为排队的提交闭包没有 `Send` 约束。
 
 ### 跨语言调用（Python）
 
@@ -308,19 +316,9 @@ let (ready, unready) = ray.wait(&[obj1, obj2], 2, 5000)?;
 let raw: Vec<u8> = obj.get_raw_bytes()?;
 ```
 
-`get_many*` 先按去重后的 ID 调用一次 `Wait`，再对每个就绪元素执行一次单对象 `Get`
-（最多每个输入槽位一次）：上游 C++ SDK 的批量 `Get` 在含有异常对象的混合批次中会
-留下空 `RayObject` 指针并在 `NativeObjectStore::GetRaw` 中直接解引用触发段错误
-（见 #41）。这次 `Wait` 不会因为批次里已有失败对象而提前返回，所以含多个元素的批次
-会等到全部就绪或期限到期：无期限的 `get_many` 会阻塞到每个元素就绪，带期限的入口
-在期限到期后才报告首个失败元素。
+`get_many*` 先按去重后的 ID 调用一次 `Wait`，再对每个就绪元素执行一次单对象 `Get`（最多每个输入槽位一次）：上游 C++ SDK 的批量 `Get` 在含有异常对象的混合批次中会留下空 `RayObject` 指针并在 `NativeObjectStore::GetRaw` 中直接解引用触发段错误（见 #41）。这次 `Wait` 不会因为批次里已有失败对象而提前返回，所以含多个元素的批次会等到全部就绪或期限到期：无期限的 `get_many` 会阻塞到每个元素就绪，带期限的入口在期限到期后才报告首个失败元素。
 
-集群模式（core worker 已初始化）下，`put` 与任务、actor 调用返回的 `ObjectRef` 为
-它的 id 持有一个 Ray 本地引用：`Clone` 加一个、`Drop` 减一个，只要还有这样的引用
-活着对象就活着，最后一个被 drop 之后对象可能被释放。本地模式与 Ray 工人进程不参与
-引用计数，在那里 drop 引用不会释放任何东西。从 id 字节重建的引用
-（`ObjectRef::from(id_bytes)`）不持有引用：对象能不能活到你读它的时候取决于别处
-是否还有引用，读取时用 `get_timeout`。
+集群模式（core worker 已初始化）下，`put` 与任务、actor 调用返回的 `ObjectRef` 为它的 id 持有一个 Ray 本地引用：`Clone` 加一个、`Drop` 减一个，只要还有这样的引用活着对象就活着，最后一个被 drop 之后对象可能被释放。本地模式与 Ray 工人进程不参与引用计数，在那里 drop 引用不会释放任何东西。从 id 字节重建的引用（`ObjectRef::from(id_bytes)`）不持有引用：对象能不能活到你读它的时候取决于别处是否还有引用，读取时用 `get_timeout`。
 
 ### 指标
 
@@ -346,7 +344,7 @@ let sum = Sum::new("bytes_transferred", "Net payload delta", "bytes", &[])?;
 sum.record(256.0, &[])?;
 ```
 
-指标句柄可在 `Ray::connect` 之前或任务与 actor 内部构造，并可跨越运行时关闭与重建周期复用。录制调用在参数校验之后受活跃运行时的关闭闸门保护：本地模式不启动 `CoreWorker` 且作为空操作返回 `Ok(())`，集群模式受上游 `ProcessHelper::RayStart` 将 `CoreWorkerOptions::metrics_agent_port` 固定设为 `-1` 的限制只在进程内完成注册与聚合。
+指标句柄可在 `Ray::connect` 之前或任务与 actor 内部构造，并可跨越运行时关闭与重建周期复用。录制调用在参数校验之后受活跃运行时的关闭拦截保护：本地模式不启动 `CoreWorker` 且作为空操作返回 `Ok(())`，集群模式受上游 `ProcessHelper::RayStart` 将 `CoreWorkerOptions::metrics_agent_port` 固定设为 `-1` 的限制只在进程内完成注册与聚合。
 
 ## 示例
 

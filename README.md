@@ -122,7 +122,10 @@ let v: i32 = sum.get_async().await?;                 // 42
 
 Every macro-generated caller returns `Result`, so argument serialization and submission errors both reach the caller instead of panicking. Actor methods take references the same way (`counter_increment(&ray, &handle, &a)`).
 
-Two limits come with this feature. Rust tasks and actors take non-xlang references such as those from `Ray::put` (`TaskArg` rejects `Ray::put_xlang` handles with `RayError::Serialization` because C++ workers do not strip the 9-byte XLANG header); to pass a driver-written object by reference to a Python task or actor in cluster mode, write it with `Ray::put_xlang` so it carries `XLANG` metadata (`Ray::put` writes empty metadata, which Python rejects). And a Rust task cannot hand back a usable reference: the id it returns carries no nested references, and the driver has no owner path for it, so reading that id gives `ObjectUnknownOwner` even while the object is alive. Both limits are documented on `rayrust::TaskArg`.
+Two limits apply to `ObjectRef` arguments (both documented on `rayrust::TaskArg`):
+
+- **Rust vs Python references**: Rust tasks and actors take non-xlang references such as those from `Ray::put` (`TaskArg` rejects `Ray::put_xlang` handles with `RayError::Serialization` because C++ workers do not strip the 9-byte XLANG header). To pass a driver-written object by reference to a Python task or actor in cluster mode, write it with `Ray::put_xlang` so it carries `XLANG` metadata (`Ray::put` writes empty metadata, which Python rejects).
+- **Returning references from Rust tasks**: a Rust task cannot hand back a usable reference; the id it returns carries no nested references, and the driver has no owner path for it, so reading that id gives `ObjectUnknownOwner` even while the object is alive.
 
 ### Actors (`#[actor]` macro)
 
@@ -199,7 +202,10 @@ let handle = sharedcounter_actor_create(&ray, &opts, 10)?;
 let v: i64 = sharedcounter_get(&ray, &handle).await?.get_async().await?;
 ```
 
-In local mode, invoking an actor synchronously (`{type}_{method}_sync` or `Ray::actor_call`) directly from a Tokio executor thread returns an error naming the call whenever the actor lock (`std::sync` or `tokio::sync`, for either sync or `async fn` methods) is contended, preventing the executor thread from stalling. Prefer the generated async caller (`{type}_{method}(&ray, &handle, ...).await`), or wrap blocking calls inside `tokio::task::spawn_blocking` with `rayrust::with_blocking_context`. When an `async fn` actor method running in local mode spawns a Tokio subtask that issues nested actor calls, use `rayrust::spawn_in_actor_context` so the child task inherits the live actor lock and callback context.
+Local-mode actor call constraints:
+
+- Invoking an actor synchronously (`{type}_{method}_sync` or `Ray::actor_call`) directly from a Tokio executor thread returns an error naming the call whenever the actor lock (`std::sync` or `tokio::sync`, for either sync or `async fn` methods) is contended, preventing the executor thread from stalling. Prefer the generated async caller (`{type}_{method}(&ray, &handle, ...).await`), or wrap blocking calls inside `tokio::task::spawn_blocking` with `rayrust::with_blocking_context`.
+- When an `async fn` actor method running in local mode spawns a Tokio subtask that issues nested actor calls, use `rayrust::spawn_in_actor_context` so the child task inherits the live actor lock and callback context.
 
 ### Actor Pools
 
@@ -222,7 +228,9 @@ let ordered = pool.map(vec![1i64, 2, 3, 4, 5], |actor, n| {
 })?;
 ```
 
-`get_next` / `get_next_unordered` take the timeout in milliseconds with `Ray::wait`'s convention (`None` and `Some(-1)` wait forever), `get_next_async` / `get_next_unordered_async` take `Option<Duration>`, and `map_async` / `map_unordered_async` are the async twins of `map` / `map_unordered`. `get_next*` returns results in submission order and `get_next_unordered*` returns whichever task `Ray::wait` reports ready; a returned result retires its entry and gives the actor back to the idle queue, while a timeout leaves the task in flight. `push`, `pop_idle`, `has_free`, `has_next`, `idle_count`, `in_flight_count`, `pending_count`, `len`, `is_empty` and `into_actors` manage pool membership. A pool is `!Send` because queued submissions carry no `Send` bound.
+- **Timeouts and variants**: `get_next` / `get_next_unordered` take the timeout in milliseconds with `Ray::wait`'s convention (`None` and `Some(-1)` wait forever); `get_next_async` / `get_next_unordered_async` take `Option<Duration>`; `map_async` / `map_unordered_async` are the async twins of `map` / `map_unordered`.
+- **Ordering and retirement**: `get_next*` returns results in submission order and `get_next_unordered*` returns whichever task `Ray::wait` reports ready. A returned result retires its entry and gives the actor back to the idle queue, while a timeout leaves the task in flight.
+- **Membership and `Send`**: `push`, `pop_idle`, `has_free`, `has_next`, `idle_count`, `in_flight_count`, `pending_count`, `len`, `is_empty`, and `into_actors` manage pool membership. A pool is `!Send` because queued submissions carry no `Send` bound.
 
 ### Cross-language (Python)
 

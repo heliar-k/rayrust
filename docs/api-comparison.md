@@ -106,8 +106,8 @@ Note: async task submission entry points (`fn_remote_async`, `fn_remote_async_wi
 | Look up by ID | `ray.placement_group_by_id(&id)` | `ray.util.placement_group_table(pg)` | `ray::GetPlacementGroupById(id)` |
 | Look up by name | `ray.placement_group_by_name(name)` | `ray.util.get_placement_group(name)` | `ray::GetPlacementGroup(name)` |
 
-Strategy integer codes match `ray::PlacementStrategy`: `0 = PACK`, `1 = SPREAD`, `2 = STRICT_PACK`, `3 = STRICT_SPREAD`.
-`PlacementGroupInfo::state` matches `ray::PlacementGroupState`: `0 = PENDING`, `1 = PREPARED`, `2 = CREATED`, `3 = REMOVED`, `4 = RESCHEDULING`, `-1 = UNRECOGNIZED`.
+- Strategy integer codes match `ray::PlacementStrategy`: `0 = PACK`, `1 = SPREAD`, `2 = STRICT_PACK`, `3 = STRICT_SPREAD`.
+- `PlacementGroupInfo::state` matches `ray::PlacementGroupState`: `0 = PENDING`, `1 = PREPARED`, `2 = CREATED`, `3 = REMOVED`, `4 = RESCHEDULING`, `-1 = UNRECOGNIZED`.
 
 ## Metrics
 
