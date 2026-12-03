@@ -2,16 +2,13 @@
 # 加一个真实 Ray 集群的 E2E 作业。
 #
 # 宿主是一台 shell executor 的 runner，单条作业最长 1800 秒。容器里没有 docker daemon，
-# 所以不写 image:（写了会被忽略并打一条 warning），容器本身就是隔离边界。它提供
-# python3.10、g++ 与 git，没有 Rust 工具链，所以工具链用 rustup 现装；ray-cpp 轮子用
-# Python 标准库解包。
+# 所以不写 image:（写了会被忽略并打一条 warning），容器本身就是隔离边界。宿主镜像
+# rl_public_images/gitlab-ci-runner-rust 提供 python3.10、g++、git 与 Rust stable
+# （Dockerfile 在 fuxi-rl/gitlab-ci/dockerfiles）；ray-cpp 轮子用 Python 标准库解包。
 
 stages: [build, cluster]
 
 variables:
-  # 工具链与 cargo 注册表放进工程目录，交给 GitLab 缓存在流水线之间复用。
-  CARGO_HOME: "$CI_PROJECT_DIR/.ci/cargo-home"
-  RUSTUP_HOME: "$CI_PROJECT_DIR/.ci/rustup-home"
   CARGO_TERM_COLOR: always
   # ray 的 Python 层在启动与退出时会上报使用统计，CI 不需要这份遥测，关掉它。
   RAY_USAGE_STATS_ENABLED: '0'
@@ -30,29 +27,17 @@ workflow:
 
 default:
   interruptible: true
-  # 两个副本各存一份本地缓存，pod 被重启或驱逐时缓存和作业一起消失。这类失败与代码
-  # 无关，重试两次；脚本自己失败（script_failure）不重试。
+  # pod 被重启或驱逐时作业跟着终止。这类失败与代码无关，重试两次；脚本自己失败
+  # （script_failure）不重试。
   retry:
     max: 2
     when: [runner_system_failure, stuck_or_timeout_failure, unknown_failure, job_execution_timeout]
-  # 两条作业用的是同一套工具链，构建产物不进缓存（全量 release 构建不到一分钟，
-  # 为 target/ 存几个 GB 不划算），所以共用一份缓存键。
-  cache:
-    key: rust-toolchain
-    paths:
-      - .ci/cargo-home
-      - .ci/rustup-home
+  # 不设 cache:：工具链在镜像里，依赖源码由 pod 的 /usr/local/cargo 跨作业保留，
+  # target/ 不值得进缓存（全量 release 构建不到一分钟，存几个 GB 不划算）。
   before_script:
     - set -eo pipefail
-    # 缓存命中的工具链可能比当前 stable 旧，每次跑一次 update 让它跟上。
-    - |
-      if [ -x "$CARGO_HOME/bin/rustup" ]; then
-        "$CARGO_HOME/bin/rustup" update stable
-      else
-        mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
-        curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-      fi
-    - export PATH="$CARGO_HOME/bin:$PATH"
+    # 镜像里的 stable 是构建镜像时的快照，每条作业跑一次 update 让它跟上当前 stable。
+    - rustup update stable
     - rustc --version
 
 build:
