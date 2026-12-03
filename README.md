@@ -1,6 +1,6 @@
 # rayrust
 
-[English](README.md) | [中文](README_CN.md) | [Python & C++ API Comparison](docs/api-comparison.md)
+[English](README.md) | [中文](README_CN.md)
 
 A Rust SDK for [Ray](https://ray.io) — the distributed computing framework for scaling AI and Python applications.
 
@@ -369,246 +369,6 @@ sum.record(256.0, &[])?;
 
 Metric handles can be constructed before `Ray::connect` or inside tasks and actors, and reused across runtime shutdown and re-initialization cycles. Recording calls validate arguments first and are protected by the shutdown gate on an active runtime: local mode starts no `CoreWorker` and returns `Ok(())` as a no-op, while cluster mode registers and aggregates views in-process because upstream `ProcessHelper::RayStart` fixes `CoreWorkerOptions::metrics_agent_port` to `-1`.
 
-### API Comparison with Python and C++ SDK
-
-See [`docs/api-comparison.md`](docs/api-comparison.md) for a side-by-side mapping between `rayrust`, Ray Python (`ray`), and the Ray C++ SDK (`<ray/api.h>`), including error mappings, intentional semantic differences, local-mode limits, and unexposed features.
-
-## Architecture
-
-```
-Rust application code
-    |
-    v
-rayrust (safe Rust API)
-    Ray (RAII context: connect / drop)
-    ObjectRef<T>, ActorHandle, ActorPool, ActorOptions, TaskOptions
-    TaskArg / TaskArgs (value or &ObjectRef<T> per argument)
-    #[remote] / #[actor] / #[actor(concurrent)] macros → &Ray callers
-    get_async (bounded `Get` on the tokio blocking pool), persistent tokio runtime
-    |
-    v
-rayrust-sys (FFI bindings)
-    extern "C" declarations, build.rs (SDK lookup; opt-in PyPI download via RAYRUST_DOWNLOAD=1)
-    |
-    v
-ray_c.h / ray_c.cc (C ABI wrapper)
-    Type-erased C interface, binary-safe IDs
-    Thread-local error messages, resource scheduling
-    |
-    v
-libray_api.so (Ray C++ SDK)  ->  Ray Core (raylet / GCS / object store)
-```
-
-## Build System
-
-`rayrust` requires **`Ray >= 2.56.1`**; any `RAY_VERSION` or `RAY_CPP_DIR` SDK earlier than `2.56.1` is rejected at build time. Build scripts share `rayrust-build` to acquire the Ray C++ SDK:
-
-1. **`RAY_CPP_DIR` env var** — use a specified SDK directory (probed for minimum supported version `>= 2.56.1`; need not match `RAY_VERSION`)
-2. **`~/.cache/rayrust/ray-cpp-{version}-{platform}/`** (or `$RAYRUST_CACHE_DIR/ray-cpp-{version}-{platform}/`) — shared cache (debug + release)
-3. **`python3` (`ray[cpp]`)** — probe `sys.path` for an installed `ray/cpp/` whose `ray` version matches `RAY_VERSION`
-4. **Opt-in download from PyPI (`RAYRUST_DOWNLOAD=1`)** — only runs when `RAYRUST_DOWNLOAD` is enabled (`1`/`true`/`yes`; `0`/`false`/`no` or unset disables it): fetches the PyPI JSON index for that version's `ray-cpp` wheel, verifies its SHA-256 digest against `digests.sha256` (writing the digest to `ray-cpp-{version}-{platform}.sha256` alongside the cache directory), and extracts `ray/cpp/`. When `RAYRUST_DOWNLOAD` is unset, the build makes zero network requests and on failure lists the three ways to acquire the SDK (`RAY_CPP_DIR`, `pip install ray[cpp]`, or `RAYRUST_DOWNLOAD=1`).
-
-`RAY_VERSION` (default `2.56.1`) names the cache directory in step 2, the version matched in step 3, and the wheel downloaded in step 4; step 1 uses `RAY_CPP_DIR` directly and verifies that its Ray version is `>= 2.56.1`. The `.sha256` pin file alongside the cache directory records the identity of the wheel verified at download time; cache hits validate and read that pin file without re-hashing the extracted SDK directory on every build.
-
-Relative values in `RAY_CPP_DIR` and `RAYRUST_CACHE_DIR` are resolved against the directory `cargo` runs in (`PWD`, or the workspace root when `PWD` is unset); `~` is not expanded, so write `$HOME` instead.
-
-Build warnings print the resolved SDK directory, source, and Ray version:
-
-- `cargo:warning=Using Ray C++ SDK at <dir> (from RAY_CPP_DIR, version not checked)`
-- `cargo:warning=Using Ray C++ SDK at <dir> (from cache, Ray <ver>)` (or `(from cache, Ray <ver>, sha256 <64-hex>)` when the `.sha256` pin file is present)
-- `cargo:warning=Using Ray C++ SDK at <dir> (from python3, Ray <ver>)`
-- `cargo:warning=Using Ray C++ SDK at <dir> (from download, Ray <ver>, sha256 <64-hex>)`
-
-At build time, `rayrust-sys/build.rs` extracts `_ZL11kRayVersion` from `libray_api.so` ELF64 `SHT_SYMTAB` (or reads `../_version.py` when symbol tables are absent), verifies `>= 2.56.1`, records it as `RAYRUST_BUILD_RAY_VERSION`, probes `ray::RuntimeEnv::Deserialize` for `_GLIBCXX_USE_CXX11_ABI`, and checks the 136-byte `ray::RayObject` layout. At runtime, `Ray::connect` and worker callback entry points verify `kRayVersion` in the loaded `libray_api.so` against `RAYRUST_BUILD_RAY_VERSION`; in cluster mode, `Ray::connect` also queries GCS internal KV `("cluster", "CLUSTER_METADATA")` via `dlsym`-resolved `ray::gcs::GlobalStateAccessor::GetInternalKV` to verify that the cluster `ray_version` matches the build version (reporting `rayrust requires Ray >= 2.56.1` alongside the mismatch when the loaded library or cluster version is earlier than `2.56.1`). Callers can inspect both versions via `Ray::sdk_version()` and `Ray::loaded_sdk_version()`.
-
-## Key Design Decisions
-
-| Decision | Reason |
-|---|---|
-| Wrap C++ SDK, not native rewrite | `libray_api.so` is 38MB of Bazel-built code |
-| C ABI wrapper | C++ templates have no stable ABI |
-| Opt-in `build.rs` download (`RAYRUST_DOWNLOAD=1`) | Offline by default; optional SHA-256-verified wheel fetch without requiring Python |
-| Binary-safe IDs (`ptr + len`) | Ray ObjectIDs may contain null bytes |
-| XLANG header auto-detection | Ray 2.56.1+ header format (non-zero padding) |
-| `rmpv::Value` for dynamic types | Python returns unknown types at compile time |
-| Persistent global tokio runtime | Avoid per-call runtime creation overhead |
-| `#[actor]` macro | Reduces 40 lines of boilerplate to 10 |
-| Thread-local `ray_last_error_bytes()` | Length-delimited error propagation from C++ to Rust; `last_error()` extracts formatted exception text with UTF-8 lossy fallback |
-| `clear_error()` before FFI call | Prevents stale errors from prior operations |
-
-## Design Paradigm
-
-rayrust follows idiomatic Rust patterns, not C-in-Rust:
-
-### RAII Context — `Ray`
-
-All operations are methods on a `Ray` context object. All handles in a process share one runtime, and `shutdown()` runs when the last handle is dropped — impossible to forget cleanup, even on panic. A second `connect` with the same config returns the runtime that is already live instead of initializing it again; a different config is refused with `RayError::Runtime`. `Ray` is `!Clone` (pass `&Ray` to share).
-
-```rust
-let ray = Ray::connect(&config)?;  // init
-let obj = ray.put(&42i32)?;         // method call
-// drop(ray) → automatic shutdown
-```
-
-### Builder Pattern — `RayConfig`, `ActorOptions`, `TaskOptions`
-
-All configuration uses chainable builder methods returning `Self`:
-
-```rust
-let config = RayConfig::new("127.0.0.1:6379")
-    .node_ip("192.168.1.5")
-    .namespace("production")
-    .default_actor_lifetime(ActorLifetime::Detached);
-
-let opts = ActorOptions::new()
-    .name("counter")
-    .max_restarts(3)
-    .max_concurrency(10)
-    .resource("GPU", 1.0);
-```
-
-### `'static` Futures — async methods don't borrow `&Ray`
-
-`task_call_async` and `actor_call_async` return `impl Future + Send + 'static`. The `&Ray` reference is only needed to submit the task, not to poll the result. This allows spawning futures on `JoinSet` without lifetime issues:
-
-```rust
-// These futures can be spawned on JoinSet — no &ray borrow needed
-let futs = (0..10).map(|i| add_remote_async(&ray, i, 1));
-```
-
-### Error Handling — `Result` everywhere, no hidden panics
-
-`put`, `kill_actor`, `get_actor`, and every macro-generated caller return `Result`: argument serialization and task/actor submission errors both reach the caller instead of panicking. `Ray::connect` validates `RayConfig::address` and `RayConfig::runtime_env` before entering the SDK, so malformed `runtime_env` JSON (or a non-object JSON value) returns `Err` instead of terminating the process. Calling `Ray::connect` or `Ray::local` inside a Ray worker process (`default_worker`) returns `RayError::Runtime`, manual `register_member_function` calls after initialization return `RayError::Runtime`, and `ActorOptions` rejects `max_restarts < -1` or `max_concurrency < 1` with `RayError::Ffi` before entering the SDK. Resource values in `TaskOptions::resource` and `ActorOptions::resource` follow the Ray Python layer's rules and are checked at submission: a value must be a finite non-negative number, a non-zero fraction cannot be finer than 0.0001, and `GPU`/`neuron_cores`/`TPU`/`NPU`/`HPU`/`RBLN`/`FURIOSA` take whole numbers from 1 upward (`TPU` additionally takes only 1, 2, 4 or 8), so `("GPU", 1.5)` is refused the way Python refuses `num_gpus=1.5` while `("GPU", 0.5)` and `("CPU", 0.5)` are passed to the scheduler as they are in Python. `RayError::Ffi` covers every refusal the C wrapper writes itself (input validation, unsupported local-mode operations, interior NUL bytes); a `RayException` raised by Ray's own interface layer that fits none of the more specific variants (for example the `Function not found` thrown for an empty task or actor method name) is reported as `RayError::Ray`, so the two origins can be told apart by variant. The C ABI's thread-local `last_error()` is checked after FFI calls and `clear_error()` is called before to prevent stale errors. Failed tasks and actors carry the formatted exception text (such as a Python traceback) extracted from the error payload, falling back to UTF-8 lossy rendering of the raw bytes. Error types the C++ SDK does not translate return `RayError::Unclassified`: objects that record no error text (such as a cancelled task) carry a message explaining the condition and naming `TASK_CANCELLED`, while objects that carry an error frame (such as a failed `runtime_env` setup) are recognised before decoding, so `get`, `get_value`, `Vec<u8>` and the batch and async forms all surface the text Ray recorded instead of decoding the frame into a value. A payload counts as such a frame only when it matches the frame rules exactly (total length `9 + N`, a msgpack `bin` body, known protobuf field numbers and wire types, non-empty UTF-8 text), so a normal value is never reclassified; a payload that happens to match those rules is reported as `RayError::Unclassified` and is not decoded. Worker callbacks generated by `#[remote]` and `#[actor]` catch argument decoding errors and function-body panics and return them through the callback error channel as task errors, without unwinding across `extern "C"` to abort the worker process.
-
-## Benchmark
-
-![Benchmark](docs/benchmark.svg)
-
-### Environment & Methodology
-
-- **Host**: `2 × AMD EPYC 7542 32-Core Processor` (64 cores / 128 threads), 377 GiB RAM, Linux 5.10 `x86_64`
-- **Cluster**: Single-node Ray 2.56.1 cluster (`--num-cpus=16`, `127.0.0.1` loopback)
-- **Build & runtime**: `rustc 1.100.0` (`--release`), `rayrust 0.2.1`, `Python 3.12.3`, `ray[cpp]==2.56.1`
-- **Methodology**: 5 independent runs after warming all 16 C++ and 16 Python workers; cells report **median (`min–max` across 5 runs)**
-
-### 1. SDK Dispatch & Object-Store Overhead
-
-Tiny-task round-trips (`add(a, b)`) are dominated by cross-process gRPC, raylet scheduling, and object-store fetches, putting `rayrust` (via `libray_api.so`) and `Ray Python` in the same latency band. For concurrent fan-out, `Ray::get_many_async` issues a single batched `Wait` and doubles throughput over spawning per-reference `ObjectRef::get_async` tasks (`7,092` vs `3,554 tasks/s`).
-
-| Metric | Rust (`rayrust`) | Python (`ray`) | Median Ratio |
-|---|---|---|---|
-| Concurrent throughput, batched get (`N=500`, `add_remote_async` + `get_many_async` vs `ray.get(refs)`) | 7,092 tasks/s (6,724–7,493)<br>70.50 ms (66.73–74.36) | 6,274 tasks/s (4,897–7,297)<br>79.69 ms (68.52–102.09) | **1.13x** |
-| Concurrent throughput, per-ref `get_async` (`N=500`, `JoinSet` + `ObjectRef::get_async`) | 3,554 tasks/s (3,475–3,798)<br>140.69 ms (131.66–143.87) | — | — |
-| Cross-language concurrent throughput, batched get (`N=500`, Rust → Python `rayrust_test.add` + `get_many_async`) | 5,971 tasks/s (5,615–6,664)<br>83.73 ms (75.02–89.05) | 6,274 tasks/s (4,897–7,297) | **0.95x** |
-| Sequential sync throughput (`N=500`, `add_remote` + `get` vs `ray.get(add.remote)`) | 813 tasks/s (741–992)<br>614.66 ms (504.11–674.44) | 626 tasks/s (556–673)<br>798.09 ms (743.23–899.90) | **1.30x** |
-| Single-task round-trip latency, sync (`N=100`, `add(1, 2)`) | median 1.28 ms (1.15–1.32)<br>p99 1.94 ms (1.55–2.17) | median 1.50 ms (1.38–1.67)<br>p99 2.09 ms (1.72–7.94) | **1.17x** (median) |
-| Single-task round-trip latency, async (`N=100`, `add_remote_async` + `get_async`) | median 1.36 ms (1.24–1.40)<br>p99 1.95 ms (1.73–2.63) | — | **1.10x** (vs Python sync) |
-| Cross-language single-task latency (`N=100`, Rust → Python `rayrust_test.add`) | median 1.40 ms (1.34–1.62)<br>p99 2.59 ms (2.06–3.86) | median 1.50 ms (1.38–1.67) | **1.07x** (median) |
-| Async worker concurrency (`100 × 50 ms` tokio sleep on 16 CPUs; 7 waves = `350 ms` floor) | 371.17 ms (370.87–373.45) | — | **13.47x** (13.39–13.48x vs `5,000 ms` serial) |
-| Complex payload round-trip (`100 × 100` nested `i64` list, `N=50` sequential `echo_list`) | 3.43 ms/iter (3.18–5.70)<br>pure msgpack 128.35 µs · `put` 561.69 µs | 4.03 ms/iter (2.75–4.53) | **1.17x** |
-
-### 2. Task-Body Execution Speed — Language Comparison
-
-Task-body execution speed (compiled Rust `--release` vs interpreted CPython 3.12 language comparison), timed end-to-end across submission, worker execution, and batched result retrieval (`get_many_async` / `ray.get(refs)`) for 10 concurrent tasks:
-
-| Workload | Compiled Rust (`compute`) | Interpreted CPython (`pybench.py` driver) | Interpreted CPython (`raybench` xlang `rayrust_test.compute`) | Task-Body Speedup |
-|---|---|---|---|---|
-| `sum(0..1_000_000) × 10` concurrent tasks (end-to-end batch wall time) | 3.72 ms (3.29–4.13 ms) | 37.52 ms (31.18–47.71 ms) | 34.61 ms (20.78–63.15 ms) | **10.1x** (median ratio vs Python driver)<br>**9.89x** (6.04–16.98x paired xlang median) |
-
-### Reproduce
-
-```bash
-cargo build --release --all-targets
-PYTHONPATH="$(pwd)/tests/python" ray start --head --port=6379 --num-cpus=16 --include-dashboard=false
-
-RAY_ADDRESS=127.0.0.1:6379 RAY_NODE_IP=127.0.0.1 cargo run --release --example raybench
-RAY_ADDRESS=127.0.0.1:6379 RAY_NODE_IP=127.0.0.1 python3 tests/python/pybench.py
-
-ray stop --force
-```
-
-## Cluster Setup
-
-### Multi-node C++ Actor Support
-
-Rust actors and `#[remote]` tasks use the Ray C++ SDK's worker process (`default_worker`). Every node that may run them **must** have `ray[cpp]` installed, and the Rust worker library (`.so`) must exist at the same `code_search_path` path on that node:
-
-```bash
-# On ALL worker nodes (not just the driver node):
-pip install "ray[cpp]==2.56.1"
-```
-
-If a node only has `pip install ray` (Python only, no `[cpp]` extra), it lacks:
-- `ray/cpp/default_worker` — the C++ worker binary that Ray's raylet launches
-- `ray/cpp/lib/libray_api.so` — the C++ SDK shared library
-
-C++ actors scheduled to such nodes will crash immediately (`never_started: true`, `NODE_DIED`). Without `default_worker`, `ray start` passes an empty `--cpp_worker_command=` to the raylet, which then holds no C++ worker state, so the first C++ request aborts that node's raylet with `Check failed: state != states_by_lang_.end() Required Language isn't supported: CPP` (`src/ray/raylet/worker_pool.cc:1623`):
-
-- **Driver's node**: `Ray::connect` registers the driver as a C++ worker, the local raylet aborts in `WorkerPool::RegisterDriver`, and the driver exits with code 1 after `Failed to register worker to Raylet: IOError: Failed to read data from the socket: End of file`.
-- **Worker node**: the `#[remote]` task is submitted and its lease reaches that node, whose raylet aborts in `WorkerPool::PrestartWorkers`; GCS marks the node `UNEXPECTED_TERMINATION` (`health check failed due to missing too many heartbeats`), the driver logs `Retrying attempt to schedule lease ... Disconnected: GRPC client is shut down`, and `get()` waits for a node that has CPUs and the C++ worker.
-
-**Symptom**: `actor_create()` succeeds (returns an actor ID), but `actor_call()` hangs until timeout. Driver log shows `NODE_DIED` / `health check failed due to missing too many heartbeats`.
-
-**Quick check** — verify C++ SDK on each node:
-```bash
-ssh <worker-node> 'test -f $(python3 -c "import ray,os;print(os.path.join(os.path.dirname(ray.__file__),\"cpp\",\"default_worker\"))") && echo "C++ SDK OK" || echo "MISSING: install ray[cpp]"'
-```
-
-**Workaround**: If only the driver node has the C++ SDK, use local mode or single-node cluster:
-```bash
-ray start --head --port=6380  # on the node with ray[cpp] installed
-```
-
-### Remote Tasks vs Actors
-
-| Feature | Needs `ray[cpp]` on worker nodes? | Why |
-|---|---|---|
-| `put` / `get` / `wait` | No | Runs in driver process |
-| `#[remote]` task | **Yes** | The raylet starts `default_worker` on the node that runs the task; the Rust worker library must also be reachable at the `code_search_path` path there |
-| `#[actor]` (cluster mode) | **Yes** | Ray launches `default_worker` on a worker node |
-| `#[actor]` (local mode) | No | Everything runs in-process |
-| Python task/actor (xlang) | No | Uses Python workers (available everywhere) |
-
-### Worker `.so` RUNPATH (dlopen compatibility)
-
-When Ray's `default_worker` dlopens your `librayrust_worker.so`, the dynamic linker resolves its direct NEEDED dependency `libray_api.so` using `LD_LIBRARY_PATH` first and then the `.so`'s own `DT_RUNPATH`. Without an embedded `DT_RUNPATH` (and without `LD_LIBRARY_PATH` pointing to `ray/cpp/lib`), the worker `.so` fails to load with `libray_api.so: cannot open shared object file`.
-
-The `rayrust-example-worker` build script sets `DT_RUNPATH` automatically (leaving `LD_LIBRARY_PATH` able to override the SDK path at runtime):
-
-```bash
-# Verify: should show DT_RUNPATH
-readelf -d target/release/librayrust_worker.so | grep RUNPATH
-# 0x000000000000001d (RUNPATH) Library runpath: [$ORIGIN:/path/to/ray/cpp/lib]
-```
-
-**If you build your own worker crate** (not using `rayrust-example-worker`), add this to your `build.rs`:
-
-```rust
-fn main() {
-    // ... locate ray_cpp_dir (RAY_CPP_DIR or pip-installed) ...
-
-    let lib_dir = std::path::PathBuf::from(&ray_cpp_dir).join("lib");
-    println!("cargo:rustc-link-search=native={}", lib_dir.display());
-
-    // Default DT_RUNPATH (searched after LD_LIBRARY_PATH):
-    //   1. $ORIGIN — copy libray_api.so next to your worker .so (deployment)
-    //   2. absolute path — same machine builds and runs (dev)
-    println!("cargo:rustc-link-arg-cdylib=-Wl,-rpath,$ORIGIN");
-    println!("cargo:rustc-link-arg-cdylib=-Wl,-rpath,{}", lib_dir.display());
-
-    // Force libray_api.so into NEEDED (linker may drop unreferenced libs).
-    println!("cargo:rustc-link-arg-cdylib=-Wl,--no-as-needed");
-    println!("cargo:rustc-link-arg-cdylib=-lray_api");
-    println!("cargo:rustc-link-arg-cdylib=-Wl,--as-needed");
-}
-```
-
-| Deployment method | How it works |
-|---|---|
-| **Dev (same machine)** | RPATH entry #2 points to `ray/cpp/lib` — automatic |
-| **Cluster (copy .so)** | Copy `libray_api.so` to the same directory as your worker `.so` — RPATH entry #1 (`$ORIGIN`) finds it |
-| **Cluster (shared path)** | Set `RAY_CPP_DIR` at build time so RPATH points to the worker node's `ray/cpp/lib` |
-
 ## Examples
 
 | Example | Description |
@@ -622,16 +382,15 @@ fn main() {
 
 Additional `*_test` binaries under `crates/rayrust/examples/` are standalone integration and regression test drivers (several take a mode argument such as `local` or `cluster`; see each file's header comment and `.github/workflows/ci.yml`), alongside unit and integration tests under `crates/rayrust/tests/` (`cargo test` / `cargo test --doc`). Cross-language examples and tests load helper functions and actors from `tests/python/rayrust_test.py` (`PYTHONPATH="$(pwd)/tests/python"`).
 
-## Continuous Integration
+## Documentation
 
-GitHub Actions (`.github/workflows/ci.yml`) runs on `ubuntu-24.04` (`linux/x86_64` only; macOS, Windows, and `linux/aarch64` are not tested in CI) using `actions/setup-python@v7` (Python 3.12):
-
-- **`build` job** — downloads and extracts the `ray-cpp` wheel for each Ray version in the matrix (`2.56.1`, `2.58.2`, `2.60.1`), sets `RAY_CPP_DIR` to the extracted `ray/cpp`, and runs `cargo build --release --all-targets`, `cargo test`, `cargo test --release`, `cargo test --doc`, and `RUSTDOCFLAGS="-D missing_docs -D rustdoc::broken_intra_doc_links" cargo doc --no-deps --workspace`. On the `2.60.1` matrix entry it also unsets `RAY_CPP_DIR` with a fresh `RAYRUST_CACHE_DIR` and `RAYRUST_DOWNLOAD=1` to verify the opt-in PyPI download branch on a cold cache (the warning names the wheel digest: `(from download, Ray 2.60.1, sha256 <digest>)`) followed by cache reuse (`(from cache, Ray 2.60.1, sha256 <digest>)`).
-- **`cluster` job** — installs `ray[cpp]==2.56.1` via `actions/setup-python@v7` (Python 3.12) without setting `RAY_CPP_DIR` (exercising `python3` SDK discovery), sets `RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE=1` so an object store larger than `/dev/shm` falls back to Ray's own temporary directory, starts a single-node Ray cluster (`ray start --head --num-cpus=2`), runs the `full_test`, `actor_e2e`, `async_demo`, `error_kinds_test`, `mixed_batch_test`, `worker_runtime_test`, `actor_soundness_test`, `actor_async_concurrent_test`, `actor_pool_test`, `xlang_decode_test`, `object_ref_args_test`, and `shutdown_gate_test` examples, and stops the cluster with `ray stop --force`.
-
-`cargo fmt --check` and `cargo clippy` are omitted because the repository carries pre-existing `rustfmt` diffs and `clippy` warnings on `main`.
-
-GitLab CI (`.gitlab-ci.yml`) runs the same two jobs. The runner is a shell executor on the `rl_public_images/gitlab-ci-runner-rust` image (Dockerfile in `fuxi-rl/gitlab-ci/dockerfiles`), which provides Python 3.10, g++, git and a Rust stable toolchain; that container has no Docker daemon, so the jobs declare no `image:` and there is no Python setup step. Every job refreshes the toolchain with `rustup update stable` and extracts the `ray-cpp` wheel with `python3 -m zipfile`. Ray versions, build and test commands, and the `2.60.1` download-branch assertions match the GitHub workflow. The cluster job additionally sets `RAY_USAGE_STATS_ENABLED=0` to keep Ray's usage-stats reporting off the CI runs.
+| Document | Contents |
+|---|---|
+| [Python & C++ API Comparison](docs/api-comparison.md) | Side-by-side mapping across `rayrust`, Ray Python, and Ray C++ SDK, error mappings, semantic differences, local-mode limits, and unexposed features |
+| [Architecture & Design](docs/architecture.md) | FFI layers, build system (`RAY_CPP_DIR`, `RAYRUST_DOWNLOAD=1`, version checks), design decisions, RAII / builder / error handling patterns |
+| [Cluster Setup](docs/cluster-setup.md) | Multi-node `ray[cpp]` requirements, raylet failure diagnostics, and worker `.so` `DT_RUNPATH` configuration |
+| [Benchmark](docs/benchmark.md) | SDK dispatch overhead, task-body comparison against Python, and reproduction commands |
+| [Continuous Integration](docs/ci.md) | GitHub Actions and GitLab CI build matrices and cluster E2E jobs |
 
 ## License
 

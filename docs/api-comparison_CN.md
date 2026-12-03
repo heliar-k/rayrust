@@ -1,5 +1,7 @@
 # API 对照：Rust（`rayrust`）、Python（`ray`）与 C++ SDK（`ray::`）
 
+[English](api-comparison.md) | [中文](api-comparison_CN.md)
+
 `rayrust` 通过一层 C ABI 封装 Ray C++ SDK（`libray_api.so`），对外提供 Rust 接口。在默认值和输入校验规则上，Python 层与 C++ SDK 存在分歧时（例如任务的默认 CPU 与资源数量校验），`rayrust` 尽可能按 Python 层行为处理，具体差异见文末各节。
 
 本文把 `rayrust` 的公开接口与 Ray Python（`ray >= 2.56.1`）及 Ray C++ SDK（`<ray/api.h>`）逐项对应，并列出语义差异、本地模式限制以及当前未提供的能力。

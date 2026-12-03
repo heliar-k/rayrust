@@ -1,5 +1,7 @@
 # API Comparison: Rust (`rayrust`), Python (`ray`), and C++ SDK (`ray::`)
 
+[English](api-comparison.md) | [中文](api-comparison_CN.md)
+
 `rayrust` wraps the Ray C++ SDK (`libray_api.so`) behind a C ABI layer and exposes idiomatic Rust APIs. Where the Python frontend and the C++ SDK disagree on defaults or input validation (such as task CPU defaults and resource quantities), `rayrust` follows the Python layer where feasible; exact differences are noted below.
 
 This guide maps `rayrust` APIs against Ray Python (`ray >= 2.56.1`) and the Ray C++ SDK (`<ray/api.h>`), and lists semantic differences, local-mode limitations, and features not exposed by this crate.
