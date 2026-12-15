@@ -178,9 +178,18 @@ static void set_last_error(const char *msg) {
     set_last_error_kind(msg, RAY_ERROR_KIND_GENERIC);
 }
 
+/// 内部异常：当前编译链接的 Ray C++ SDK 不支持请求的补丁能力。
+/// 经 `ray_exception_kind` 映射为 `RAY_ERROR_KIND_UNSUPPORTED`。
+struct UnsupportedSdkFeatureError : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 /// Classify a C++ exception by the Ray exception hierarchy.
 static int ray_exception_kind(const std::exception &e) {
     using namespace ray::internal;
+    if (dynamic_cast<const UnsupportedSdkFeatureError *>(&e)) {
+        return RAY_ERROR_KIND_UNSUPPORTED;
+    }
     if (dynamic_cast<const RayActorException *>(&e)) return RAY_ERROR_KIND_ACTOR;
     if (dynamic_cast<const RayTaskException *>(&e)) return RAY_ERROR_KIND_TASK;
     if (dynamic_cast<const RayWorkerException *>(&e)) return RAY_ERROR_KIND_WORKER;
@@ -2294,6 +2303,77 @@ static void apply_runtime_env(const nlohmann::json &j, std::string &out) {
               .SerializeToRuntimeEnvInfo();
 }
 
+static bool is_ascii_hex_digit(unsigned char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+           (ch >= 'A' && ch <= 'F');
+}
+
+/// 解析 options JSON 中的 `node_affinity` 字段：
+/// `{"node_id": "<56-char hex>", "soft": false}`。
+/// 先做形状、56 字符非 nil hex 与互斥校验，再按构建期补丁修订号填充或返回 Unsupported。
+template <typename OptionsT>
+static void parse_node_affinity_field(const nlohmann::json &j,
+                                      bool has_placement_group,
+                                      OptionsT &options) {
+    if (!j.contains("node_affinity")) return;
+    const auto &affinity = j["node_affinity"];
+    if (!affinity.is_object()) {
+        throw std::runtime_error(
+            "node_affinity must be a JSON object, got " + affinity.dump());
+    }
+    if (!affinity.contains("node_id") || !affinity["node_id"].is_string()) {
+        throw std::runtime_error(
+            "node_affinity.node_id must be a 56-char hex JSON string");
+    }
+    const std::string node_id = affinity["node_id"].get<std::string>();
+    constexpr size_t kNodeIdHexLength = 56;
+    if (node_id.size() != kNodeIdHexLength) {
+        throw std::runtime_error(
+            "node_affinity.node_id must be 56 hex chars (28 bytes), got " +
+            std::to_string(node_id.size()) + " chars");
+    }
+    bool all_ff = true;
+    for (unsigned char ch : node_id) {
+        if (!is_ascii_hex_digit(ch)) {
+            throw std::runtime_error(
+                "node_affinity.node_id contains a non-hex character");
+        }
+        if (ch != 'f' && ch != 'F') {
+            all_ff = false;
+        }
+    }
+    if (all_ff) {
+        throw std::runtime_error(
+            "node_affinity.node_id cannot be the nil NodeID (all 0xff)");
+    }
+    bool soft = false;
+    if (affinity.contains("soft")) {
+        if (!affinity["soft"].is_boolean()) {
+            throw std::runtime_error(
+                "node_affinity.soft must be a JSON boolean, got " +
+                affinity["soft"].dump());
+        }
+        soft = affinity["soft"].get<bool>();
+    }
+    if (has_placement_group) {
+        throw std::runtime_error(
+            "cannot specify both placement_group_id and node_affinity "
+            "scheduling strategy");
+    }
+#if RAYRUST_BUILD_RAY_CPP_PATCH_REV >= 4
+    ray::NodeAffinitySchedulingStrategy strategy;
+    strategy.node_id = node_id;
+    strategy.soft = soft;
+    options.node_affinity_scheduling_strategy = std::move(strategy);
+#else
+    (void)soft;
+    (void)options;
+    throw UnsupportedSdkFeatureError(
+        "NodeAffinitySchedulingStrategy requires a patched Ray C++ SDK "
+        "(PATCH_REV >= 4)");
+#endif
+}
+
 /// 解析 options JSON 并填充 ActorCreationOptions。`options_json` 可以为 NULL 或
 /// 空串（全部取默认值）。
 static void parse_actor_options(ray::internal::RayRuntime *runtime,
@@ -2346,6 +2426,7 @@ static void parse_actor_options(ray::internal::RayRuntime *runtime,
         }
         options.max_concurrency = val;
     }
+    parse_node_affinity_field(j, j.contains("placement_group_id"), options);
     parse_placement_group_fields(runtime, j, options.group, options.bundle_index);
     apply_runtime_env(j, options.serialized_runtime_env_info);
 }
@@ -2376,6 +2457,7 @@ static void parse_call_options(ray::internal::RayRuntime *runtime,
             options.resources[it.key()] = it.value().get<double>();
         }
     }
+    parse_node_affinity_field(j, j.contains("placement_group_id"), options);
     parse_placement_group_fields(runtime, j, options.group, options.bundle_index);
     apply_runtime_env(j, options.serialized_runtime_env_info);
 }
@@ -5121,9 +5203,10 @@ static std::mutex &local_placement_groups_mutex() {
     return mutex;
 }
 
-ray_bytes_t ray_placement_group_create(const char *name,
-                                        const char *bundles_json,
-                                        int strategy) {
+ray_bytes_t ray_placement_group_create_with_options(const char *name,
+                                                     const char *bundles_json,
+                                                     int strategy,
+                                                     bool detached) {
     ray_clear_error();
     try {
         // `strategy` 是 ABI 送进来的裸 int，越界值进 `static_cast` 会变成非法枚举值，
@@ -5136,6 +5219,15 @@ ray_bytes_t ray_placement_group_create(const char *name,
                 "STRICT_PACK (2), STRICT_SPREAD (3)");
             return ray_bytes_t{nullptr, 0};
         }
+#if RAYRUST_BUILD_RAY_CPP_PATCH_REV < 4
+        if (detached) {
+            set_last_error_kind(
+                "detached placement groups require a patched Ray C++ SDK "
+                "(PATCH_REV >= 4)",
+                RAY_ERROR_KIND_UNSUPPORTED);
+            return ray_bytes_t{nullptr, 0};
+        }
+#endif
         // 与 `submit_task_and_record` 同一理由：先持 `RefCountTicket` 再读 `process_runtime()`。
         RefCountTicket ticket;
         if (!ticket.entered) {
@@ -5148,6 +5240,11 @@ ray_bytes_t ray_placement_group_create(const char *name,
         ray::PlacementGroupCreationOptions options;
         if (name) options.name = name;
         options.strategy = static_cast<ray::PlacementStrategy>(strategy);
+#if RAYRUST_BUILD_RAY_CPP_PATCH_REV >= 4
+        options.is_detached = detached;
+#else
+        (void)detached;
+#endif
 
         // Parse bundles from JSON: [{"CPU": 1}, {"GPU": 1}]
         if (bundles_json && bundles_json[0] != '\0') {
@@ -5190,6 +5287,13 @@ ray_bytes_t ray_placement_group_create(const char *name,
     return ray_bytes_t{nullptr, 0};
 }
 
+ray_bytes_t ray_placement_group_create(const char *name,
+                                        const char *bundles_json,
+                                        int strategy) {
+    return ray_placement_group_create_with_options(name, bundles_json, strategy,
+                                                   false);
+}
+
 int ray_placement_group_remove(const char *group_id_data, size_t group_id_len) {
     ray_clear_error();
     if (check_placement_group_id(group_id_data, group_id_len) != 0) return -1;
@@ -5223,19 +5327,25 @@ int ray_placement_group_remove(const char *group_id_data, size_t group_id_len) {
     return -1;
 }
 
-/// 把一个组打包成 4 元数组 [id(bin), name(str), state(int), strategy(int)]。
-/// id 用 bin、name 用 str：id 是二进制、可能含 0 字节，name 是 UTF-8 文本。
+/// 把一个组打包成 5 元数组 [id(bin), name(str), state(int), strategy(int), is_detached(bool|nil)]。
+/// id 用 bin、name 用 str：id 是二进制、可能含 0 字节，name 是 UTF-8 文本；
+/// 补丁 SDK 打包 `group.IsDetached()`，官方 SDK 打包 nil 表示该字段不可用。
 static void pack_placement_group(msgpack::packer<msgpack::sbuffer> &packer,
                                  ray::PlacementGroup &group) {
     std::string id = group.GetID();
     std::string name = group.GetName();
-    packer.pack_array(4);
+    packer.pack_array(5);
     packer.pack_bin(id.size());
     packer.pack_bin_body(id.data(), id.size());
     packer.pack_str(name.size());
     packer.pack_str_body(name.data(), name.size());
     packer.pack_int(static_cast<int>(group.GetState()));
     packer.pack_int(static_cast<int>(group.GetStrategy()));
+#if RAYRUST_BUILD_RAY_CPP_PATCH_REV >= 4
+    packer.pack(group.IsDetached());
+#else
+    packer.pack_nil();
+#endif
 }
 
 /// 把若干组打包成 msgpack 数组，复制到 C 堆上交给 Rust。
@@ -5827,6 +5937,73 @@ int ray_is_current_task_canceled(void) {
         return is_canceled(&cw_get(), task_id) ? 1 : 0;
     } RAY_CATCH
     return -1;
+}
+
+ray_bytes_t ray_get_node_id(void) {
+    ray_clear_error();
+#if RAYRUST_BUILD_RAY_CPP_PATCH_REV >= 4
+    try {
+        RuntimeContextCall call(/*needs_worker_context=*/false);
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        return dup_bytes(call.runtime->GetCurrentNodeId());
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
+#else
+    set_last_error_kind(
+        "RuntimeContext::get_node_id requires a patched Ray C++ SDK "
+        "(PATCH_REV >= 4)",
+        RAY_ERROR_KIND_UNSUPPORTED);
+    return ray_bytes_t{nullptr, 0};
+#endif
+}
+
+ray_bytes_t ray_get_node_ip_address(void) {
+    ray_clear_error();
+#if RAYRUST_BUILD_RAY_CPP_PATCH_REV >= 4
+    try {
+        RuntimeContextCall call(/*needs_worker_context=*/false);
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        return dup_bytes(call.runtime->GetNodeIpAddress());
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
+#else
+    set_last_error_kind(
+        "RuntimeContext::get_node_ip_address requires a patched Ray C++ SDK "
+        "(PATCH_REV >= 4)",
+        RAY_ERROR_KIND_UNSUPPORTED);
+    return ray_bytes_t{nullptr, 0};
+#endif
+}
+
+ray_bytes_t ray_get_accelerator_ids(void) {
+    ray_clear_error();
+#if RAYRUST_BUILD_RAY_CPP_PATCH_REV >= 4
+    try {
+        RuntimeContextCall call(/*needs_worker_context=*/false);
+        if (!call.runtime) return ray_bytes_t{nullptr, 0};
+        auto accels = call.runtime->GetAcceleratorIds();
+        msgpack::sbuffer buffer;
+        msgpack::packer<msgpack::sbuffer> packer(&buffer);
+        packer.pack_map(accels.size());
+        for (const auto &entry : accels) {
+            packer.pack_str(entry.first.size());
+            packer.pack_str_body(entry.first.data(), entry.first.size());
+            packer.pack_array(entry.second.size());
+            for (const auto &id : entry.second) {
+                packer.pack_str(id.size());
+                packer.pack_str_body(id.data(), id.size());
+            }
+        }
+        return dup_bytes(std::string(buffer.data(), buffer.size()));
+    } RAY_CATCH
+    return ray_bytes_t{nullptr, 0};
+#else
+    set_last_error_kind(
+        "RuntimeContext::get_accelerator_ids requires a patched Ray C++ SDK "
+        "(PATCH_REV >= 4)",
+        RAY_ERROR_KIND_UNSUPPORTED);
+    return ray_bytes_t{nullptr, 0};
+#endif
 }
 
 /// 单调毫秒时钟，用于计算多元素批次里每个就绪元素的剩余期限。

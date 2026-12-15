@@ -265,7 +265,8 @@ pub use error::RayError;
 pub use metric::{Counter, Gauge, Histogram, Sum};
 pub use object_ref::ObjectRef;
 pub use runtime::{
-    ActorHandle, ActorLifetime, ActorOptions, PlacementGroupInfo, Ray, RayConfig, TaskOptions,
+    ActorHandle, ActorLifetime, ActorOptions, NodeAffinitySchedulingStrategy, PlacementGroupInfo,
+    Ray, RayConfig, TaskOptions,
 };
 pub use runtime_context::{get_runtime_context, RuntimeContext};
 pub use task_args::{TaskArg, TaskArgs};
@@ -334,7 +335,8 @@ pub mod prelude {
     pub use crate::metric::{Counter, Gauge, Histogram, Sum};
     pub use crate::object_ref::ObjectRef;
     pub use crate::runtime::{
-        ActorHandle, ActorLifetime, ActorOptions, PlacementGroupInfo, Ray, RayConfig, TaskOptions,
+        ActorHandle, ActorLifetime, ActorOptions, NodeAffinitySchedulingStrategy,
+        PlacementGroupInfo, Ray, RayConfig, TaskOptions,
     };
     pub use crate::runtime_context::{get_runtime_context, RuntimeContext};
     pub use crate::serialize::{
