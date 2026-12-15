@@ -546,13 +546,19 @@ impl Ray {
     /// reported by its JSON type name, so the message stays short whatever the
     /// input length.
     ///
-    /// # Version handshake
+    /// # Version and patch ABI handshake
     ///
-    /// Before calling into the Ray C++ SDK, `connect` checks that the loaded
-    /// `libray_api.so` `kRayVersion` matches [`Ray::sdk_version`], returning
-    /// [`RayError::Ffi`] on mismatch in both local and cluster modes (if the
-    /// loaded library has no readable `kRayVersion` symbol, this check is
-    /// skipped). In cluster mode, `connect` also requires GCS internal KV
+    /// Before calling into the Ray C++ SDK, `connect` verifies two invariants on
+    /// the loaded `libray_api.so`, returning [`RayError::Ffi`] on mismatch in
+    /// both local and cluster modes:
+    /// 1. The loaded library's `ray-cpp` patch revision (`ray_cpp_patch_rev()`)
+    ///    matches [`Ray::sdk_patch_rev`] (`None` for an Official SDK, `Some(n)`
+    ///    for a Patched SDK).
+    /// 2. The loaded library's `kRayVersion` matches [`Ray::sdk_version`] (if
+    ///    the loaded library has no readable `kRayVersion` symbol, this second
+    ///    check is skipped).
+    ///
+    /// In cluster mode, `connect` also requires GCS internal KV
     /// `("cluster", "CLUSTER_METADATA")` to provide a valid `ray_version` string
     /// matching [`Ray::sdk_version`] and `>= 2.56.1`, returning [`RayError::Ffi`]
     /// if the metadata is missing, malformed, or mismatched; when an explicit
@@ -679,6 +685,15 @@ impl Ray {
         rayrust_sys::BUILD_RAY_VERSION
     }
 
+    /// Return the `ray-cpp` patch revision embedded at build time, or `None`
+    /// when built against an unmodified Official SDK.
+    pub const fn sdk_patch_rev() -> Option<u32> {
+        match rayrust_sys::BUILD_RAY_CPP_PATCH_REV {
+            0 => None,
+            rev => Some(rev),
+        }
+    }
+
     /// Return `kRayVersion` extracted from the `libray_api.so` loaded in the
     /// current process.
     pub fn loaded_sdk_version() -> Result<String, RayError> {
@@ -692,6 +707,19 @@ impl Ray {
                     "ray_loaded_sdk_version returned invalid UTF-8: {e}"
                 ))
             })
+    }
+
+    /// Return the `ray-cpp` patch revision of the `libray_api.so` loaded in the
+    /// current process (`Ok(None)` for an Official SDK, `Ok(Some(rev))` for a
+    /// Patched SDK).
+    pub fn loaded_sdk_patch_rev() -> Result<Option<u32>, RayError> {
+        rayrust_sys::clear_error();
+        let mut rev: u32 = 0;
+        let rc = unsafe { rayrust_sys::ray_loaded_sdk_patch_rev(&mut rev) };
+        if rc != 0 {
+            return Err(ffi_error("ray_loaded_sdk_patch_rev"));
+        }
+        Ok(if rev == 0 { None } else { Some(rev) })
     }
 
     // ── Object Store ──────────────────────────────────────────

@@ -711,6 +711,319 @@ pub fn probe_sdk_version(cpp_dir: &Path) -> Option<String> {
     probe_parent_version_py(cpp_dir)
 }
 
+/// Probe which of `targets` are defined and exported in the ELF64 `.dynsym` table of `so_path`.
+///
+/// Only checks dynamic symbol entries (`SHT_DYNSYM`) with `st_shndx != 0` and binding
+/// `STB_GLOBAL` or `STB_WEAK`, avoiding false positives from unexported `.symtab` entries
+/// or `.rodata` string literals.
+pub fn probe_elf64_exported_symbols(
+    so_path: &Path,
+    targets: &[&str],
+) -> Result<Vec<bool>, String> {
+    const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+    const ELFCLASS64: u8 = 2;
+    const ELFDATA2LSB: u8 = 1;
+    const SHT_STRTAB: u32 = 3;
+    const SHT_DYNSYM: u32 = 11;
+    const STB_GLOBAL: u8 = 1;
+    const STB_WEAK: u8 = 2;
+
+    let mut file = fs::File::open(so_path)
+        .map_err(|e| format!("failed to open {}: {e}", so_path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {}: {e}", so_path.display()))?
+        .len();
+    if file_len < 64 {
+        return Err(format!(
+            "{} is too small to be an ELF64 shared library ({file_len} bytes)",
+            so_path.display()
+        ));
+    }
+
+    let mut ehdr = [0u8; 64];
+    file.read_exact(&mut ehdr)
+        .map_err(|e| format!("failed to read ELF header of {}: {e}", so_path.display()))?;
+    if &ehdr[0..4] != ELF_MAGIC || ehdr[4] != ELFCLASS64 || ehdr[5] != ELFDATA2LSB {
+        return Err(format!(
+            "{} is not a little-endian ELF64 binary",
+            so_path.display()
+        ));
+    }
+
+    let e_shoff = read_u64_le(&ehdr, 40)
+        .ok_or_else(|| format!("malformed ELF header in {}", so_path.display()))?;
+    let e_shentsize = u64::from(
+        read_u16_le(&ehdr, 58)
+            .ok_or_else(|| format!("malformed ELF header in {}", so_path.display()))?,
+    );
+    let e_shnum = usize::from(
+        read_u16_le(&ehdr, 60)
+            .ok_or_else(|| format!("malformed ELF header in {}", so_path.display()))?,
+    );
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 {
+        return Err(format!(
+            "{} has no ELF section headers",
+            so_path.display()
+        ));
+    }
+
+    let sh_table_bytes = e_shentsize
+        .checked_mul(e_shnum as u64)
+        .ok_or_else(|| format!("ELF section table size overflow in {}", so_path.display()))?;
+    if e_shoff
+        .checked_add(sh_table_bytes)
+        .map_or(true, |end| end > file_len)
+    {
+        return Err(format!(
+            "ELF section header table exceeds file length in {}",
+            so_path.display()
+        ));
+    }
+    let sh_table_len = usize::try_from(sh_table_bytes)
+        .map_err(|_| format!("ELF section table too large in {}", so_path.display()))?;
+    let mut sh_table = vec![0u8; sh_table_len];
+    file.seek(SeekFrom::Start(e_shoff))
+        .and_then(|_| file.read_exact(&mut sh_table))
+        .map_err(|e| format!("failed to read ELF section headers of {}: {e}", so_path.display()))?;
+
+    let shentsize = usize::try_from(e_shentsize)
+        .map_err(|_| format!("ELF section entry size too large in {}", so_path.display()))?;
+    let mut sections = Vec::with_capacity(e_shnum);
+    for idx in 0..e_shnum {
+        let start = idx * shentsize;
+        let raw = sh_table
+            .get(start..start + shentsize)
+            .ok_or_else(|| format!("truncated ELF section header in {}", so_path.display()))?;
+        sections.push(
+            parse_elf64_shdr(raw)
+                .ok_or_else(|| format!("malformed ELF section header in {}", so_path.display()))?,
+        );
+    }
+
+    let mut found = vec![false; targets.len()];
+    let mut saw_dynsym = false;
+
+    for sec in &sections {
+        if sec.sh_type != SHT_DYNSYM {
+            continue;
+        }
+        saw_dynsym = true;
+        if sec.sh_entsize < 24 || sec.sh_size < sec.sh_entsize {
+            return Err(format!("malformed .dynsym section in {}", so_path.display()));
+        }
+        if sec
+            .sh_offset
+            .checked_add(sec.sh_size)
+            .map_or(true, |end| end > file_len)
+        {
+            return Err(format!(".dynsym exceeds file length in {}", so_path.display()));
+        }
+        let str_sec = sections
+            .get(sec.sh_link as usize)
+            .ok_or_else(|| format!("invalid .dynsym sh_link in {}", so_path.display()))?;
+        if str_sec.sh_type != SHT_STRTAB || str_sec.sh_size == 0 {
+            return Err(format!(
+                ".dynsym does not link to a valid .dynstr in {}",
+                so_path.display()
+            ));
+        }
+        if str_sec
+            .sh_offset
+            .checked_add(str_sec.sh_size)
+            .map_or(true, |end| end > file_len)
+        {
+            return Err(format!(".dynstr exceeds file length in {}", so_path.display()));
+        }
+
+        let sym_len = usize::try_from(sec.sh_size)
+            .map_err(|_| format!(".dynsym too large in {}", so_path.display()))?;
+        let str_len = usize::try_from(str_sec.sh_size)
+            .map_err(|_| format!(".dynstr too large in {}", so_path.display()))?;
+        let sym_step = usize::try_from(sec.sh_entsize)
+            .map_err(|_| format!(".dynsym entsize too large in {}", so_path.display()))?;
+
+        let mut symtab = vec![0u8; sym_len];
+        file.seek(SeekFrom::Start(sec.sh_offset))
+            .and_then(|_| file.read_exact(&mut symtab))
+            .map_err(|e| format!("failed to read .dynsym of {}: {e}", so_path.display()))?;
+
+        let mut strtab = vec![0u8; str_len];
+        file.seek(SeekFrom::Start(str_sec.sh_offset))
+            .and_then(|_| file.read_exact(&mut strtab))
+            .map_err(|e| format!("failed to read .dynstr of {}: {e}", so_path.display()))?;
+
+        let mut pos = 0usize;
+        while let Some(end) = pos.checked_add(sym_step) {
+            if end > symtab.len() {
+                break;
+            }
+            let entry = &symtab[pos..end];
+            pos = end;
+
+            let st_name = read_u32_le(entry, 0).unwrap_or(0) as usize;
+            let st_info = entry[4];
+            let st_shndx = read_u16_le(entry, 6).unwrap_or(0);
+            let binding = st_info >> 4;
+            if st_shndx == 0 || (binding != STB_GLOBAL && binding != STB_WEAK) {
+                continue;
+            }
+            let Some(tail) = strtab.get(st_name..) else {
+                continue;
+            };
+            let Some(nul_pos) = tail.iter().position(|&b| b == 0) else {
+                continue;
+            };
+            let sym_name = &tail[..nul_pos];
+            for (i, target) in targets.iter().enumerate() {
+                if !found[i] && sym_name == target.as_bytes() {
+                    found[i] = true;
+                }
+            }
+        }
+    }
+
+    if !saw_dynsym {
+        return Err(format!("{} has no .dynsym section", so_path.display()));
+    }
+    Ok(found)
+}
+
+/// Minimum `ray-cpp` patch revision carrying the explicit `RAY_CPP_PATCH_REV` /
+/// `ray_cpp_patch_rev()` ABI handshake metadata.
+pub const MIN_SUPPORTED_PATCH_REV: u32 = 4;
+
+fn is_valid_c_macro_trailing(trailing: &str) -> bool {
+    let mut rest = trailing.trim_start();
+    while !rest.is_empty() {
+        if rest.starts_with("//") {
+            return true;
+        }
+        if let Some(after_open) = rest.strip_prefix("/*") {
+            let Some(close_idx) = after_open.find("*/") else {
+                return false;
+            };
+            rest = after_open[close_idx + 2..].trim_start();
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn parse_patch_rev_macro(contents: &str, header_path: &Path) -> Result<u32, String> {
+    let mut found: Option<u32> = None;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("#define") else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix("RAY_CPP_PATCH_REV") else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            continue;
+        }
+        let value_and_tail = rest.trim_start();
+        let digit_end = value_and_tail
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(value_and_tail.len());
+        let raw_val = &value_and_tail[..digit_end];
+        let trailing = &value_and_tail[digit_end..];
+        if !is_valid_c_macro_trailing(trailing) {
+            return Err(format!(
+                "invalid RAY_CPP_PATCH_REV definition in {}: unexpected trailing tokens in '{value_and_tail}'",
+                header_path.display()
+            ));
+        }
+        let parsed = raw_val.parse::<u32>().map_err(|_| {
+            format!(
+                "invalid RAY_CPP_PATCH_REV definition in {}: expected positive integer >= {}, got '{raw_val}'",
+                header_path.display(),
+                MIN_SUPPORTED_PATCH_REV
+            )
+        })?;
+        if parsed < MIN_SUPPORTED_PATCH_REV {
+            return Err(format!(
+                "unsupported RAY_CPP_PATCH_REV={parsed} in {}: rayrust requires ray-cpp PATCH_REV >= {MIN_SUPPORTED_PATCH_REV}",
+                header_path.display()
+            ));
+        }
+        if let Some(prev) = found {
+            if prev != parsed {
+                return Err(format!(
+                    "conflicting RAY_CPP_PATCH_REV definitions ({prev} vs {parsed}) in {}",
+                    header_path.display()
+                ));
+            }
+        }
+        found = Some(parsed);
+    }
+
+    found.ok_or_else(|| {
+        format!(
+            "missing '#define RAY_CPP_PATCH_REV <N>' in {}",
+            header_path.display()
+        )
+    })
+}
+
+fn detect_unversioned_patched_headers(cpp_dir: &Path) -> Result<Option<&'static str>, String> {
+    let api_dir = cpp_dir.join("include").join("ray").join("api");
+    if api_dir.join("runtime_context.h").is_file() {
+        return Ok(Some("include/ray/api/runtime_context.h"));
+    }
+    let task_options_h = api_dir.join("task_options.h");
+    if task_options_h.is_file() {
+        let contents = fs::read_to_string(&task_options_h).map_err(|e| {
+            format!("failed to read {}: {e}", task_options_h.display())
+        })?;
+        if contents.contains("NodeAffinitySchedulingStrategy") {
+            return Ok(Some(
+                "NodeAffinitySchedulingStrategy in include/ray/api/task_options.h",
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Probe the `ray-cpp` patch revision declared in `cpp_dir/include/ray/api/patch_info.h`.
+///
+/// Returns:
+/// - `Ok(Some(rev))` for a Patched SDK with `RAY_CPP_PATCH_REV >= MIN_SUPPORTED_PATCH_REV`.
+/// - `Ok(None)` for an Official SDK without `patch_info.h` and without legacy unversioned patch headers.
+/// - `Err(_)` for a malformed/outdated `patch_info.h` or a legacy patched SDK (`PATCH_REV < 4`)
+///   missing `patch_info.h`.
+pub fn probe_sdk_patch_rev(cpp_dir: &Path) -> Result<Option<u32>, String> {
+    let patch_info_h = cpp_dir
+        .join("include")
+        .join("ray")
+        .join("api")
+        .join("patch_info.h");
+    if patch_info_h.is_file() {
+        let contents = fs::read_to_string(&patch_info_h).map_err(|e| {
+            format!(
+                "failed to read {}: {e}",
+                patch_info_h.display()
+            )
+        })?;
+        return parse_patch_rev_macro(&contents, &patch_info_h).map(Some);
+    }
+    if let Some(marker) = detect_unversioned_patched_headers(cpp_dir)? {
+        return Err(format!(
+            "unsupported legacy patched Ray C++ SDK at {}: found {marker} without \
+             include/ray/api/patch_info.h (RAY_CPP_PATCH_REV); upgrade ray-cpp to PATCH_REV >= \
+             {MIN_SUPPORTED_PATCH_REV}",
+            cpp_dir.display()
+        ));
+    }
+    Ok(None)
+}
+
 const PYTHON_PROBE_SCRIPT: &str = "\
 import os, ray
 # 只信任 `import ray` 实际解析到的那份安装：sys.path 里可能同时存在 venv 的 ray（无
@@ -2317,5 +2630,176 @@ mod tests {
             "probe_python_with_timeout took too long: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn probe_sdk_patch_rev_handles_official_patched_legacy_and_malformed() {
+        let base = test_case_dir("probe_sdk_patch_rev");
+
+        // 1. Official SDK：无 patch_info.h 且无旧版补丁头文件标记 -> Ok(None)。
+        let official = base.join("official");
+        populate_fake_sdk(&official);
+        assert_eq!(probe_sdk_patch_rev(&official).unwrap(), None);
+
+        // 2. 合法 Patched SDK（支持无注释与合法 C/C++ 注释后缀）-> Ok(Some(4))。
+        let patched = base.join("patched");
+        populate_fake_sdk(&patched);
+        let api_dir = patched.join("include").join("ray").join("api");
+        fs::create_dir_all(&api_dir).unwrap();
+        fs::write(
+            api_dir.join("patch_info.h"),
+            "#pragma once\n#ifndef RAY_CPP_PATCH_REV\n#define RAY_CPP_PATCH_REV 4 /* ok */ // rev\n#endif\n",
+        )
+        .unwrap();
+        assert_eq!(probe_sdk_patch_rev(&patched).unwrap(), Some(4));
+
+        // 3. 修订号低于 MIN_SUPPORTED_PATCH_REV（含占位值 0）-> Err。
+        fs::write(
+            api_dir.join("patch_info.h"),
+            "#pragma once\n#define RAY_CPP_PATCH_REV 0\n",
+        )
+        .unwrap();
+        let err_zero = probe_sdk_patch_rev(&patched).unwrap_err();
+        assert!(
+            err_zero.contains("RAY_CPP_PATCH_REV=0") && err_zero.contains("PATCH_REV >= 4"),
+            "unexpected error for rev 0: {err_zero}"
+        );
+
+        // 4. 非法宏值或包含非法尾随 token -> Err。
+        fs::write(
+            api_dir.join("patch_info.h"),
+            "#pragma once\n#define RAY_CPP_PATCH_REV abc\n",
+        )
+        .unwrap();
+        let err_bad = probe_sdk_patch_rev(&patched).unwrap_err();
+        assert!(
+            err_bad.contains("invalid RAY_CPP_PATCH_REV"),
+            "unexpected error for malformed rev: {err_bad}"
+        );
+
+        fs::write(
+            api_dir.join("patch_info.h"),
+            "#pragma once\n#define RAY_CPP_PATCH_REV 4 + 1\n",
+        )
+        .unwrap();
+        let err_trailing = probe_sdk_patch_rev(&patched).unwrap_err();
+        assert!(
+            err_trailing.contains("unexpected trailing tokens"),
+            "unexpected error for trailing tokens: {err_trailing}"
+        );
+
+        // 5. 旧版无标识补丁 SDK（存在 runtime_context.h 但无 patch_info.h）-> Err。
+        let legacy_p1 = base.join("legacy_p1");
+        populate_fake_sdk(&legacy_p1);
+        let legacy_p1_api = legacy_p1.join("include").join("ray").join("api");
+        fs::create_dir_all(&legacy_p1_api).unwrap();
+        fs::write(legacy_p1_api.join("runtime_context.h"), "// legacy p1\n").unwrap();
+        let err_p1 = probe_sdk_patch_rev(&legacy_p1).unwrap_err();
+        assert!(
+            err_p1.contains("legacy patched") && err_p1.contains("PATCH_REV >= 4"),
+            "unexpected error for legacy p1: {err_p1}"
+        );
+
+        // 6. 旧版无标识补丁 SDK（task_options.h 含 NodeAffinitySchedulingStrategy）-> Err。
+        let legacy_p2 = base.join("legacy_p2");
+        populate_fake_sdk(&legacy_p2);
+        let legacy_p2_api = legacy_p2.join("include").join("ray").join("api");
+        fs::create_dir_all(&legacy_p2_api).unwrap();
+        fs::write(
+            legacy_p2_api.join("task_options.h"),
+            "struct NodeAffinitySchedulingStrategy {};\n",
+        )
+        .unwrap();
+        let err_p2 = probe_sdk_patch_rev(&legacy_p2).unwrap_err();
+        assert!(
+            err_p2.contains("NodeAffinitySchedulingStrategy") && err_p2.contains("PATCH_REV >= 4"),
+            "unexpected error for legacy p2: {err_p2}"
+        );
+
+        // 7. task_options.h 存在但内容非法（非 UTF-8）必须报错而不是静默忽略。
+        let bad_utf8 = base.join("bad_utf8");
+        populate_fake_sdk(&bad_utf8);
+        let bad_utf8_api = bad_utf8.join("include").join("ray").join("api");
+        fs::create_dir_all(&bad_utf8_api).unwrap();
+        fs::write(bad_utf8_api.join("task_options.h"), [0xff, 0xfe, 0xfd]).unwrap();
+        let err_utf8 = probe_sdk_patch_rev(&bad_utf8).unwrap_err();
+        assert!(
+            err_utf8.contains("failed to read"),
+            "expected fast-fail read error for non-UTF-8 task_options.h, got: {err_utf8}"
+        );
+    }
+
+    #[test]
+    fn probe_elf64_exported_symbols_checks_dynsym_only() {
+        let base = test_case_dir("probe_elf64_exported_symbols");
+        let so_path = base.join("libfake.so");
+
+        // 构造最小 ELF64 共享库：
+        // sec 0: SHT_NULL
+        // sec 1: SHT_PROGBITS (.rodata，仅包含同名 NUL 结尾字符串，不应被识别为导出符号)
+        // sec 2: SHT_STRTAB (.dynstr)
+        // sec 3: SHT_DYNSYM (.dynsym：含导出 GLOBAL、未定义 SHN_UNDEF、局部 LOCAL 三个条目)
+        let rodata = b"only_in_rodata\0";
+        let mut dynstr = Vec::new();
+        dynstr.push(0);
+        let off_exported = dynstr.len() as u32;
+        dynstr.extend_from_slice(b"ray_cpp_patch_rev\0");
+        let off_undef = dynstr.len() as u32;
+        dynstr.extend_from_slice(b"undef_sym\0");
+        let off_local = dynstr.len() as u32;
+        dynstr.extend_from_slice(b"local_sym\0");
+
+        let mut dynsym = Vec::new();
+        let push_sym = |buf: &mut Vec<u8>, name: u32, info: u8, shndx: u16| {
+            buf.extend_from_slice(&name.to_le_bytes()); // st_name (0..4)
+            buf.push(info); // st_info (4)
+            buf.push(0); // st_other (5)
+            buf.extend_from_slice(&shndx.to_le_bytes()); // st_shndx (6..8)
+            buf.extend_from_slice(&0u64.to_le_bytes()); // st_value (8..16)
+            buf.extend_from_slice(&0u64.to_le_bytes()); // st_size (16..24)
+        };
+        push_sym(&mut dynsym, 0, 0, 0); // STN_UNDEF
+        push_sym(&mut dynsym, off_exported, 1 << 4, 1); // STB_GLOBAL, defined in sec 1
+        push_sym(&mut dynsym, off_undef, 1 << 4, 0); // STB_GLOBAL, SHN_UNDEF
+        push_sym(&mut dynsym, off_local, 0, 1); // STB_LOCAL, defined in sec 1
+
+        let rodata_off = 64u64;
+        let dynstr_off = rodata_off + rodata.len() as u64;
+        let dynsym_off = dynstr_off + dynstr.len() as u64;
+        let shoff = dynsym_off + dynsym.len() as u64;
+
+        let mut img = vec![0u8; 64];
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2; // ELFCLASS64
+        img[5] = 1; // ELFDATA2LSB
+        img[40..48].copy_from_slice(&shoff.to_le_bytes());
+        img[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        img[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+
+        img.extend_from_slice(rodata);
+        img.extend_from_slice(&dynstr);
+        img.extend_from_slice(&dynsym);
+
+        let push_shdr = |buf: &mut Vec<u8>, sh_type: u32, offset: u64, size: u64, link: u32, entsize: u64| {
+            let mut sh = [0u8; 64];
+            sh[4..8].copy_from_slice(&sh_type.to_le_bytes());
+            sh[24..32].copy_from_slice(&offset.to_le_bytes());
+            sh[32..40].copy_from_slice(&size.to_le_bytes());
+            sh[40..44].copy_from_slice(&link.to_le_bytes());
+            sh[56..64].copy_from_slice(&entsize.to_le_bytes());
+            buf.extend_from_slice(&sh);
+        };
+        push_shdr(&mut img, 0, 0, 0, 0, 0); // SHT_NULL
+        push_shdr(&mut img, 1, rodata_off, rodata.len() as u64, 0, 0); // SHT_PROGBITS
+        push_shdr(&mut img, 3, dynstr_off, dynstr.len() as u64, 0, 0); // SHT_STRTAB
+        push_shdr(&mut img, 11, dynsym_off, dynsym.len() as u64, 2, 24); // SHT_DYNSYM -> sec 2
+
+        fs::write(&so_path, &img).unwrap();
+        let hits = probe_elf64_exported_symbols(
+            &so_path,
+            &["ray_cpp_patch_rev", "undef_sym", "local_sym", "only_in_rodata"],
+        )
+        .unwrap();
+        assert_eq!(hits, vec![true, false, false, false]);
     }
 }

@@ -98,6 +98,11 @@ pub enum RayError {
         pickle_len: usize,
     },
 
+    /// Operation requires a capability not present in the linked Ray C++ SDK
+    /// (for example calling a Patched SDK API when built against an Official PyPI SDK).
+    #[error("Unsupported operation: {0}")]
+    Unsupported(String),
+
     /// Operation timed out waiting for objects or placement groups to become ready.
     #[error("Timed out: {0}")]
     Timeout(String),

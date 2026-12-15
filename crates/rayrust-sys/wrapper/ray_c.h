@@ -1140,6 +1140,14 @@ ray_bytes_t ray_build_sdk_version(void);
 /// via `ray_free_bytes`.
 ray_bytes_t ray_loaded_sdk_version(void);
 
+/// Query the patch revision of the loaded `libray_api.so` via `dlsym` lookup
+/// of `ray_cpp_patch_rev`. Writes `0` for an unmodified Official SDK or the
+/// positive revision integer for a Patched SDK into `*out_rev` and returns 0.
+/// Returns -1 with `RAY_ERROR_KIND_GENERIC` when `out_rev` is NULL, when the
+/// loaded library is a legacy unversioned patched SDK, or when
+/// `ray_cpp_patch_rev()` returns 0. Unaffected by the closing gate.
+int ray_loaded_sdk_patch_rev(uint32_t *out_rev);
+
 /// Verify that `mangled_name` (non-NULL and non-empty) resolves via `dlsym` in
 /// the loaded `libray_api.so` using the wrapper's private symbol resolver.
 /// Returns 0 on success, -1 on failure with `RAY_ERROR_KIND_GENERIC` recorded in

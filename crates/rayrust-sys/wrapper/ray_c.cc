@@ -3083,6 +3083,24 @@ ray_bytes_t ray_loaded_sdk_version(void) {
     return ray_bytes_t{nullptr, 0};
 }
 
+int ray_loaded_sdk_patch_rev(uint32_t *out_rev) {
+    ray_clear_error();
+    try {
+        if (!out_rev) {
+            set_last_error("out_rev is null");
+            return -1;
+        }
+        std::string err;
+        if (!rayrust_abi::validate_loaded_sdk_patch_rev_state(err)) {
+            set_last_error(err.c_str());
+            return -1;
+        }
+        *out_rev = rayrust_abi::loaded_sdk_patch_rev_state().loaded_rev;
+        return 0;
+    } RAY_CATCH
+    return -1;
+}
+
 int ray_check_private_symbol(const char *mangled_name) {
     ray_clear_error();
     try {

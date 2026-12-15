@@ -12,6 +12,9 @@ variables:
   CARGO_TERM_COLOR: always
   # ray 的 Python 层在启动与退出时会上报使用统计，CI 不需要这份遥测，关掉它。
   RAY_USAGE_STATS_ENABLED: '0'
+  # 自建 ray-cpp 补丁包在 GitLab Generic Package Registry 中的项目与修订号。
+  RAY_CPP_PACKAGE_PROJECT: 'guankai1%2Fray-cpp'
+  RAY_CPP_PATCH_REV: '4'
 
 workflow:
   # 与 GitHub Actions 的 concurrency 一致：只取消被新提交顶替的 MR 流水线。
@@ -76,24 +79,19 @@ build:
         grep -q '(from cache, Ray 2.60.1, sha256 ' <<< "$second"
       fi
 
-cluster:
-  # 集群 E2E 只跑 2.56.1：它需要真实 Ray 集群与 ray[cpp]，耗时比构建矩阵大得多。
-  # build 作业已经在 2.58.2 / 2.60.1 上编译了全部目标，那两个版本是编译验证，
-  # 运行期行为只有 2.56.1 覆盖。
-  stage: cluster
-  timeout: 30 minutes
-  variables:
-    PYTHONPATH: "$CI_PROJECT_DIR/tests/python"
-    RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE: '1'
+.fetch_patched_sdk:
   script:
-    # 这条作业不设 RAY_CPP_DIR：装好的 ray[cpp] 就是 build.rs 的 SDK 来源，
-    # 顺带验证 python3 探测那条路径。
-    - python3 -m pip install "ray[cpp]==2.56.1"
-    - cargo build --release --all-targets
-    - ray start --head --num-cpus=2
-    - export RAY_NODE_IP="$(python3 -c 'import ray._private.services as s; print(s.get_node_ip_address())')"
-    - export RAY_ADDRESS="$RAY_NODE_IP:6379"
-    - export RAY_WORKER_SO="$CI_PROJECT_DIR/target/release/librayrust_worker.so"
+    - |
+      mkdir -p "${PATCHED_SDK_STAGE_DIR}"
+      ARCHIVE="ray-cpp-${RAY_VERSION}-patched-linux-x86_64.tar.gz"
+      PKG_BASE="${CI_API_V4_URL}/projects/${RAY_CPP_PACKAGE_PROJECT}/packages/generic/ray-cpp/${RAY_VERSION}-patch.${RAY_CPP_PATCH_REV}"
+      curl -4 -fsSL --retry 3 -H "JOB-TOKEN: ${CI_JOB_TOKEN}" -o "${PATCHED_SDK_STAGE_DIR}/${ARCHIVE}" "${PKG_BASE}/${ARCHIVE}"
+      curl -4 -fsSL --retry 3 -H "JOB-TOKEN: ${CI_JOB_TOKEN}" -o "${PATCHED_SDK_STAGE_DIR}/${ARCHIVE}.sha256" "${PKG_BASE}/${ARCHIVE}.sha256"
+      (cd "${PATCHED_SDK_STAGE_DIR}" && sha256sum -c "${ARCHIVE}.sha256")
+      tar -xzf "${PATCHED_SDK_STAGE_DIR}/${ARCHIVE}" -C "${PATCHED_SDK_STAGE_DIR}"
+
+.cluster_examples:
+  script:
     - cargo run --release --example full_test
     - cargo run --release --example actor_e2e
     - cargo run --release --example async_demo
@@ -112,5 +110,108 @@ cluster:
     - cargo run --release --example object_ref_args_test -- local
     - cargo run --release --example shutdown_gate_test -- cluster
     - cargo run --release --example shutdown_gate_test -- local
+
+build_patched:
+  stage: build
+  timeout: 30 minutes
+  variables:
+    PATCHED_SDK_STAGE_DIR: "$CI_PROJECT_DIR/.ci/patched"
+  parallel:
+    matrix:
+      - RAY_VERSION: ["2.56.1", "2.61.0"]
+  script:
+    - !reference [.fetch_patched_sdk, script]
+    - export RAY_CPP_DIR="${PATCHED_SDK_STAGE_DIR}/ray/cpp"
+    - cargo build --release --all-targets
+    - cargo test
+    - cargo test --release
+    - cargo test --doc
+    - RUSTDOCFLAGS="-D missing_docs -D rustdoc::broken_intra_doc_links" cargo doc --no-deps --workspace
+    # 验证本机加载补丁 SDK 时构建期与运行期补丁修订号一致（先捕获退出码并打印完整输出再断言）。
+    - |
+      set +e
+      ok_out="$(cargo run --release --example version_mismatch_probe -- local 2>&1)"
+      ok_rc="$?"
+      set -e
+      printf '%s\n' "$ok_out"
+      test "$ok_rc" -eq 0
+      grep -q "BUILD_RAY_CPP_PATCH_REV=Some(${RAY_CPP_PATCH_REV})" <<< "$ok_out"
+      grep -q "LOADED_RAY_CPP_PATCH_REV=Some(${RAY_CPP_PATCH_REV})" <<< "$ok_out"
+      grep -q "LOCAL_CONNECT_OK" <<< "$ok_out"
+    # 在 2.56.1 上验证跨轨道运行期错配拒绝：补丁版二进制加载官方 PyPI libray_api.so 时必须拒绝启动。
+    - |
+      if [ "$RAY_VERSION" = "2.56.1" ]; then
+        mkdir -p "$CI_PROJECT_DIR/.ci/official"
+        python3 -m pip download --no-deps --no-cache-dir --only-binary=":all:" -d "$CI_PROJECT_DIR/.ci/official" "ray-cpp==2.56.1"
+        python3 -m zipfile -e "$CI_PROJECT_DIR"/.ci/official/ray_cpp-*.whl "$CI_PROJECT_DIR/.ci/official/ray-sdk"
+        set +e
+        probe_out="$(LD_LIBRARY_PATH="$CI_PROJECT_DIR/.ci/official/ray-sdk/ray/cpp/lib" "$CI_PROJECT_DIR/target/release/examples/version_mismatch_probe" local 2>&1)"
+        probe_rc="$?"
+        set -e
+        printf '%s\n' "$probe_out"
+        test "$probe_rc" -ne 0
+        ! grep -q 'LOCAL_CONNECT_OK' <<< "$probe_out"
+        if [ "$probe_rc" -eq 2 ]; then
+          grep -q 'Ray SDK patch revision mismatch' <<< "$probe_out"
+          grep -q 'RAY_IS_INITIALIZED=false' <<< "$probe_out"
+        else
+          grep -q 'symbol lookup error' <<< "$probe_out"
+        fi
+      fi
+
+cluster:
+  # 集群 E2E 只跑 2.56.1：它需要真实 Ray 集群与 ray[cpp]，耗时比构建矩阵大得多。
+  # build 作业已经在 2.58.2 / 2.60.1 上编译了全部目标，那两个版本是编译验证，
+  # 运行期行为只有 2.56.1 覆盖。
+  stage: cluster
+  timeout: 30 minutes
+  variables:
+    PYTHONPATH: "$CI_PROJECT_DIR/tests/python"
+    RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE: '1'
+  script:
+    # 这条作业不设 RAY_CPP_DIR：装好的 ray[cpp] 就是 build.rs 的 SDK 来源，
+    # 顺带验证 python3 探测那条路径。
+    - python3 -m pip install "ray[cpp]==2.56.1"
+    - cargo build --release --all-targets
+    - ray start --head --num-cpus=2
+    - export RAY_NODE_IP="$(python3 -c 'import ray._private.services as s; print(s.get_node_ip_address())')"
+    - export RAY_ADDRESS="$RAY_NODE_IP:6379"
+    - export RAY_WORKER_SO="$CI_PROJECT_DIR/target/release/librayrust_worker.so"
+    - !reference [.cluster_examples, script]
+  after_script:
+    - ray stop --force
+
+cluster_patched:
+  # 使用补丁版 ray/cpp 替换环境中的官方 ray/cpp，确保 default_worker 与 rayrust 驱动运行同一份补丁 SDK。
+  stage: cluster
+  timeout: 30 minutes
+  variables:
+    RAY_VERSION: '2.56.1'
+    PATCHED_SDK_STAGE_DIR: "$CI_PROJECT_DIR/.ci/patched-cluster"
+    PYTHONPATH: "$CI_PROJECT_DIR/tests/python"
+    RAY_OBJECT_STORE_ALLOW_SLOW_STORAGE: '1'
+  script:
+    - python3 -m pip install "ray[cpp]==${RAY_VERSION}"
+    - !reference [.fetch_patched_sdk, script]
+    - RAY_SITE_PKG="$(python3 -c 'import os, ray; print(os.path.dirname(ray.__file__))')"
+    - rm -rf "${RAY_SITE_PKG}/cpp"
+    - cp -a "${PATCHED_SDK_STAGE_DIR}/ray/cpp" "${RAY_SITE_PKG}/cpp"
+    # 不设 RAY_CPP_DIR：直接通过 python3 探测替换后的补丁 SDK。
+    - cargo build --release --all-targets
+    - ray start --head --num-cpus=2
+    - export RAY_NODE_IP="$(python3 -c 'import ray._private.services as s; print(s.get_node_ip_address())')"
+    - export RAY_ADDRESS="$RAY_NODE_IP:6379"
+    - export RAY_WORKER_SO="$CI_PROJECT_DIR/target/release/librayrust_worker.so"
+    - |
+      set +e
+      probe_out="$(cargo run --release --example version_mismatch_probe -- connect "$RAY_ADDRESS" "$RAY_NODE_IP" 2>&1)"
+      probe_rc="$?"
+      set -e
+      printf '%s\n' "$probe_out"
+      test "$probe_rc" -eq 0
+      grep -q "BUILD_RAY_CPP_PATCH_REV=Some(${RAY_CPP_PATCH_REV})" <<< "$probe_out"
+      grep -q "LOADED_RAY_CPP_PATCH_REV=Some(${RAY_CPP_PATCH_REV})" <<< "$probe_out"
+      grep -q "CLUSTER_CONNECT_OK" <<< "$probe_out"
+    - !reference [.cluster_examples, script]
   after_script:
     - ray stop --force
