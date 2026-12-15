@@ -27,7 +27,23 @@
 #error "RAYRUST_BUILD_RAY_VERSION must be defined by build.rs"
 #endif
 
+#if !defined(RAYRUST_BUILD_RAY_CPP_PATCH_REV)
+#error "RAYRUST_BUILD_RAY_CPP_PATCH_REV must be defined by build.rs"
+#endif
+
 #include <ray/api.h>
+
+#if RAYRUST_BUILD_RAY_CPP_PATCH_REV > 0
+#if !defined(RAY_CPP_PATCH_REV)
+#error "RAYRUST_BUILD_RAY_CPP_PATCH_REV > 0 but <ray/api.h> did not define RAY_CPP_PATCH_REV"
+#endif
+static_assert(RAY_CPP_PATCH_REV == RAYRUST_BUILD_RAY_CPP_PATCH_REV,
+              "RAY_CPP_PATCH_REV header macro does not match RAYRUST_BUILD_RAY_CPP_PATCH_REV");
+#else
+#if defined(RAY_CPP_PATCH_REV)
+#error "RAYRUST_BUILD_RAY_CPP_PATCH_REV == 0 but <ray/api.h> defines RAY_CPP_PATCH_REV"
+#endif
+#endif
 #include <ray/api/function_manager.h>
 #include <ray/api/ray_exception.h>
 #include <ray/api/ray_runtime.h>
@@ -1220,6 +1236,91 @@ inline bool is_below_minimum_ray_version(const std::string &ver) {
     return patch < kMinRayVersion[2];
 }
 
+struct LoadedSdkPatchRevState {
+    uint32_t loaded_rev = 0;
+    bool has_symbol = false;
+    bool legacy_unversioned_patch = false;
+};
+
+#ifndef RAYRUST_MIN_SUPPORTED_PATCH_REV
+#define RAYRUST_MIN_SUPPORTED_PATCH_REV 4
+#endif
+
+constexpr uint32_t kMinSupportedPatchRev =
+    static_cast<uint32_t>(RAYRUST_MIN_SUPPORTED_PATCH_REV);
+
+// 仅在目标 libray_api.so 句柄内查找补丁探测符号，避免被进程内其他 RTLD_GLOBAL 库污染。
+inline void *lookup_sdk_symbol(const char *symbol_name) {
+    const auto &lib = sdk_library();
+    return dlsym(lib.handle, symbol_name);
+}
+
+inline const LoadedSdkPatchRevState &loaded_sdk_patch_rev_state() {
+    static std::once_flag once;
+    static LoadedSdkPatchRevState state;
+    std::call_once(once, []() {
+        using PatchRevFn = uint32_t (*)();
+        if (void *sym = lookup_sdk_symbol("ray_cpp_patch_rev")) {
+            state.has_symbol = true;
+            auto fn = reinterpret_cast<PatchRevFn>(sym);
+            state.loaded_rev = fn();
+        } else if (lookup_sdk_symbol("_ZN3ray17GetRuntimeContextEv") != nullptr) {
+            state.legacy_unversioned_patch = true;
+        }
+    });
+    return state;
+}
+
+inline std::string format_patch_rev_label(uint32_t rev) {
+    if (rev == 0) {
+        return "official (patch_rev=0)";
+    }
+    return "patched (patch_rev=" + std::to_string(rev) + ")";
+}
+
+/// 校验已加载 libray_api.so 的补丁元数据本身是否合法（拒绝无标识旧补丁包与低于下限的修订号）。
+inline bool validate_loaded_sdk_patch_rev_state(std::string &err_out) {
+    const auto &lib = sdk_library();
+    const auto &patch_state = loaded_sdk_patch_rev_state();
+    if (patch_state.legacy_unversioned_patch) {
+        err_out = "Ray SDK patch ABI mismatch: loaded libray_api.so (" + lib.path +
+                  ") is a legacy unversioned patched SDK (found ray::GetRuntimeContext "
+                  "without ray_cpp_patch_rev); upgrade ray-cpp to PATCH_REV >= " +
+                  std::to_string(kMinSupportedPatchRev);
+        return false;
+    }
+    if (patch_state.has_symbol && patch_state.loaded_rev < kMinSupportedPatchRev) {
+        err_out = "Ray SDK patch ABI error: loaded libray_api.so (" + lib.path +
+                  ") exports unsupported ray_cpp_patch_rev()=" +
+                  std::to_string(patch_state.loaded_rev) + "; rayrust requires PATCH_REV >= " +
+                  std::to_string(kMinSupportedPatchRev);
+        return false;
+    }
+    return true;
+}
+
+/// 核验已加载的 libray_api.so 补丁修订号是否与构建期一致。
+///
+/// `ray_cpp_patch_rev` 属于动态导出符号表，不会被 strip 剔除，因此本项校验始终
+/// 严格执行，防止官方 SDK 与补丁 SDK 或不同补丁修订号混用造成选项结构体布局错位。
+inline bool verify_loaded_sdk_patch_rev(std::string &err_out) {
+    const auto &lib = sdk_library();
+    const auto &patch_state = loaded_sdk_patch_rev_state();
+    constexpr uint32_t kBuildPatchRev = static_cast<uint32_t>(RAYRUST_BUILD_RAY_CPP_PATCH_REV);
+
+    if (!validate_loaded_sdk_patch_rev_state(err_out)) {
+        err_out += " (built against " + format_patch_rev_label(kBuildPatchRev) + ")";
+        return false;
+    }
+    if (patch_state.loaded_rev != kBuildPatchRev) {
+        err_out = "Ray SDK patch revision mismatch: loaded libray_api.so (" + lib.path +
+                  ") is " + format_patch_rev_label(patch_state.loaded_rev) +
+                  ", built against " + format_patch_rev_label(kBuildPatchRev);
+        return false;
+    }
+    return true;
+}
+
 /// 核验已加载的 libray_api.so 版本。
 ///
 /// 策略是**精确钉住**（`== RAYRUST_BUILD_RAY_VERSION`）：RayObject/ObjectID 的
@@ -1234,8 +1335,10 @@ inline bool is_below_minimum_ray_version(const std::string &ver) {
 /// 这个取舍的一部分，与集群侧版本（只查下限，见 `ray_c.cc` 的
 /// `verify_cluster_version_from_gsa`）语义不同：集群只影响运行时行为，
 /// 进程内布局出错会直接内存越界。
-
 inline bool verify_loaded_sdk_version(std::string &err_out) {
+    if (!verify_loaded_sdk_patch_rev(err_out)) {
+        return false;
+    }
     const auto &state = loaded_sdk_version_state();
     if (state.loaded_version.empty()) {
         err_out = "loaded libray_api.so version could not be determined; the version "

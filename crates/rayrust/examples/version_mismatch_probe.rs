@@ -19,10 +19,17 @@ fn main() {
 
     let build_ver = Ray::sdk_version();
     let loaded_ver = Ray::loaded_sdk_version();
+    let build_patch_rev = Ray::sdk_patch_rev();
+    let loaded_patch_rev = Ray::loaded_sdk_patch_rev();
     println!("BUILD_RAY_VERSION={build_ver}");
     match &loaded_ver {
         Ok(v) => println!("LOADED_RAY_VERSION={v}"),
         Err(e) => println!("LOADED_RAY_VERSION_ERR={e}"),
+    }
+    println!("BUILD_RAY_CPP_PATCH_REV={build_patch_rev:?}");
+    match &loaded_patch_rev {
+        Ok(v) => println!("LOADED_RAY_CPP_PATCH_REV={v:?}"),
+        Err(e) => println!("LOADED_RAY_CPP_PATCH_REV_ERR={e}"),
     }
 
     match mode {

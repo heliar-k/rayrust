@@ -93,6 +93,31 @@ pub const BUILD_RAY_VERSION: &str = env!("RAYRUST_BUILD_RAY_VERSION");
 /// Build-time `_GLIBCXX_USE_CXX11_ABI` setting (`"0"` or `"1"`) probed from `libray_api.so`.
 pub const BUILD_GLIBCXX_CXX11_ABI: &str = env!("RAYRUST_GLIBCXX_CXX11_ABI");
 
+const fn parse_u32_decimal(s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    assert!(!bytes.is_empty(), "RAYRUST_BUILD_RAY_CPP_PATCH_REV is empty");
+    let mut acc: u64 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        assert!(
+            b >= b'0' && b <= b'9',
+            "RAYRUST_BUILD_RAY_CPP_PATCH_REV must be an ASCII decimal integer"
+        );
+        acc = acc * 10 + (b - b'0') as u64;
+        assert!(acc <= u32::MAX as u64, "RAYRUST_BUILD_RAY_CPP_PATCH_REV overflow");
+        i += 1;
+    }
+    acc as u32
+}
+
+/// Build-time `ray-cpp` patch revision embedded by `rayrust-sys/build.rs`.
+///
+/// `0` indicates an unmodified Official SDK from PyPI; a positive integer (`>= 4`)
+/// indicates a Patched SDK carrying `RAY_CPP_PATCH_REV` and `ray_cpp_patch_rev()`.
+pub const BUILD_RAY_CPP_PATCH_REV: u32 =
+    parse_u32_decimal(env!("RAYRUST_BUILD_RAY_CPP_PATCH_REV"));
+
 // ─── extern "C" function declarations ─────────────────────────
 
 extern "C" {
@@ -317,6 +342,12 @@ extern "C" {
     pub fn ray_build_sdk_version() -> RayBytes;
     /// Return the Ray version string resolved from the loaded `libray_api.so`.
     pub fn ray_loaded_sdk_version() -> RayBytes;
+    /// Query the patch revision of the loaded `libray_api.so`.
+    ///
+    /// Returns `0` on success and writes the revision into `*out_rev` (`0` = Official SDK,
+    /// `>= 4` = Patched SDK). Returns `-1` and sets the thread-local error when `out_rev`
+    /// is null or the loaded library is a legacy/malformed patched SDK.
+    pub fn ray_loaded_sdk_patch_rev(out_rev: *mut u32) -> c_int;
     /// Probe whether a mangled private symbol is resolvable via `dlsym` (`1` found, `0` absent).
     pub fn ray_check_private_symbol(mangled_name: *const c_char) -> c_int;
     /// Return the current Ray job namespace as UTF-8 bytes.

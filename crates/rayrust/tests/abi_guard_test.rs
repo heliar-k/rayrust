@@ -6,7 +6,7 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 
 use rayrust::sys::{self, CBytesGuard, ErrorKind, RayBytes};
-use rayrust::Ray;
+use rayrust::{Ray, RayError};
 
 fn private_symbols_for_current_abi() -> [&'static str; 25] {
     let (create_gsa, get_internal_kv, status_to_string) = match sys::BUILD_GLIBCXX_CXX11_ABI {
@@ -83,6 +83,30 @@ fn sdk_version_and_cxx11_abi_constants_match_loaded_library() {
 
     let loaded_ver = Ray::loaded_sdk_version().expect("Ray::loaded_sdk_version() failed");
     assert_eq!(loaded_ver, sdk_ver);
+
+    let expected_patch_rev = if sys::BUILD_RAY_CPP_PATCH_REV == 0 {
+        None
+    } else {
+        Some(sys::BUILD_RAY_CPP_PATCH_REV)
+    };
+    assert_eq!(Ray::sdk_patch_rev(), expected_patch_rev);
+    let loaded_patch_rev =
+        Ray::loaded_sdk_patch_rev().expect("Ray::loaded_sdk_patch_rev() failed");
+    assert_eq!(loaded_patch_rev, expected_patch_rev);
+
+    // 空输出指针必须返回失败并记录错误，不修改运行时状态。
+    sys::clear_error();
+    let rc_null = unsafe { sys::ray_loaded_sdk_patch_rev(std::ptr::null_mut()) };
+    assert_eq!(rc_null, -1);
+    assert_eq!(sys::last_error_kind(), ErrorKind::Generic);
+    let err_null = sys::last_error().expect("null out_rev must record error");
+    assert!(
+        err_null.contains("out_rev is null"),
+        "unexpected error for null out_rev: {err_null}"
+    );
+
+    let unsupported = RayError::Unsupported("requires ray-cpp PATCH_REV >= 4".to_string());
+    assert!(unsupported.to_string().contains("PATCH_REV >= 4"));
 }
 
 #[test]

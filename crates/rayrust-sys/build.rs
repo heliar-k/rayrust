@@ -110,6 +110,46 @@ fn main() {
         );
     }
 
+    // 校验头文件与 libray_api.so 动态导出表（.dynsym）的补丁修订号一致性：
+    // 官方 SDK 两者均缺失（记为 0）；补丁 SDK 必须同时在 patch_info.h 定义
+    // RAY_CPP_PATCH_REV >= 4 且在 libray_api.so 动态导出表导出 ray_cpp_patch_rev；
+    // 旧版无标识补丁包（PATCH_REV 1..3）在构建期即拒绝，防止选项结构体布局错位。
+    let header_patch_rev = rayrust_build::probe_sdk_patch_rev(&sdk.cpp_dir)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let dynsym_hits = rayrust_build::probe_elf64_exported_symbols(
+        &lib_so,
+        &["ray_cpp_patch_rev", "_ZN3ray17GetRuntimeContextEv"],
+    )
+    .unwrap_or_else(|e| panic!("failed to inspect dynamic symbol table of {}: {e}", lib_so.display()));
+    let has_patch_rev_sym = dynsym_hits[0];
+    let has_runtime_ctx_sym = dynsym_hits[1];
+    let build_patch_rev: u32 = match (header_patch_rev, has_patch_rev_sym) {
+        (Some(rev), true) => rev,
+        (None, false) => {
+            if has_runtime_ctx_sym {
+                panic!(
+                    "unsupported legacy patched libray_api.so at {}: found ray::GetRuntimeContext \
+                     without ray_cpp_patch_rev symbol; upgrade ray-cpp to PATCH_REV >= {}",
+                    lib_so.display(),
+                    rayrust_build::MIN_SUPPORTED_PATCH_REV
+                );
+            }
+            0
+        }
+        (Some(rev), false) => panic!(
+            "Ray C++ SDK patch metadata mismatch in {}: headers declare RAY_CPP_PATCH_REV={rev} \
+             but {} does not export ray_cpp_patch_rev",
+            sdk.cpp_dir.display(),
+            lib_so.display()
+        ),
+        (None, true) => panic!(
+            "Ray C++ SDK patch metadata mismatch in {}: {} exports ray_cpp_patch_rev \
+             but headers lack include/ray/api/patch_info.h",
+            sdk.cpp_dir.display(),
+            lib_so.display()
+        ),
+    };
+
     let wrapper_dir = PathBuf::from("wrapper");
 
     // ── Compile the C ABI wrapper (.cc) + worker export ────────
@@ -131,11 +171,22 @@ fn main() {
         "RAYRUST_BUILD_RAY_VERSION",
         format!("\"{build_ray_version}\"").as_str(),
     );
+    let build_patch_rev_str = build_patch_rev.to_string();
+    let min_patch_rev_str = rayrust_build::MIN_SUPPORTED_PATCH_REV.to_string();
+    build.define(
+        "RAYRUST_BUILD_RAY_CPP_PATCH_REV",
+        build_patch_rev_str.as_str(),
+    );
+    build.define(
+        "RAYRUST_MIN_SUPPORTED_PATCH_REV",
+        min_patch_rev_str.as_str(),
+    );
 
     build.compile("ray_c");
 
     println!("cargo:rustc-env=RAYRUST_BUILD_RAY_VERSION={build_ray_version}");
     println!("cargo:rustc-env=RAYRUST_GLIBCXX_CXX11_ABI={glibcxx_cxx11_abi}");
+    println!("cargo:rustc-env=RAYRUST_BUILD_RAY_CPP_PATCH_REV={build_patch_rev}");
 
     // ── Link against libray_api.so ─────────────────────────────
     println!("cargo:rustc-link-search=native={}", sdk.lib_dir().display());
@@ -143,6 +194,12 @@ fn main() {
 
     // ── Tell cargo where to find the wrapper header ─────────────
     println!("cargo:rerun-if-changed={}", lib_so.display());
+    let api_include_dir = sdk.include_dir().join("ray").join("api");
+    println!("cargo:rerun-if-changed={}", api_include_dir.display());
+    let patch_info_h = api_include_dir.join("patch_info.h");
+    if patch_info_h.is_file() {
+        println!("cargo:rerun-if-changed={}", patch_info_h.display());
+    }
     println!("cargo:rerun-if-changed=wrapper/ray_c.h");
     println!("cargo:rerun-if-changed=wrapper/ray_private_abi.h");
     println!("cargo:rerun-if-changed=wrapper/ray_c.cc");
