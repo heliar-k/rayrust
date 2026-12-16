@@ -61,7 +61,7 @@ Notes:
 | Submit sync with options | `fn_remote_with_options(&ray, &opts, ...)` / `ray.task_call(..., &opts)` | `fn.options(...).remote(...)` | `ray::Task(fn).SetName(...).SetResource(...).Remote(...)` |
 | Submit async (`'static` future) | `fn_remote_async(&ray, ...).await` / `fn_remote_async_with_options(...)` / `ray.task_call_async(...)` | `fn.remote(...)` | — |
 | Pass `ObjectRef` as argument | Pass `obj` or `&obj` directly to generated callers (`TaskArg`) or `is_ref` slice on `task_call` | Pass `ObjectRef` directly to `fn.remote(ref)` | Pass `ray::ObjectRef<T>` to `.Remote(ref)` |
-| Task options | `TaskOptions` (`name`, `resource`/`resources`, `placement_group`, `runtime_env`) | `fn.options(name=..., num_cpus=..., num_gpus=..., resources=..., scheduling_strategy=..., runtime_env=...)` | `TaskCaller::SetName` / `SetResource` / `SetPlacementGroup` / `SetRuntimeEnv` |
+| Task options | `TaskOptions` (`name`, `resource`/`resources`, `placement_group`, `node_affinity`*, `runtime_env`) | `fn.options(name=..., num_cpus=..., num_gpus=..., resources=..., scheduling_strategy=..., runtime_env=...)` | `TaskCaller::SetName` / `SetResource` / `SetPlacementGroup` / `SetNodeAffinitySchedulingStrategy`* / `SetRuntimeEnv` |
 | Cancel task | `ray.cancel(obj.id(), force_kill, recursive)` | `ray.cancel(ref, force=..., recursive=...)` | Not in public `<ray/api.h>` (`rayrust` resolves `CoreWorker::CancelTask` via `dlsym`) |
 
 Note: async task submission entry points (`fn_remote_async`, `fn_remote_async_with_options`, `Ray::task_call_async`) return `'static` futures that do not borrow `&Ray` and can be spawned onto a `JoinSet`.
@@ -76,7 +76,7 @@ Note: async task submission entry points (`fn_remote_async`, `fn_remote_async_wi
 | Create actor | `{type}_actor_create(&ray, &opts, ...)` / `ray.actor_create(...)` | `Foo.options(...).remote(...)` | `ray::Actor(Foo::FactoryCreate).Set...().Remote(...)` |
 | Call actor method (async, `'static` future) | `{type}_{method}(&ray, &handle, ...).await` / `ray.actor_call_async(...)` | `actor.method.remote(...)` | — |
 | Call actor method (sync) | `{type}_{method}_sync(&ray, &handle, ...)` / `ray.actor_call(...)` | `actor.method.remote(...)` | `handle.Task(&Foo::Method).Remote(...)` |
-| Actor options | `ActorOptions` (`name`, `ray_namespace`, `resource`/`resources`, `max_restarts`, `max_concurrency`, `runtime_env`, `placement_group`) | `Foo.options(name=..., namespace=..., num_cpus=..., num_gpus=..., resources=..., max_restarts=..., max_concurrency=..., runtime_env=..., scheduling_strategy=...)` | `ActorCreator::SetName` / `SetResource` / `SetMaxRestarts` / `SetMaxConcurrency` / `SetPlacementGroup` / `SetRuntimeEnv` |
+| Actor options | `ActorOptions` (`name`, `ray_namespace`, `resource`/`resources`, `max_restarts`, `max_concurrency`, `runtime_env`, `placement_group`, `node_affinity`*) | `Foo.options(name=..., namespace=..., num_cpus=..., num_gpus=..., resources=..., max_restarts=..., max_concurrency=..., runtime_env=..., scheduling_strategy=...)` | `ActorCreator::SetName` / `SetResource` / `SetMaxRestarts` / `SetMaxConcurrency` / `SetPlacementGroup` / `SetNodeAffinitySchedulingStrategy`* / `SetRuntimeEnv` |
 | Look up named actor | `ray.get_actor(name, namespace)` (returns `Ok(None)` when absent) | `ray.get_actor(name, namespace=...)` (raises `ValueError` when absent) | `ray::GetActor<T>(name, namespace)` |
 | Kill actor | `ray.kill_actor(&handle, no_restart)` | `ray.kill(actor, no_restart=...)` | `handle.Kill(no_restart)` |
 | Intentional self-exit | `rayrust::exit_actor()` | `ray.actor.exit_actor()` | `ray::ExitActor()` |
@@ -100,10 +100,15 @@ Note: async task submission entry points (`fn_remote_async`, `fn_remote_async_wi
 | Was current actor restarted | `was_current_actor_restarted()` | `was_current_actor_reconstructed` | `ray::WasCurrentActorRestarted()` | `false` | `true` after a restart when `max_restarts > 0` | `false` |
 | Namespace | `namespace()` | `namespace` | `ray::GetNamespace()` | job namespace | same as driver | value passed to `RayConfig::namespace` |
 | Is current task canceled | `is_canceled()` | `is_canceled()` | `CoreWorker::IsTaskCanceled(const TaskID &)` (private) | `Err(RayError::Runtime)` | `Ok(true)` after `Ray::cancel` on the task | `Err(RayError::Runtime)` |
+| Node ID (56 hex chars)* | `get_node_id()` | `get_node_id()` | `RuntimeContext::GetCurrentNodeId()` (patched SDK) | `Some(id)` | `Some(id)` | `None` |
+| Node IP address* | `get_node_ip_address()` | `ray.util.get_node_ip_address()` | `RuntimeContext::GetNodeIpAddress()` (patched SDK) | node IP | node IP | local node IP |
+| Accelerator IDs* | `get_accelerator_ids()` | `get_accelerator_ids()` | `RuntimeContext::GetAcceleratorIds()` (patched SDK) | visible accelerator map | task/actor accelerator map | empty map |
 
-Thread and async boundaries: `job_id`, `worker_id`, `actor_id`, `actor_name` and `namespace` are process-level and read the same on every thread. `task_id`, `task_name` and `is_canceled` answer only on the thread Ray dispatched the task to: inside a thread started with `std::thread::spawn` or `tokio::spawn` from a task or actor, `get_task_id()` and `get_task_name()` return `None` and `is_canceled()` returns `Err(RayError::Runtime)`, never the random task ID Ray assigns to an unannounced thread. Inside an `async fn` task or actor method the task identity stays the same across `.await` points.
+\* Rows marked with `*` require a Patched `ray-cpp` SDK (`PATCH_REV >= 4`); on an Official PyPI SDK they return `RayError::Unsupported`.
 
-The queries resolve `WorkerContext`, `CoreWorker` and `TaskSpecification` members from `libray_api.so` through `dlsym`. If a Ray upgrade removes or renames a symbol, the ABI guard test and queries that need the symbol report the missing name.
+Thread and async boundaries: `job_id`, `worker_id`, `actor_id`, `actor_name`, `namespace`, `node_id`, `node_ip_address`, and `accelerator_ids` are process-level (or task-visible environment for accelerators) and do not depend on `WorkerContext::GetCurrentTask()`. `task_id`, `task_name` and `is_canceled` answer only on the thread Ray dispatched the task to: inside a thread started with `std::thread::spawn` or `tokio::spawn` from a task or actor, `get_task_id()` and `get_task_name()` return `None` and `is_canceled()` returns `Err(RayError::Runtime)`, never the random task ID Ray assigns to an unannounced thread. Inside an `async fn` task or actor method the task identity stays the same across `.await` points.
+
+The non-patched queries resolve `WorkerContext`, `CoreWorker` and `TaskSpecification` members from `libray_api.so` through `dlsym`. If a Ray upgrade removes or renames a symbol, the ABI guard test and queries that need the symbol report the missing name. The `*` queries call public `RayRuntime` virtual methods added by the Patched `ray-cpp` SDK directly.
 
 ## Cross-Language Calls (Python)
 
@@ -122,6 +127,7 @@ The queries resolve `WorkerContext`, `CoreWorker` and `TaskSpecification` member
 | Capability | Rust (`rayrust`) | Python (`ray`) | C++ SDK (`ray::`) |
 | --- | --- | --- | --- |
 | Create | `ray.placement_group_create(name, bundles_json, strategy)` | `ray.util.placement_group(bundles, strategy=..., name=...)` | `ray::CreatePlacementGroup(opts)` |
+| Create detached* | `ray.placement_group_create_detached(name, bundles_json, strategy)` | `ray.util.placement_group(bundles, strategy=..., name=..., lifetime="detached")` | `ray::CreatePlacementGroup(opts)` (`opts.is_detached = true`, patched SDK) |
 | Wait until ready | `ray.placement_group_wait_ready(&id, timeout_secs)` (returns `Result<bool, _>`) | `pg.wait(timeout_seconds=...)` (returns `bool`; `ray.get(pg.ready(), timeout=...)` raises on timeout) | `pg.Wait(timeout_seconds)` |
 | Remove | `ray.placement_group_remove(&id)` | `ray.util.remove_placement_group(pg)` | `ray::RemovePlacementGroup(id)` |
 | List all | `ray.placement_groups()` | `ray.util.placement_group_table()` | `ray::GetAllPlacementGroups()` |
@@ -130,6 +136,7 @@ The queries resolve `WorkerContext`, `CoreWorker` and `TaskSpecification` member
 
 - Strategy integer codes match `ray::PlacementStrategy`: `0 = PACK`, `1 = SPREAD`, `2 = STRICT_PACK`, `3 = STRICT_SPREAD`.
 - `PlacementGroupInfo::state` matches `ray::PlacementGroupState`: `0 = PENDING`, `1 = PREPARED`, `2 = CREATED`, `3 = REMOVED`, `4 = RESCHEDULING`, `-1 = UNRECOGNIZED`.
+- `PlacementGroupInfo::is_detached` is `Some(bool)` on a Patched `ray-cpp` SDK (`PATCH_REV >= 4`) and `None` on an Official PyPI SDK. Calling `placement_group_create_detached` on an Official PyPI SDK returns `RayError::Unsupported`.
 
 ## Metrics
 
@@ -154,7 +161,8 @@ Note: upstream `ProcessHelper::RayStart` in the C++ SDK sets `CoreWorkerOptions:
 | `RayError::Ray` | `ErrorKind::Ray` | Base `RayException` (e.g. `ObjectUnknownOwner`, empty function name) | `ray.exceptions.RayError` |
 | `RayError::Unclassified` | `ErrorKind::Unclassified` (zero-length) or Rust decode layer (non-empty) | Two sources: (1) zero-length error object flagged by the C wrapper as `ErrorKind::Unclassified`; (2) non-empty error payload unclassified by the C++ SDK, extracted in Rust by `error_payload::extract` before msgpack decoding | `RaySystemError`, `TaskCancelledError`, `RuntimeEnvSetupError`, etc. |
 | `RayError::Ffi` | `ErrorKind::Generic` | Wrapper-side validation failure or `std::exception` | `ValueError` / `TypeError` |
-| `RayError::Runtime` | `ErrorKind::Runtime` | Runtime shutting down, stale handle epoch, worker init refusal, config conflict | `RuntimeError` |
+| `RayError::Runtime` | `ErrorKind::Runtime` | Runtime shutting down, stale handle epoch, worker init refusal, config conflict, SDK patch revision mismatch | `RuntimeError` |
+| `RayError::Unsupported` | `ErrorKind::Unsupported` | Invoking a Patched SDK capability (`PATCH_REV >= 4`) when built against an Official PyPI SDK | `NotImplementedError` |
 | `RayError::ObjectNotFound` | — | Public variant reserved on `RayError`; no current entry point produces it | — |
 | `RayError::Pickle5Section` | — | Rust XLANG decoder detects trailing pickle5 section | Handled transparently by Python pickle5 |
 | `RayError::Serialization` / `MsgpackEncode` / `MsgpackDecode` | — | Rust serialization / deserialization layer | Serialization errors |
@@ -181,7 +189,7 @@ Note: upstream `ProcessHelper::RayStart` in the C++ SDK sets `CoreWorkerOptions:
 6. **Returned `ObjectRef` IDs from Rust tasks**:
    - C++ `TaskExecutor` passes an empty nested-reference table on task return, so returning raw ID bytes from a Rust task does not transfer owner metadata to the driver. Reading a returned ID still succeeds if the driver's CoreWorker already knows the owner (for example it still holds the original `ObjectRef`), and returns `ObjectUnknownOwner` in cluster mode when the local CoreWorker lacks an owner entry. Put shared objects on the driver or return values directly.
 7. **Local mode limitations**:
-   - `TaskOptions` (`name`, `resources`, `runtime_env`) are ignored by upstream's local submitter; binding a `placement_group_id` returns `RayError::Ffi`.
+   - `TaskOptions` (`name`, `resources`, `runtime_env`) are ignored by upstream's local submitter; binding a `placement_group_id` returns `RayError::Ffi`, and setting `node_affinity` returns `RayError::Ray` on a Patched SDK or `RayError::Unsupported` on an Official PyPI SDK.
    - `ActorOptions::max_concurrency` is enforced in local mode via a per-actor semaphore on top-level calls; nested calls issued inside an active local callback or actor method bypass that semaphore to avoid reentrant stalls.
    - `placement_group_wait_ready`, `placement_groups`, `placement_group_by_id`, `placement_group_by_name`, `ActorHandle::serialize`, `ActorHandle::from_serialized`, `kill_actor`, `cancel`, `put_xlang`, `actor_create_python`, and `actor_call_python` return `RayError::Ffi` in local mode.
    - `task_call_python` / `task_call_python_with_options` reject submission in local mode when the function name collides with a registered Rust function; otherwise valid inputs may still reach the local C++ submitter without running Python (reading the result fails during decoding, e.g. `RayError::Serialization`).
@@ -193,6 +201,6 @@ Note: upstream `ProcessHelper::RayStart` in the C++ SDK sets `CoreWorkerOptions:
 The following Ray Python or C++ SDK features are not currently exposed in `rayrust`:
 - Java cross-language calls (`JavaFunction`, `JavaActorClass`, `JavaActorMethod`)
 - Streaming generators (`yield` tasks / `ObjectRefGenerator`), Ray Data, Ray Train, Ray Tune, and Ray Serve
-- Node affinity and custom scheduling strategies beyond placement groups, task retries (`max_retries` / `retry_exceptions`), and actor `max_task_retries` / `max_pending_calls`
-- Runtime context fields beyond the table above (`get_node_id`, `get_temp_dir`, `get_session_name`, `get_assigned_resources`, `get_accelerator_ids`, `get_node_labels`, `get_runtime_env_string`, `current_actor`, `gcs_address`, `get_task_function_name`); `get_node_id` depends on upstream exporting `CoreWorker::GetCurrentNodeId()` (ray-project/ray#68777)
+- Custom scheduling strategies beyond placement groups and `NodeAffinitySchedulingStrategy`, task retries (`max_retries` / `retry_exceptions`), and actor `max_task_retries` / `max_pending_calls`
+- Runtime context fields beyond the table above (`get_temp_dir`, `get_session_name`, `get_assigned_resources`, `get_node_labels`, `get_runtime_env_string`, `current_actor`, `gcs_address`, `get_task_function_name`)
 - Reading nested `ObjectRef`s returned inside Python objects (`RayObject::GetNestedRefs` is not in the public C++ SDK headers)

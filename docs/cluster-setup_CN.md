@@ -32,6 +32,16 @@ ssh <worker-node> 'test -f $(python3 -c "import ray,os;print(os.path.join(os.pat
 ray start --head --port=6380  # 在安装了 ray[cpp] 的节点上
 ```
 
+## 部署补丁版 `ray-cpp` SDK
+
+`rayrust` 同时支持官方 PyPI SDK（`ray-cpp` / `ray[cpp]`）与自建 `ray-cpp` 补丁 SDK（`PATCH_REV >= 4`）。使用补丁 SDK 可开启 `RuntimeContext::get_node_id`、`RuntimeContext::get_node_ip_address`、`RuntimeContext::get_accelerator_ids`、detached placement group（`Ray::placement_group_create_detached` 与 `PlacementGroupInfo::is_detached`）以及 `NodeAffinitySchedulingStrategy`（`TaskOptions::node_affinity` / `ActorOptions::node_affinity`）。
+
+由于 `PATCH_REV >= 2` 扩展了 C++ 选项结构体布局（`PlacementGroupCreationOptions`、`CallOptions`、`ActorCreationOptions`），即便 Ray 版本号相同，**官方 SDK 与补丁 SDK（或不同 `PATCH_REV`）也不可混用**：
+
+1. **编译期**：解压 `ray-cpp-<version>-patched-linux-x86_64.tar.gz`，设置 `RAY_CPP_DIR=/path/to/ray/cpp` 并重新编译全部驱动二进制与 worker `.so`（`rayrust-sys` 会校验头文件 `include/ray/api/patch_info.h` 与 `libray_api.so` 导出的 `ray_cpp_patch_rev` 符号是否一致）。
+2. **集群运行期**：在所有 driver 与 worker 节点上，用同一归档中的 `ray/cpp/`（`lib/libray_api.so`、`default_worker`、`include/`）整套替换 Python 环境的 `site-packages/ray/cpp/`，其余同版本官方 Python `ray==<version>` 包保持不变。
+3. **运行期 ABI 握手**：`Ray::connect` 会比对构建期与运行期加载的 `libray_api.so` 补丁修订号（可通过 `Ray::sdk_patch_rev()` 与 `Ray::loaded_sdk_patch_rev()` 查询），出现错配时直接返回 `RayError::Runtime`。详见 [ADR-0001](adr/0001-dual-track-ray-cpp-sdk-and-patch-abi-handshake.md)。
+
 ## 远程任务 vs Actor
 
 | 功能 | 需要 worker 节点安装 `ray[cpp]`？ | 原因 |

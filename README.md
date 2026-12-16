@@ -22,11 +22,11 @@ rayrust wraps the Ray C++ SDK (`libray_api.so`) via a C ABI layer, providing idi
 | `get_async` (bounded `Get` on the tokio blocking pool) | ✅ | ✅ |
 | Python task (cross-language, complex types) | ✅ | ✅ |
 | Python actor (cross-language; local mode refuses creation #68 and calls #59) | ❌ | ✅ |
-| Resource scheduling (`TaskOptions` / `ActorOptions` builder) | ✅ | ✅ |
-| `ActorOptions`: name, ray_namespace, max_restarts, max_concurrency, runtime_env, placement_group | ✅ | ✅ |
+| Resource scheduling (`TaskOptions` / `ActorOptions` builder; `node_affinity` via `NodeAffinitySchedulingStrategy` requires Patched SDK `PATCH_REV >= 4` and cluster mode) | ✅ | ✅ |
+| `ActorOptions`: name, ray_namespace, max_restarts, max_concurrency, runtime_env, placement_group, node_affinity (Patched SDK) | ✅ | ✅ |
 | `ActorLifetime::Detached` (detached actors) | ✅ | ✅ |
 | `RayConfig.namespace` (job-level namespace) | ✅ | ✅ |
-| PlacementGroup (`create` / `remove` work in both modes; `wait_ready`, `placement_groups`, `by_id`, `by_name`, and `TaskOptions`/`ActorOptions` binding require cluster mode) | ✅ | ✅ |
+| PlacementGroup (`create` / `remove` work in both modes; `wait_ready`, `placement_groups`, `by_id`, `by_name`, and `TaskOptions`/`ActorOptions` binding require cluster mode; `placement_group_create_detached` and `PlacementGroupInfo.is_detached` require Patched SDK `PATCH_REV >= 4`) | ✅ | ✅ |
 | `get_actor` (named actor, cross-namespace) | ✅ | ✅ |
 | `cancel` (task cancellation; local mode has no cancellation path and returns an error, see #58) | ❌ | ✅ |
 | `kill_actor` (local mode returns an error and the actor ends with the process, see #53) | ❌ | ✅ |
@@ -35,7 +35,7 @@ rayrust wraps the Ray C++ SDK (`libray_api.so`) via a C ABI layer, providing idi
 | `put_xlang` (writes the 9-byte XLANG header and `XLANG` metadata via `CoreWorker::Put` in cluster mode; local mode has no `CoreWorker` or Python executor and returns an error, see #21) | ❌ | ✅ |
 | `ActorHandle::serialize()` / `ActorHandle::from_serialized()` (actor handle handoff across processes; local mode has no `CoreWorker` and returns `RayError::Ffi`) | ❌ | ✅ |
 | `exit_actor()` / `ray.was_current_actor_restarted()` (actor lifecycle helpers inside actor methods; local mode treats `exit_actor()` as a no-op and `was_current_actor_restarted()` always returns `false`) | ✅ | ✅ |
-| `RuntimeContext` via `get_runtime_context()` / `ray.runtime_context()` (job, worker, task, actor and placement group identity, `is_canceled()`; usable inside remote tasks and actors without a `Ray` handle; task-level fields answer `None` in the driver and on spawned threads) | ✅ | ✅ |
+| `RuntimeContext` via `get_runtime_context()` / `ray.runtime_context()` (job, worker, task, actor and placement group identity, `is_canceled()`, plus `get_node_id()`, `get_node_ip_address()`, `get_accelerator_ids()` on Patched SDK `PATCH_REV >= 4`; usable inside remote tasks and actors without a `Ray` handle; task-level fields answer `None` in the driver and on spawned threads) | ✅ | ✅ |
 | Metrics (`Gauge`, `Counter`, `Histogram`, `Sum` via `libray_api.so`; local mode is a no-op; upstream `metrics_agent_port = -1` skips agent export) | ✅ | ✅ |
 | `ray_last_error_bytes()` (thread-local error bytes + length; Rust extracts formatted exception text with UTF-8 lossy fallback) | ✅ | ✅ |
 
@@ -53,11 +53,13 @@ RAYRUST_DOWNLOAD=1 cargo build --release -p rayrust-example-worker
 
 With `RAYRUST_DOWNLOAD=1`, the first build downloads the `ray-cpp` wheel from PyPI, verifies its SHA-256 digest, and extracts the C++ SDK to `~/.cache/rayrust/`. Subsequent builds reuse the cache without setting `RAYRUST_DOWNLOAD=1`.
 
-To use a pre-installed Ray C++ SDK (e.g. from `pip install ray[cpp]`):
+To use a pre-installed Ray C++ SDK (e.g. from `pip install ray[cpp]`) or a Patched `ray-cpp` SDK archive (`PATCH_REV >= 4`):
 
 ```bash
-export RAY_CPP_DIR=/path/to/site-packages/ray/cpp
+export RAY_CPP_DIR=/path/to/ray/cpp
 ```
+
+`rayrust` supports both the Official PyPI SDK and the Patched `ray-cpp` SDK (`PATCH_REV >= 4`). Patched-only capabilities (`RuntimeContext::get_node_id`, `get_node_ip_address`, `get_accelerator_ids`, `Ray::placement_group_create_detached`, `NodeAffinitySchedulingStrategy`) return `RayError::Unsupported` when built against the Official PyPI SDK. `rayrust` enforces a build-time and runtime patch-revision handshake (`Ray::sdk_patch_rev()` / `Ray::loaded_sdk_patch_rev()`), rejecting cross-track `libray_api.so` mismatches with `RayError::Runtime`; see [Cluster Setup](docs/cluster-setup.md) and [ADR-0001](docs/adr/0001-dual-track-ray-cpp-sdk-and-patch-abi-handshake.md).
 
 ### Run in local mode (no cluster needed)
 
@@ -297,7 +299,7 @@ method calls here request no CPU. Naming any resource other than `memory` and
 Python's rule for an actor that names resources; `.resource("CPU", 0.0)` opts out,
 and an actor that names only the memory keys stays at zero.
 
-### Placement Groups
+### Placement Groups and Node Affinity
 
 Reserve resource bundles across nodes and bind tasks or actors to specific bundle indices (`strategy`: `0=PACK`, `1=SPREAD`, `2=STRICT_PACK`, `3=STRICT_SPREAD`):
 
@@ -311,6 +313,11 @@ let actor_opts = ActorOptions::new().placement_group(pg_id.clone(), 1);
 let info = ray.placement_group_by_name("my_pg")?;
 let all = ray.placement_groups()?;
 ray.placement_group_remove(&pg_id)?;
+
+// Patched ray-cpp SDK (PATCH_REV >= 4): detached placement group & node affinity
+let detached_pg = ray.placement_group_create_detached("shared_pg", r#"[{"CPU":1}]"#, 0)?;
+let node_id = ray.runtime_context().get_node_id()?.expect("cluster node id");
+let affinity_opts = TaskOptions::new().node_affinity(node_id, false);
 ```
 
 ### Object Store
@@ -418,7 +425,7 @@ impl Bounded {
 }
 ```
 
-`RuntimeContext` needs no `Ray` handle, so remote functions and actors call it directly inside the worker process. Process-level fields (`get_job_id`, `get_worker_id`, `get_actor_id`, `get_actor_name`, `namespace`) read the same on every thread; thread-level fields (`get_task_id`, `get_task_name`, `is_canceled`) answer only on the thread Ray dispatched the task to and return `None` / `RayError::Runtime` on threads started with `std::thread::spawn` or `tokio::spawn`. Every method returns `RayError::Runtime` before `Ray::connect` and after shutdown. `docs/api-comparison.md` lists each field's value in the driver, in cluster tasks and actors, and in local mode.
+`RuntimeContext` needs no `Ray` handle, so remote functions and actors call it directly inside the worker process. Process-level fields (`get_job_id`, `get_worker_id`, `get_actor_id`, `get_actor_name`, `namespace`, and on Patched SDK `PATCH_REV >= 4`: `get_node_id`, `get_node_ip_address`, `get_accelerator_ids`) do not depend on `WorkerContext::GetCurrentTask()`; thread-level fields (`get_task_id`, `get_task_name`, `is_canceled`) answer only on the thread Ray dispatched the task to and return `None` / `RayError::Runtime` on threads started with `std::thread::spawn` or `tokio::spawn`. Every method returns `RayError::Runtime` before `Ray::connect` and after shutdown (and the three Patched-SDK methods return `RayError::Unsupported` on an Official PyPI SDK). `docs/api-comparison.md` lists each field's value in the driver, in cluster tasks and actors, and in local mode.
 
 ## Examples
 

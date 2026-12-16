@@ -61,7 +61,7 @@
 | 带选项同步提交 | `fn_remote_with_options(&ray, &opts, ...)` / `ray.task_call(..., &opts)` | `fn.options(...).remote(...)` | `ray::Task(fn).SetName(...).SetResource(...).Remote(...)` |
 | 异步提交（`'static` future） | `fn_remote_async(&ray, ...).await` / `fn_remote_async_with_options(...)` / `ray.task_call_async(...)` | `fn.remote(...)` | 无 |
 | 传入 `ObjectRef` 参数 | 直接向宏生成的调用函数传 `obj` 或 `&obj`（`TaskArg`），或给 `task_call` 传 `is_ref` 标志 | 直接传 `fn.remote(ref)` | 直接传 `.Remote(ref)` |
-| 任务选项 | `TaskOptions`（`name`、`resource`/`resources`、`placement_group`、`runtime_env`） | `fn.options(name=..., num_cpus=..., num_gpus=..., resources=..., scheduling_strategy=..., runtime_env=...)` | `TaskCaller::SetName` / `SetResource` / `SetPlacementGroup` / `SetRuntimeEnv` |
+| 任务选项 | `TaskOptions`（`name`、`resource`/`resources`、`placement_group`、`node_affinity`*、`runtime_env`） | `fn.options(name=..., num_cpus=..., num_gpus=..., resources=..., scheduling_strategy=..., runtime_env=...)` | `TaskCaller::SetName` / `SetResource` / `SetPlacementGroup` / `SetNodeAffinitySchedulingStrategy`* / `SetRuntimeEnv` |
 | 取消任务 | `ray.cancel(obj.id(), force_kill, recursive)` | `ray.cancel(ref, force=..., recursive=...)` | 公开 `<ray/api.h>` 未提供（`rayrust` 通过 `dlsym` 调用 `CoreWorker::CancelTask`） |
 
 说明：异步任务提交入口（`fn_remote_async`、`fn_remote_async_with_options`、`Ray::task_call_async`）返回的 future 为 `'static`，不借用 `&Ray`，可直接放进 `JoinSet`。
@@ -76,7 +76,7 @@
 | 创建 Actor | `{type}_actor_create(&ray, &opts, ...)` / `ray.actor_create(...)` | `Foo.options(...).remote(...)` | `ray::Actor(Foo::FactoryCreate).Set...().Remote(...)` |
 | 异步调用方法（`'static` future） | `{type}_{method}(&ray, &handle, ...).await` / `ray.actor_call_async(...)` | `actor.method.remote(...)` | 无 |
 | 同步调用方法 | `{type}_{method}_sync(&ray, &handle, ...)` / `ray.actor_call(...)` | `actor.method.remote(...)` | `handle.Task(&Foo::Method).Remote(...)` |
-| Actor 选项 | `ActorOptions`（`name`、`ray_namespace`、`resource`/`resources`、`max_restarts`、`max_concurrency`、`runtime_env`、`placement_group`） | `Foo.options(name=..., namespace=..., num_cpus=..., num_gpus=..., resources=..., max_restarts=..., max_concurrency=..., runtime_env=..., scheduling_strategy=...)` | `ActorCreator::SetName` / `SetResource` / `SetMaxRestarts` / `SetMaxConcurrency` / `SetPlacementGroup` / `SetRuntimeEnv` |
+| Actor 选项 | `ActorOptions`（`name`、`ray_namespace`、`resource`/`resources`、`max_restarts`、`max_concurrency`、`runtime_env`、`placement_group`、`node_affinity`*） | `Foo.options(name=..., namespace=..., num_cpus=..., num_gpus=..., resources=..., max_restarts=..., max_concurrency=..., runtime_env=..., scheduling_strategy=...)` | `ActorCreator::SetName` / `SetResource` / `SetMaxRestarts` / `SetMaxConcurrency` / `SetPlacementGroup` / `SetNodeAffinitySchedulingStrategy`* / `SetRuntimeEnv` |
 | 按名查找 Actor | `ray.get_actor(name, namespace)`（不存在时返回 `Ok(None)`） | `ray.get_actor(name, namespace=...)`（不存在时抛出 `ValueError`） | `ray::GetActor<T>(name, namespace)` |
 | 终止 Actor | `ray.kill_actor(&handle, no_restart)` | `ray.kill(actor, no_restart=...)` | `handle.Kill(no_restart)` |
 | Actor 主动退出 | `rayrust::exit_actor()` | `ray.actor.exit_actor()` | `ray::ExitActor()` |
@@ -100,10 +100,15 @@
 | 当前 Actor 是否重启过 | `was_current_actor_restarted()` | `was_current_actor_reconstructed` | `ray::WasCurrentActorRestarted()` | `false` | `max_restarts > 0` 时重启后为 `true` | `false` |
 | namespace | `namespace()` | `namespace` | `ray::GetNamespace()` | 作业 namespace | 与驱动一致 | 传给 `RayConfig::namespace` 的值 |
 | 当前任务是否被取消 | `is_canceled()` | `is_canceled()` | `CoreWorker::IsTaskCanceled(const TaskID &)`（私有） | `Err(RayError::Runtime)` | 对该任务调用 `Ray::cancel` 之后为 `Ok(true)` | `Err(RayError::Runtime)` |
+| 节点 ID（56 位十六进制）* | `get_node_id()` | `get_node_id()` | `RuntimeContext::GetCurrentNodeId()`（补丁 SDK） | `Some(id)` | `Some(id)` | `None` |
+| 节点 IP 地址* | `get_node_ip_address()` | `ray.util.get_node_ip_address()` | `RuntimeContext::GetNodeIpAddress()`（补丁 SDK） | 节点 IP | 节点 IP | 本机节点 IP |
+| 可见加速器资源 ID* | `get_accelerator_ids()` | `get_accelerator_ids()` | `RuntimeContext::GetAcceleratorIds()`（补丁 SDK） | 可见加速器映射 | 任务 / Actor 加速器映射 | 空映射 |
 
-线程与异步边界：`job_id`、`worker_id`、`actor_id`、`actor_name` 与 `namespace` 是进程级字段，任意线程读到的值相同。`task_id`、`task_name` 与 `is_canceled` 只在 Ray 派发任务的那条线程上有答案：在任务或 Actor 内部用 `std::thread::spawn` 或 `tokio::spawn` 派生出的线程里，`get_task_id()` 与 `get_task_name()` 返回 `None`，`is_canceled()` 返回 `Err(RayError::Runtime)`，不会读到 Ray 为未登记线程懒分配的随机任务 ID。在 `async fn` 任务或 Actor 方法内，任务标识在 `.await` 前后保持一致。
+\* 标注 `*` 的条目依赖自建 `ray-cpp` 补丁 SDK（`PATCH_REV >= 4`）；在官方 PyPI SDK 上调用时返回 `RayError::Unsupported`。
 
-这些查询通过 `dlsym` 从 `libray_api.so` 解析 `WorkerContext`、`CoreWorker` 与 `TaskSpecification` 的成员函数。Ray 升级移除符号或更改符号名称时，ABI 守卫测试和依赖该符号的查询会报告缺失的符号名称。
+线程与异步边界：`job_id`、`worker_id`、`actor_id`、`actor_name`、`namespace`、`node_id`、`node_ip_address` 与 `accelerator_ids` 属于进程级或可见设备环境字段，不依赖 `WorkerContext::GetCurrentTask()`。`task_id`、`task_name` 与 `is_canceled` 只在 Ray 派发任务的那条线程上有答案：在任务或 Actor 内部用 `std::thread::spawn` 或 `tokio::spawn` 派生出的线程里，`get_task_id()` 与 `get_task_name()` 返回 `None`，`is_canceled()` 返回 `Err(RayError::Runtime)`，不会读到 Ray 为未登记线程懒分配的随机任务 ID。在 `async fn` 任务或 Actor 方法内，任务标识在 `.await` 前后保持一致。
+
+非补丁查询通过 `dlsym` 从 `libray_api.so` 解析 `WorkerContext`、`CoreWorker` 与 `TaskSpecification` 的成员函数。Ray 升级移除符号或更改符号名称时，ABI 守卫测试和依赖该符号的查询会报告缺失的符号名称。带 `*` 的查询直接调用补丁版 `ray-cpp` SDK 新增的 `RayRuntime` 公开虚函数。
 
 ## 跨语言调用（Python）
 
@@ -122,6 +127,7 @@
 | 能力 | Rust（`rayrust`） | Python（`ray`） | C++ SDK（`ray::`） |
 | --- | --- | --- | --- |
 | 创建 | `ray.placement_group_create(name, bundles_json, strategy)` | `ray.util.placement_group(bundles, strategy=..., name=...)` | `ray::CreatePlacementGroup(opts)` |
+| 创建 detached* | `ray.placement_group_create_detached(name, bundles_json, strategy)` | `ray.util.placement_group(bundles, strategy=..., name=..., lifetime="detached")` | `ray::CreatePlacementGroup(opts)`（`opts.is_detached = true`，补丁 SDK） |
 | 等待就绪 | `ray.placement_group_wait_ready(&id, timeout_secs)`（返回 `Result<bool, _>`） | `pg.wait(timeout_seconds=...)`（返回 `bool`；`ray.get(pg.ready(), timeout=...)` 超时会抛异常） | `pg.Wait(timeout_seconds)` |
 | 移除 | `ray.placement_group_remove(&id)` | `ray.util.remove_placement_group(pg)` | `ray::RemovePlacementGroup(id)` |
 | 列出全部 | `ray.placement_groups()` | `ray.util.placement_group_table()` | `ray::GetAllPlacementGroups()` |
@@ -130,6 +136,7 @@
 
 - `strategy` 整数编码与 `ray::PlacementStrategy` 一致：`0 = PACK`、`1 = SPREAD`、`2 = STRICT_PACK`、`3 = STRICT_SPREAD`。
 - `PlacementGroupInfo::state` 与 `ray::PlacementGroupState` 一致：`0 = PENDING`、`1 = PREPARED`、`2 = CREATED`、`3 = REMOVED`、`4 = RESCHEDULING`、`-1 = UNRECOGNIZED`。
+- `PlacementGroupInfo::is_detached` 在补丁版 `ray-cpp` SDK（`PATCH_REV >= 4`）上返回 `Some(bool)`，在官方 PyPI SDK 上返回 `None`。在官方 PyPI SDK 上调用 `placement_group_create_detached` 返回 `RayError::Unsupported`。
 
 ## 指标（Metrics）
 
@@ -154,7 +161,8 @@
 | `RayError::Ray` | `ErrorKind::Ray` | `RayException` 基类（例如 `ObjectUnknownOwner`、空函数名） | `ray.exceptions.RayError` |
 | `RayError::Unclassified` | `ErrorKind::Unclassified`（零长度）或 Rust 解码层（非空） | 两个来源：(1) 零长度错误对象由 C 包装层标记为 `ErrorKind::Unclassified`；(2) 非空且 C++ SDK 未归类的错误载荷由 Rust 层 `error_payload::extract` 在 msgpack 解码前识别 | `RaySystemError`、`TaskCancelledError`、`RuntimeEnvSetupError` 等 |
 | `RayError::Ffi` | `ErrorKind::Generic` | C 包装层前置校验失败或 `std::exception` | `ValueError` / `TypeError` |
-| `RayError::Runtime` | `ErrorKind::Runtime` | 运行时正在关闭、引用属于已关闭的运行时、在 worker 进程内尝试初始化、配置冲突 | `RuntimeError` |
+| `RayError::Runtime` | `ErrorKind::Runtime` | 运行时正在关闭、引用属于已关闭的运行时、在 worker 进程内尝试初始化、配置冲突、SDK 补丁修订号错配 | `RuntimeError` |
+| `RayError::Unsupported` | `ErrorKind::Unsupported` | 在官方 PyPI SDK 上调用需要补丁 SDK（`PATCH_REV >= 4`）的能力 | `NotImplementedError` |
 | `RayError::ObjectNotFound` | 无 | `RayError` 上保留的公开变体，当前无入口返回该变体 | 无 |
 | `RayError::Pickle5Section` | 无 | Rust XLANG 解码器检测到尾部 pickle5 段 | Python 由 pickle5 自动处理 |
 | `RayError::Serialization` / `MsgpackEncode` / `MsgpackDecode` | 无 | Rust 序列化与反序列化层 | 序列化错误 |
@@ -181,7 +189,7 @@
 6. **Rust 任务交回 `ObjectRef` ID 的限制**：
    - C++ `TaskExecutor` 返回对象时传入空的嵌套引用表，因此 Rust 任务交回的 ID 字节不会向驱动端传递 owner 信息。如果驱动端 CoreWorker 已知该对象的 owner（例如驱动仍持有原 `ObjectRef`），读取交回的 ID 仍能成功；集群模式下仅当读取方 CoreWorker 缺少 owner 记录时才会返回 `RayError::Ray`（`ObjectUnknownOwner`）。需要共享对象时在驱动端 `put`，或直接返回值本身。
 7. **本地模式差异**：
-   - 上游本地提交器会忽略 `TaskOptions` 的 `name`、`resources`、`runtime_env`；传入 `placement_group_id` 会返回 `RayError::Ffi`。
+   - 上游本地提交器会忽略 `TaskOptions` 的 `name`、`resources`、`runtime_env`；传入 `placement_group_id` 会返回 `RayError::Ffi`，传入 `node_affinity` 在补丁 SDK 上返回 `RayError::Ray`，在官方 PyPI SDK 上返回 `RayError::Unsupported`。
    - 本地模式通过每个 Actor 独立的信号量在顶层调用上执行 `ActorOptions::max_concurrency` 并发限流；来自活跃本地回调或 Actor 方法内部的嵌套调用会绕过该信号量，防止重入互锁。
    - 本地模式下 `placement_group_wait_ready`、`placement_groups`、`placement_group_by_id`、`placement_group_by_name`、`ActorHandle::serialize`、`ActorHandle::from_serialized`、`kill_actor`、`cancel`、`put_xlang`、`actor_create_python` 与 `actor_call_python` 均返回 `RayError::Ffi`。
    - `task_call_python` 与 `task_call_python_with_options` 在本地模式下若函数名与已注册的 Rust 函数冲突会拒绝提交；其余有效输入仍可能交给本地 C++ 提交器，Python 函数不会执行（读取结果会在解码阶段失败，例如返回 `RayError::Serialization`）。
@@ -193,6 +201,6 @@
 以下 Ray Python 或 C++ SDK 能力尚未在 `rayrust` 中暴露：
 - Java 跨语言调用（`JavaFunction`、`JavaActorClass`、`JavaActorMethod`）
 - 流式生成器（`yield` 任务 / `ObjectRefGenerator`），以及 Ray Data、Ray Train、Ray Tune、Ray Serve
-- 节点亲和性与 placement group 之外的自定义调度策略、任务自动重试（`max_retries` / `retry_exceptions`），以及 Actor 的 `max_task_retries` / `max_pending_calls`
-- 上表之外的运行时上下文字段（`get_node_id`、`get_temp_dir`、`get_session_name`、`get_assigned_resources`、`get_accelerator_ids`、`get_node_labels`、`get_runtime_env_string`、`current_actor`、`gcs_address`、`get_task_function_name`）；`get_node_id` 依赖上游导出 `CoreWorker::GetCurrentNodeId()`（ray-project/ray#68777）
+- placement group 与 `NodeAffinitySchedulingStrategy` 之外的自定义调度策略、任务自动重试（`max_retries` / `retry_exceptions`），以及 Actor 的 `max_task_retries` / `max_pending_calls`
+- 上表之外的运行时上下文字段（`get_temp_dir`、`get_session_name`、`get_assigned_resources`、`get_node_labels`、`get_runtime_env_string`、`current_actor`、`gcs_address`、`get_task_function_name`）
 - 读取 Python 返回对象内部的嵌套 `ObjectRef`（`RayObject::GetNestedRefs` 未在公开 C++ SDK 头文件中暴露）

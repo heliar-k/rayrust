@@ -32,6 +32,16 @@ ssh <worker-node> 'test -f $(python3 -c "import ray,os;print(os.path.join(os.pat
 ray start --head --port=6380  # on the node with ray[cpp] installed
 ```
 
+## Patched `ray-cpp` SDK Deployment
+
+`rayrust` supports both the Official PyPI SDK (`ray-cpp` / `ray[cpp]`) and the Patched SDK produced by `ray-cpp` (`PATCH_REV >= 4`), which adds `RuntimeContext::get_node_id`, `RuntimeContext::get_node_ip_address`, `RuntimeContext::get_accelerator_ids`, detached placement groups (`Ray::placement_group_create_detached` and `PlacementGroupInfo::is_detached`), and `NodeAffinitySchedulingStrategy` (`TaskOptions::node_affinity` / `ActorOptions::node_affinity`).
+
+Because `PATCH_REV >= 2` extends C++ option struct layouts (`PlacementGroupCreationOptions`, `CallOptions`, `ActorCreationOptions`), **Official and Patched SDKs (or different `PATCH_REV` builds) must not be mixed** even for the same Ray version:
+
+1. **Build time**: extract `ray-cpp-<version>-patched-linux-x86_64.tar.gz`, set `RAY_CPP_DIR=/path/to/ray/cpp`, and rebuild all driver binaries and worker `.so` crates (`rayrust-sys` checks `include/ray/api/patch_info.h` against the exported `ray_cpp_patch_rev` symbol in `libray_api.so`).
+2. **Cluster runtime**: on every driver and worker node, replace the entire `site-packages/ray/cpp/` directory (`lib/libray_api.so`, `default_worker`, `include/`) with `ray/cpp/` from the same archive while keeping the matching official Python `ray==<version>` package intact.
+3. **Runtime ABI handshake**: `Ray::connect` verifies that the loaded `libray_api.so` matches the build-time `RAY_CPP_PATCH_REV` (inspectable via `Ray::sdk_patch_rev()` and `Ray::loaded_sdk_patch_rev()`) and fails with `RayError::Runtime` on mismatch instead of risking struct-layout corruption. See [ADR-0001](adr/0001-dual-track-ray-cpp-sdk-and-patch-abi-handshake.md).
+
 ## Remote Tasks vs Actors
 
 | Feature | Needs `ray[cpp]` on worker nodes? | Why |

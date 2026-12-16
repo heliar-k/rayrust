@@ -20,11 +20,11 @@ Ray 的 Rust SDK —— 通过 FFI 封装 Ray C++ SDK，提供地道的 Rust API
 | `get_async`（带期限的 `Get` 跑在 tokio blocking pool 上） | ✅ | ✅ |
 | Python 任务（跨语言，复杂类型） | ✅ | ✅ |
 | Python Actor（跨语言；本地模式拒绝创建（#68）与调用（#59）） | ❌ | ✅ |
-| 资源调度（`TaskOptions` / `ActorOptions` builder） | ✅ | ✅ |
-| `ActorOptions`：name、ray_namespace、max_restarts、max_concurrency、runtime_env、placement_group | ✅ | ✅ |
+| 资源调度（`TaskOptions` / `ActorOptions` builder；`node_affinity` / `NodeAffinitySchedulingStrategy` 需补丁 SDK `PATCH_REV >= 4` 与集群模式） | ✅ | ✅ |
+| `ActorOptions`：name、ray_namespace、max_restarts、max_concurrency、runtime_env、placement_group、node_affinity（补丁 SDK） | ✅ | ✅ |
 | `ActorLifetime::Detached`（detached actor） | ✅ | ✅ |
 | `RayConfig.namespace`（job 级命名空间） | ✅ | ✅ |
-| PlacementGroup（`create` / `remove` 在两种模式下可用；`wait_ready`、`placement_groups`、`by_id`、`by_name` 以及 `TaskOptions`/`ActorOptions` 绑定需集群模式） | ✅ | ✅ |
+| PlacementGroup（`create` / `remove` 在两种模式下可用；`wait_ready`、`placement_groups`、`by_id`、`by_name` 以及 `TaskOptions`/`ActorOptions` 绑定需集群模式；`placement_group_create_detached` 与 `PlacementGroupInfo.is_detached` 需补丁 SDK `PATCH_REV >= 4`） | ✅ | ✅ |
 | `get_actor`（命名 actor，跨 namespace） | ✅ | ✅ |
 | `cancel`（任务取消；本地模式没有取消路径，返回错误，见 #58） | ❌ | ✅ |
 | `kill_actor`（本地模式返回错误，actor 随进程结束，见 #53） | ❌ | ✅ |
@@ -33,7 +33,7 @@ Ray 的 Rust SDK —— 通过 FFI 封装 Ray C++ SDK，提供地道的 Rust API
 | `put_xlang`（集群模式经 `CoreWorker::Put` 写入 9 字节 XLANG 头与 `XLANG` metadata；本地模式无 `CoreWorker` 与 Python 执行器，返回错误，见 #21） | ❌ | ✅ |
 | `ActorHandle::serialize()` / `ActorHandle::from_serialized()`（跨进程交接 actor 句柄；本地模式无 `CoreWorker`，返回 `RayError::Ffi`） | ❌ | ✅ |
 | `exit_actor()` / `ray.was_current_actor_restarted()`（actor 方法内的生命周期辅助接口；本地模式下 `exit_actor()` 为空操作且 `was_current_actor_restarted()` 始终返回 `false`） | ✅ | ✅ |
-| `RuntimeContext`（`get_runtime_context()` / `ray.runtime_context()`：作业、worker、任务、actor 与 placement group 的标识及 `is_canceled()`；远程任务与 actor 内部无需 `Ray` 句柄即可调用；任务级字段在驱动与派生线程上返回 `None`） | ✅ | ✅ |
+| `RuntimeContext`（`get_runtime_context()` / `ray.runtime_context()`：作业、worker、任务、actor 与 placement group 的标识、`is_canceled()`，以及补丁 SDK `PATCH_REV >= 4` 提供的 `get_node_id()`、`get_node_ip_address()`、`get_accelerator_ids()`；远程任务与 actor 内部无需 `Ray` 句柄即可调用；任务级字段在驱动与派生线程上返回 `None`） | ✅ | ✅ |
 | 指标 API（基于 `libray_api.so` 的 `Gauge`、`Counter`、`Histogram`、`Sum`；本地模式空操作返回；上游将 `metrics_agent_port` 固定为 `-1`，仅在进程内注册与聚合） | ✅ | ✅ |
 | `ray_last_error_bytes()`（带长度的线程局部错误字节；Rust 提取格式化异常文本，失败时按 UTF-8 lossy 回退） | ✅ | ✅ |
 
@@ -51,11 +51,13 @@ RAYRUST_DOWNLOAD=1 cargo build --release -p rayrust-example-worker
 
 设置 `RAYRUST_DOWNLOAD=1` 时，首次构建从 PyPI 下载 `ray-cpp` wheel、校验 SHA-256 摘要并解压 C++ SDK 到 `~/.cache/rayrust/`；后续构建直接复用缓存，无需继续设置 `RAYRUST_DOWNLOAD=1`。
 
-使用预先安装的 Ray C++ SDK（如 `pip install ray[cpp]`）：
+使用预先安装的 Ray C++ SDK（如 `pip install ray[cpp]`）或自建补丁版 `ray-cpp` 归档（`PATCH_REV >= 4`）：
 
 ```bash
-export RAY_CPP_DIR=/path/to/site-packages/ray/cpp
+export RAY_CPP_DIR=/path/to/ray/cpp
 ```
+
+`rayrust` 同时支持官方 PyPI SDK 与补丁版 `ray-cpp` SDK（`PATCH_REV >= 4`）。在官方 PyPI SDK 上调用补丁专属能力（`RuntimeContext::get_node_id`、`get_node_ip_address`、`get_accelerator_ids`、`Ray::placement_group_create_detached`、`NodeAffinitySchedulingStrategy`）会返回 `RayError::Unsupported`。`rayrust` 在编译期与运行期均执行补丁修订号握手（`Ray::sdk_patch_rev()` / `Ray::loaded_sdk_patch_rev()`），跨轨道混用 `libray_api.so` 时返回 `RayError::Runtime`；部署步骤见[集群配置](docs/cluster-setup_CN.md)与 [ADR-0001](docs/adr/0001-dual-track-ray-cpp-sdk-and-patch-abi-handshake.md)。
 
 ### 本地模式运行（无需集群）
 
@@ -280,7 +282,7 @@ let handle = ray.actor_create(
 
 Actor 在 C++ SDK 支持范围内遵循 Ray 的两套默认预设：未指定 `resources` 时，Actor 在整个生命周期内不预留 CPU（与 Python 无选项 Actor 一致；由于 `ActorCreationOptions` 不提供方法级 CPU 字段，方法调用本身也不占用 CPU）。一旦指定了除 `memory` 和 `object_store_memory` 之外的任何资源，就会默认同时为 Actor 的生命周期预留 1 个 CPU；调用 `.resource("CPU", 0.0)` 可显式取消该默认预留，仅指定 `memory` 或 `object_store_memory` 时同样保持为 0 CPU。
 
-### Placement Group
+### Placement Group 与节点亲和性
 
 跨节点预留资源 bundle，并将任务或 Actor 绑定到指定 bundle 下标（`strategy`：`0=PACK`、`1=SPREAD`、`2=STRICT_PACK`、`3=STRICT_SPREAD`）：
 
@@ -294,6 +296,11 @@ let actor_opts = ActorOptions::new().placement_group(pg_id.clone(), 1);
 let info = ray.placement_group_by_name("my_pg")?;
 let all = ray.placement_groups()?;
 ray.placement_group_remove(&pg_id)?;
+
+// 补丁版 ray-cpp SDK（PATCH_REV >= 4）：detached placement group 与节点亲和性调度
+let detached_pg = ray.placement_group_create_detached("shared_pg", r#"[{"CPU":1}]"#, 0)?;
+let node_id = ray.runtime_context().get_node_id()?.expect("cluster node id");
+let affinity_opts = TaskOptions::new().node_affinity(node_id, false);
 ```
 
 ### 对象存储
@@ -387,7 +394,7 @@ impl Bounded {
 }
 ```
 
-`RuntimeContext` 不需要 `Ray` 句柄，远程函数与 actor 可以在 worker 进程里直接调用。进程级字段（`get_job_id`、`get_worker_id`、`get_actor_id`、`get_actor_name`、`namespace`）在任意线程上读到的值相同；线程级字段（`get_task_id`、`get_task_name`、`is_canceled`）只在 Ray 派发任务的那条线程上有答案，在用 `std::thread::spawn` 或 `tokio::spawn` 启动的线程上返回 `None` / `RayError::Runtime`。`Ray::connect` 之前与关闭之后，每个方法都返回 `RayError::Runtime`。`docs/api-comparison_CN.md` 逐项列出每个字段在驱动、集群任务与 actor、本地模式下的取值。
+`RuntimeContext` 不需要 `Ray` 句柄，远程函数与 actor 可以在 worker 进程里直接调用。进程级与设备环境字段（`get_job_id`、`get_worker_id`、`get_actor_id`、`get_actor_name`、`namespace`，以及补丁 SDK `PATCH_REV >= 4` 提供的 `get_node_id`、`get_node_ip_address`、`get_accelerator_ids`）不依赖 `WorkerContext::GetCurrentTask()`；线程级字段（`get_task_id`、`get_task_name`、`is_canceled`）只在 Ray 派发任务的那条线程上有答案，在用 `std::thread::spawn` 或 `tokio::spawn` 启动的线程上返回 `None` / `RayError::Runtime`。`Ray::connect` 之前与关闭之后，每个方法都返回 `RayError::Runtime`（三个补丁查询在官方 PyPI SDK 上返回 `RayError::Unsupported`）。`docs/api-comparison_CN.md` 逐项列出每个字段在驱动、集群任务与 actor、本地模式下的取值。
 
 ## 示例
 
