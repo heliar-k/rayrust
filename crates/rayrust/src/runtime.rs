@@ -35,6 +35,7 @@ fn error_from_kind(kind: ErrorKind, msg: String) -> RayError {
         ErrorKind::Timeout => RayError::Timeout(msg),
         ErrorKind::Runtime => RayError::Runtime(msg),
         ErrorKind::Unclassified => RayError::Unclassified(msg),
+        ErrorKind::Unsupported => RayError::Unsupported(msg),
     }
 }
 
@@ -1486,6 +1487,20 @@ impl Ray {
         strategy: i32,
     ) -> Result<Vec<u8>, RayError> {
         placement_group_create_inner(name, bundles_json, strategy)
+    }
+
+    /// Create a detached placement group that outlives the job that created it.
+    ///
+    /// Parameters follow [`Ray::placement_group_create`]. Requires a patched Ray C++ SDK
+    /// (`PATCH_REV >= 4`); returns [`RayError::Unsupported`] when built against an official
+    /// PyPI SDK.
+    pub fn placement_group_create_detached(
+        &self,
+        name: &str,
+        bundles_json: &str,
+        strategy: i32,
+    ) -> Result<Vec<u8>, RayError> {
+        placement_group_create_with_options_inner(name, bundles_json, strategy, true)
     }
 
     /// Remove a placement group.
@@ -3112,9 +3127,78 @@ fn resources_to_json(resources: &[(String, f64)]) -> String {
     format!("{{{}}}", parts.join(","))
 }
 
+// ─── Node Affinity Scheduling Strategy ────────────────────────
+
+/// Node affinity scheduling strategy for tasks and actors.
+///
+/// Requires a patched Ray C++ SDK (`PATCH_REV >= 4`); passing this strategy on an official
+/// PyPI SDK returns [`RayError::Unsupported`]. Mutually exclusive with placement group binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeAffinitySchedulingStrategy {
+    /// Target node ID as a 56-character hexadecimal string (matching
+    /// [`RuntimeContext::get_node_id`]).
+    pub node_id: String,
+    /// When `false` (strict), scheduling fails if the target node is unavailable or lacks
+    /// resources; when `true` (soft), Ray may fall back to another node.
+    pub soft: bool,
+}
+
+impl NodeAffinitySchedulingStrategy {
+    /// Create a new node affinity scheduling strategy.
+    pub fn new(node_id: impl Into<String>, soft: bool) -> Self {
+        Self {
+            node_id: node_id.into(),
+            soft,
+        }
+    }
+}
+
+/// 节点 ID 十六进制文本长度（28 字节 `NodeID` 对应 56 个十六进制字符）。
+const NODE_ID_HEX_LEN: usize = 56;
+
+/// 校验 `node_affinity`：检查 NUL、56 字符非 nil hex、与 `placement_group_id` 的互斥，以及
+/// 补丁 SDK 能力要求。
+fn check_node_affinity(
+    context: &str,
+    placement_group_id: &[u8],
+    affinity: &Option<NodeAffinitySchedulingStrategy>,
+) -> Result<(), RayError> {
+    let Some(affinity) = affinity else {
+        return Ok(());
+    };
+    check_no_nul(context, "node_affinity.node_id", &affinity.node_id)?;
+    if affinity.node_id.len() != NODE_ID_HEX_LEN {
+        return Err(RayError::Ffi(format!(
+            "{context}: node_affinity.node_id must be {NODE_ID_HEX_LEN} hex chars (28 bytes), got {} chars",
+            affinity.node_id.len()
+        )));
+    }
+    if !affinity.node_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(RayError::Ffi(format!(
+            "{context}: node_affinity.node_id contains a non-hex character"
+        )));
+    }
+    if affinity.node_id.bytes().all(|b| b == b'f' || b == b'F') {
+        return Err(RayError::Ffi(format!(
+            "{context}: node_affinity.node_id cannot be the nil NodeID (all 0xff)"
+        )));
+    }
+    if !placement_group_id.is_empty() {
+        return Err(RayError::Ffi(format!(
+            "{context}: cannot specify both placement_group_id and node_affinity scheduling strategy"
+        )));
+    }
+    if rayrust_sys::BUILD_RAY_CPP_PATCH_REV < 4 {
+        return Err(RayError::Unsupported(format!(
+            "{context}: NodeAffinitySchedulingStrategy requires a patched Ray C++ SDK (PATCH_REV >= 4)"
+        )));
+    }
+    Ok(())
+}
+
 // ─── Task Options (builder) ────────────────────────────────────
 
-/// Builder for Ray `CallOptions`, mirroring the five fields of the C++ SDK's
+/// Builder for Ray `CallOptions`, mirroring the fields of the C++ SDK's
 /// `internal::CallOptions`:
 /// - `name` — optional task name (empty = derived from function name).
 /// - `resources` — resource requirements such as `[("CPU", 2.0), ("GPU", 0.5)]`. Empty applies
@@ -3128,9 +3212,13 @@ fn resources_to_json(resources: &[(String, f64)]) -> String {
 /// - `runtime_env` — JSON object string matching Python's `ray.runtime_env.RuntimeEnv`
 ///   (for example `{"env_vars":{"FOO":"bar"}}`), or empty for none. Malformed JSON or non-object
 ///   JSON returns [`RayError::Ffi`].
+/// - `node_affinity` — optional [`NodeAffinitySchedulingStrategy`] (mutually exclusive with
+///   `placement_group_id`; requires patched Ray C++ SDK `PATCH_REV >= 4`).
 ///
 /// In local mode ([`RayConfig::local`]), `name`, `resources`, and `runtime_env` are dropped by
-/// upstream's `LocalModeTaskSubmitter`, and setting `placement_group_id` returns [`RayError::Ffi`].
+/// upstream's `LocalModeTaskSubmitter`, setting `placement_group_id` returns [`RayError::Ffi`],
+/// and setting `node_affinity` returns [`RayError::Ray`] (patched SDK) or
+/// [`RayError::Unsupported`] (official SDK).
 ///
 /// # Example
 /// ```
@@ -3162,6 +3250,9 @@ pub struct TaskOptions {
     pub bundle_index: i32,
     /// Runtime env object JSON, e.g. `{"env_vars":{"FOO":"bar"}}`. Empty = none.
     pub runtime_env: String,
+    /// Optional node affinity scheduling strategy (requires patched Ray C++ SDK; mutually
+    /// exclusive with `placement_group_id`).
+    pub node_affinity: Option<NodeAffinitySchedulingStrategy>,
 }
 
 impl Default for TaskOptions {
@@ -3173,6 +3264,7 @@ impl Default for TaskOptions {
             placement_group_id: Vec::new(),
             bundle_index: -1,
             runtime_env: String::new(),
+            node_affinity: None,
         }
     }
 }
@@ -3238,6 +3330,16 @@ impl TaskOptions {
         self
     }
 
+    /// Pin or prefer scheduling the task onto a specific Ray node.
+    ///
+    /// `node_id` must be a 56-character hex string (matching [`RuntimeContext::get_node_id`]).
+    /// Mutually exclusive with [`TaskOptions::placement_group`]. Requires a patched Ray C++ SDK
+    /// (`PATCH_REV >= 4`); returns [`RayError::Unsupported`] on an official PyPI SDK.
+    pub fn node_affinity(mut self, node_id: impl Into<String>, soft: bool) -> Self {
+        self.node_affinity = Some(NodeAffinitySchedulingStrategy::new(node_id, soft));
+        self
+    }
+
     /// Whether any resources are set.
     ///
     /// This reports the list that was written. The requirement that reaches the
@@ -3274,6 +3376,13 @@ impl TaskOptions {
             parts.push(format!(
                 "\"runtime_env\":\"{}\"",
                 json_escape(&self.runtime_env)
+            ));
+        }
+        if let Some(ref affinity) = self.node_affinity {
+            parts.push(format!(
+                "\"node_affinity\":{{\"node_id\":\"{}\",\"soft\":{}}}",
+                json_escape(&affinity.node_id),
+                affinity.soft
             ));
         }
 
@@ -3317,6 +3426,7 @@ fn check_task_options(opts: &TaskOptions) -> Result<(), RayError> {
         check_resource_value("TaskOptions", res_name, *res_value)?;
     }
     check_no_nul("TaskOptions", "runtime_env", &opts.runtime_env)?;
+    check_node_affinity("TaskOptions", &opts.placement_group_id, &opts.node_affinity)?;
     Ok(())
 }
 
@@ -3433,6 +3543,9 @@ pub struct ActorOptions {
     /// group, otherwise non-negative; -1 is the smallest negative value. Only
     /// meaningful together with `placement_group_id`.
     pub bundle_index: i32,
+    /// Optional node affinity scheduling strategy (requires patched Ray C++ SDK; mutually
+    /// exclusive with `placement_group_id`).
+    pub node_affinity: Option<NodeAffinitySchedulingStrategy>,
 }
 
 impl Default for ActorOptions {
@@ -3456,6 +3569,7 @@ impl Default for ActorOptions {
             runtime_env: String::new(),
             placement_group_id: Vec::new(),
             bundle_index: -1,
+            node_affinity: None,
         }
     }
 }
@@ -3540,6 +3654,16 @@ impl ActorOptions {
         self
     }
 
+    /// Pin or prefer scheduling the actor onto a specific Ray node.
+    ///
+    /// `node_id` must be a 56-character hex string (matching [`RuntimeContext::get_node_id`]).
+    /// Mutually exclusive with [`ActorOptions::placement_group`]. Requires a patched Ray C++ SDK
+    /// (`PATCH_REV >= 4`); returns [`RayError::Unsupported`] on an official PyPI SDK.
+    pub fn node_affinity(mut self, node_id: impl Into<String>, soft: bool) -> Self {
+        self.node_affinity = Some(NodeAffinitySchedulingStrategy::new(node_id, soft));
+        self
+    }
+
     /// Serialize to a JSON string for the C ABI `options_json` parameter.
     /// Returns empty string if no options are set (all defaults).
     /// `runtime_env` is embedded as a JSON string value holding the document text,
@@ -3580,6 +3704,13 @@ impl ActorOptions {
                 "\"placement_group_id\":\"{}\",\"bundle_index\":{}",
                 hex_encode(&self.placement_group_id),
                 self.bundle_index
+            ));
+        }
+        if let Some(ref affinity) = self.node_affinity {
+            parts.push(format!(
+                "\"node_affinity\":{{\"node_id\":\"{}\",\"soft\":{}}}",
+                json_escape(&affinity.node_id),
+                affinity.soft
             ));
         }
 
@@ -3636,6 +3767,7 @@ fn check_actor_options(opts: &ActorOptions) -> Result<(), RayError> {
         check_resource_value("ActorOptions", res_name, *res_value)?;
     }
     check_no_nul("ActorOptions", "runtime_env", &opts.runtime_env)?;
+    check_node_affinity("ActorOptions", &opts.placement_group_id, &opts.node_affinity)?;
     Ok(())
 }
 
@@ -4194,6 +4326,12 @@ pub struct PlacementGroupInfo {
     pub state: i32,
     /// Upstream `PlacementStrategy` integer value.
     pub strategy: i32,
+    /// Whether the placement group is detached (outlives its creator job).
+    ///
+    /// Populated (`Some(bool)`) when built against a patched Ray C++ SDK (`PATCH_REV >= 4`),
+    /// and `None` when built against an official PyPI SDK whose `PlacementGroup` does not expose
+    /// `IsDetached()`.
+    pub is_detached: Option<bool>,
 }
 
 /// 带 group id 的三个入口的共同前置检查。
@@ -4208,18 +4346,18 @@ fn check_placement_group_id(group_id: &[u8]) -> Result<(), RayError> {
     Ok(())
 }
 
-/// 解一个组：4 元数组 [id(bin), name(str), state(int), strategy(int)]，与 C 侧的
-/// `pack_placement_group` 对应。
+/// 解一个组：5 元数组 [id(bin), name(str), state(int), strategy(int), is_detached(bool|nil)]，
+/// 与 C 侧的 `pack_placement_group` 对应。
 fn decode_placement_group(value: &rmpv::Value) -> Result<PlacementGroupInfo, RayError> {
     let fields = value.as_array().ok_or_else(|| {
         RayError::Serialization(format!(
-            "a placement group must be a 4 element array, got {:?}",
+            "a placement group must be a 5 element array, got {:?}",
             value
         ))
     })?;
-    if fields.len() != 4 {
+    if fields.len() != 5 {
         return Err(RayError::Serialization(format!(
-            "a placement group must have 4 fields, got {}",
+            "a placement group must have 5 fields, got {}",
             fields.len()
         )));
     }
@@ -4241,11 +4379,22 @@ fn decode_placement_group(value: &rmpv::Value) -> Result<PlacementGroupInfo, Ray
             ))
         })?
         .to_string();
+    let is_detached = match &fields[4] {
+        rmpv::Value::Boolean(b) => Some(*b),
+        rmpv::Value::Nil => None,
+        other => {
+            return Err(RayError::Serialization(format!(
+                "the placement group is_detached must be msgpack bool or nil, got {:?}",
+                other
+            )))
+        }
+    };
     Ok(PlacementGroupInfo {
         id,
         name,
         state: decode_placement_group_int(&fields[2], "state")?,
         strategy: decode_placement_group_int(&fields[3], "strategy")?,
+        is_detached,
     })
 }
 
@@ -4277,29 +4426,48 @@ fn decode_placement_groups(bytes: &[u8]) -> Result<Vec<PlacementGroupInfo>, RayE
     items.iter().map(decode_placement_group).collect()
 }
 
-/// Create a placement group.
+/// Create a placement group with an explicit `detached` lifetime flag.
 /// `bundles_json` is a JSON array like `[{"CPU":1},{"CPU":1}]`.
 /// `strategy` is 0=PACK, 1=SPREAD, 2=STRICT_PACK, 3=STRICT_SPREAD.
+pub(crate) fn placement_group_create_with_options_inner(
+    name: &str,
+    bundles_json: &str,
+    strategy: i32,
+    detached: bool,
+) -> Result<Vec<u8>, RayError> {
+    let entry = if detached {
+        "ray_placement_group_create_with_options"
+    } else {
+        "ray_placement_group_create"
+    };
+    if !(0..=3).contains(&strategy) {
+        return Err(RayError::Ffi(format!(
+            "{entry}: strategy must be 0 (PACK), 1 (SPREAD), 2 \
+             (STRICT_PACK) or 3 (STRICT_SPREAD), got {strategy}; other values would become an \
+             invalid ray::PlacementStrategy enum value in the SDK"
+        )));
+    }
+    let name_c = cstring_field(entry, "name", name)?;
+    let json_c = cstring_field(entry, "bundles_json", bundles_json)?;
+    let bytes = unsafe {
+        rayrust_sys::ray_placement_group_create_with_options(
+            name_c.as_ptr(),
+            json_c.as_ptr(),
+            strategy,
+            detached,
+        )
+    };
+    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| ffi_error(entry))?;
+    Ok(guard.as_slice().to_vec())
+}
+
+/// Create a non-detached placement group.
 pub(crate) fn placement_group_create_inner(
     name: &str,
     bundles_json: &str,
     strategy: i32,
 ) -> Result<Vec<u8>, RayError> {
-    if !(0..=3).contains(&strategy) {
-        return Err(RayError::Ffi(format!(
-            "ray_placement_group_create: strategy must be 0 (PACK), 1 (SPREAD), 2 \
-             (STRICT_PACK) or 3 (STRICT_SPREAD), got {}; other values would become an \
-             invalid ray::PlacementStrategy enum value in the SDK",
-            strategy
-        )));
-    }
-    let name_c = cstring_field("ray_placement_group_create", "name", name)?;
-    let json_c = cstring_field("ray_placement_group_create", "bundles_json", bundles_json)?;
-    let bytes = unsafe {
-        rayrust_sys::ray_placement_group_create(name_c.as_ptr(), json_c.as_ptr(), strategy)
-    };
-    let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }.ok_or_else(|| ffi_error("ray_placement_group_create"))?;
-    Ok(guard.as_slice().to_vec())
+    placement_group_create_with_options_inner(name, bundles_json, strategy, false)
 }
 
 /// 移除一个 placement group。
@@ -4697,6 +4865,17 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
         assert!(
             matches!(err, RayError::Unclassified(ref msg) if msg == "x"),
             "预期 RayError::Unclassified(\"x\"), 得到 {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn error_from_kind_maps_unsupported_to_ray_error_unsupported() {
+        assert_eq!(ErrorKind::from_raw(10), ErrorKind::Unsupported);
+        let err = error_from_kind(ErrorKind::Unsupported, "x".to_string());
+        assert!(
+            matches!(err, RayError::Unsupported(ref msg) if msg == "x"),
+            "预期 RayError::Unsupported(\"x\"), 得到 {:?}",
             err
         );
     }
@@ -5297,13 +5476,24 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
     // ── placement group 查询结果的解码 ───────────────────
 
     /// 构造一个与 C 侧 `pack_placement_group` 同形的 msgpack 组：
-    /// [id(bin), name(str), state(int), strategy(int)]。
-    fn group_value(id: &[u8], name: &str, state: i64, strategy: i64) -> rmpv::Value {
+    /// [id(bin), name(str), state(int), strategy(int), is_detached(bool|nil)]。
+    fn group_value(
+        id: &[u8],
+        name: &str,
+        state: i64,
+        strategy: i64,
+        is_detached: Option<bool>,
+    ) -> rmpv::Value {
+        let detached_val = match is_detached {
+            Some(b) => rmpv::Value::Boolean(b),
+            None => rmpv::Value::Nil,
+        };
         rmpv::Value::Array(vec![
             rmpv::Value::Binary(id.to_vec()),
             rmpv::Value::String(name.into()),
             rmpv::Value::Integer(state.into()),
             rmpv::Value::Integer(strategy.into()),
+            detached_val,
         ])
     }
 
@@ -5316,12 +5506,14 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
     fn decode_placement_groups_reads_every_field() {
         let first_id = vec![0x01u8; 18];
         let second_id: Vec<u8> = (0..18u8).collect();
+        let third_id = vec![0x03u8; 18];
         let groups = decode(vec![
-            group_value(&first_id, "named", 2, 3),
-            group_value(&second_id, "", 0, 0),
+            group_value(&first_id, "named", 2, 3, Some(true)),
+            group_value(&second_id, "", 0, 0, Some(false)),
+            group_value(&third_id, "official", 2, 0, None),
         ])
-        .expect("两个组的数组");
-        assert_eq!(groups.len(), 2);
+        .expect("三个组的数组");
+        assert_eq!(groups.len(), 3);
         assert_eq!(
             groups[0],
             PlacementGroupInfo {
@@ -5329,6 +5521,7 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
                 name: "named".to_string(),
                 state: 2,
                 strategy: 3,
+                is_detached: Some(true),
             }
         );
         // 建组时没给名字就是空串，与 C 侧的 pack_str(0) 对应。
@@ -5339,6 +5532,17 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
                 name: String::new(),
                 state: 0,
                 strategy: 0,
+                is_detached: Some(false),
+            }
+        );
+        assert_eq!(
+            groups[2],
+            PlacementGroupInfo {
+                id: third_id,
+                name: "official".to_string(),
+                state: 2,
+                strategy: 0,
+                is_detached: None,
             }
         );
     }
@@ -5346,8 +5550,8 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
     #[test]
     fn decode_placement_groups_keeps_negative_state() {
         // UNRECOGNIZED 是 -1，不能当成解码失败。
-        let groups = decode(vec![group_value(&[0x02u8; 18], "x", -1, -1)]).expect("一个组");
-        assert_eq!((groups[0].state, groups[0].strategy), (-1, -1));
+        let groups = decode(vec![group_value(&[0x02u8; 18], "x", -1, -1, None)]).expect("一个组");
+        assert_eq!((groups[0].state, groups[0].strategy, groups[0].is_detached), (-1, -1, None));
     }
 
     #[test]
@@ -5356,20 +5560,21 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
             rmpv::Value::Binary(vec![0u8; 18]),
             rmpv::Value::String("x".into()),
             rmpv::Value::Integer(2.into()),
+            rmpv::Value::Integer(0.into()),
         ]);
         match decode(vec![value]) {
             Err(RayError::Serialization(message)) => assert!(
-                message.contains("4 fields"),
+                message.contains("5 fields"),
                 "错误文本没有指出字段数: {}",
                 message
             ),
-            other => panic!("三字段的组返回了 {:?}", other),
+            other => panic!("四字段的组返回了 {:?}", other),
         }
     }
 
     #[test]
     fn decode_placement_groups_rejects_a_textual_id() {
-        let mut value = group_value(&[0u8; 18], "x", 2, 0);
+        let mut value = group_value(&[0u8; 18], "x", 2, 0, Some(false));
         if let rmpv::Value::Array(fields) = &mut value {
             fields[0] = rmpv::Value::String("not a bin".into());
         }
@@ -5384,8 +5589,94 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
     }
 
     #[test]
+    fn decode_placement_groups_rejects_non_bool_is_detached() {
+        let mut value = group_value(&[0u8; 18], "x", 2, 0, Some(false));
+        if let rmpv::Value::Array(fields) = &mut value {
+            fields[4] = rmpv::Value::Integer(1.into());
+        }
+        match decode(vec![value]) {
+            Err(RayError::Serialization(message)) => assert!(
+                message.contains("is_detached"),
+                "错误文本没有指出 is_detached 字段: {}",
+                message
+            ),
+            other => panic!("整数 is_detached 返回了 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn node_affinity_options_json_and_validation() {
+        let valid_node_id = "0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        let task_opts = TaskOptions::new().node_affinity(valid_node_id, true);
+        assert_eq!(
+            task_opts.to_json(),
+            format!(
+                "{{\"node_affinity\":{{\"node_id\":\"{valid_node_id}\",\"soft\":true}}}}"
+            )
+        );
+        let actor_opts = ActorOptions::new().node_affinity(valid_node_id, false);
+        assert_eq!(
+            actor_opts.to_json(),
+            format!(
+                "{{\"node_affinity\":{{\"node_id\":\"{valid_node_id}\",\"soft\":false}}}}"
+            )
+        );
+
+        // 根据当前构建 SDK 轨道校验：补丁 SDK 通过，官方 SDK 返回 Unsupported。
+        if rayrust_sys::BUILD_RAY_CPP_PATCH_REV >= 4 {
+            assert!(check_task_options(&task_opts).is_ok());
+            assert!(check_actor_options(&actor_opts).is_ok());
+        } else {
+            assert!(matches!(
+                check_task_options(&task_opts),
+                Err(RayError::Unsupported(_))
+            ));
+            assert!(matches!(
+                check_actor_options(&actor_opts),
+                Err(RayError::Unsupported(_))
+            ));
+        }
+
+        // 非法 node_id（长度不符、非 hex、全 0xff nil、互斥 placement_group_id）在双轨均报 Ffi。
+        for bad_id in [
+            "",
+            "1234",
+            "g123456789abcdef0123456789abcdef0123456789abcdef01234567",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        ] {
+            let t = TaskOptions::new().node_affinity(bad_id, false);
+            assert!(
+                matches!(check_task_options(&t), Err(RayError::Ffi(_))),
+                "bad node_id {bad_id:?} should return RayError::Ffi"
+            );
+            let a = ActorOptions::new().node_affinity(bad_id, true);
+            assert!(
+                matches!(check_actor_options(&a), Err(RayError::Ffi(_))),
+                "bad actor node_id {bad_id:?} should return RayError::Ffi"
+            );
+        }
+
+        // 同时指定 placement_group 与 node_affinity 互斥报错。
+        let both_task = TaskOptions::new()
+            .placement_group(vec![0x01u8; 18], 0)
+            .node_affinity(valid_node_id, false);
+        assert!(matches!(
+            check_task_options(&both_task),
+            Err(RayError::Ffi(ref m)) if m.contains("cannot specify both")
+        ));
+        let both_actor = ActorOptions::new()
+            .placement_group(vec![0x01u8; 18], 0)
+            .node_affinity(valid_node_id, true);
+        assert!(matches!(
+            check_actor_options(&both_actor),
+            Err(RayError::Ffi(ref m)) if m.contains("cannot specify both")
+        ));
+    }
+
+    #[test]
     fn decode_placement_groups_rejects_a_state_outside_i32() {
-        let value = group_value(&[0u8; 18], "x", i64::from(i32::MAX) + 1, 0);
+        let value = group_value(&[0u8; 18], "x", i64::from(i32::MAX) + 1, 0, Some(false));
         match decode(vec![value]) {
             Err(RayError::Serialization(message)) => assert!(
                 message.contains("does not fit in i32"),
@@ -5423,8 +5714,8 @@ fn with_registry_epoch<T>(f: impl FnOnce() -> T) -> T {
             other => panic!("空数组返回了 {:?}", other),
         }
         let two = decode(vec![
-            group_value(&[0u8; 18], "a", 2, 0),
-            group_value(&[1u8; 18], "b", 2, 0),
+            group_value(&[0u8; 18], "a", 2, 0, Some(false)),
+            group_value(&[1u8; 18], "b", 2, 0, Some(true)),
         ])
         .expect("两个组");
         match unwrap_single_group(two, || "not found".to_string()) {

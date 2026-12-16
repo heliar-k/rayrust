@@ -12,6 +12,7 @@
 //! thread the user spawned inside a task or actor gets `Ok(None)` / [`RayError::Runtime`], never
 //! the random task ID Ray lazily assigns to an unannounced thread.
 
+use std::collections::HashMap;
 use std::os::raw::c_int;
 
 use rayrust_sys::CBytesGuard;
@@ -185,6 +186,40 @@ impl RuntimeContext {
             "ray_is_current_task_canceled",
             unsafe { rayrust_sys::ray_is_current_task_canceled() },
         )
+    }
+
+    /// The ID of the Ray node hosting the current process, as a 56-character lowercase hex
+    /// string.
+    ///
+    /// Returns `Ok(None)` in local mode. Requires a patched Ray C++ SDK (`PATCH_REV >= 4`);
+    /// returns [`RayError::Unsupported`] when built against an official PyPI SDK.
+    pub fn get_node_id(&self) -> Result<Option<String>, RayError> {
+        optional_id("ray_get_node_id", unsafe { rayrust_sys::ray_get_node_id() })
+    }
+
+    /// The IP address of the Ray node hosting the current process.
+    ///
+    /// Returns a non-empty IP address string in both cluster mode and local mode. Requires a
+    /// patched Ray C++ SDK (`PATCH_REV >= 4`); returns [`RayError::Unsupported`] when built
+    /// against an official PyPI SDK.
+    pub fn get_node_ip_address(&self) -> Result<String, RayError> {
+        let bytes = unsafe { rayrust_sys::ray_get_node_ip_address() };
+        let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }
+            .ok_or_else(|| context_error("ray_get_node_ip_address"))?;
+        text_of("ray_get_node_ip_address", &guard)
+    }
+
+    /// Map from accelerator resource name (such as `"GPU"`, `"TPU"`, `"neuron_cores"`, `"HPU"`,
+    /// `"NPU"`, `"RBLN"`, `"FURIOSA"`) to the list of accelerator device IDs assigned to the
+    /// current context.
+    ///
+    /// Returns an empty map in local mode. Requires a patched Ray C++ SDK (`PATCH_REV >= 4`);
+    /// returns [`RayError::Unsupported`] when built against an official PyPI SDK.
+    pub fn get_accelerator_ids(&self) -> Result<HashMap<String, Vec<String>>, RayError> {
+        let bytes = unsafe { rayrust_sys::ray_get_accelerator_ids() };
+        let guard = unsafe { CBytesGuard::from_owned_ffi(bytes) }
+            .ok_or_else(|| context_error("ray_get_accelerator_ids"))?;
+        crate::serialize::deserialize(guard.as_slice())
     }
 }
 

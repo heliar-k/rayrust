@@ -244,6 +244,14 @@ extern "C" {
         bundles_json: *const c_char,
         strategy: c_int,
     ) -> RayBytes;
+    /// Create a placement group with an explicit `detached` lifetime flag, returning its binary
+    /// group ID (`detached == true` requires a patched Ray C++ SDK with `PATCH_REV >= 4`).
+    pub fn ray_placement_group_create_with_options(
+        name: *const c_char,
+        bundles_json: *const c_char,
+        strategy: c_int,
+        detached: bool,
+    ) -> RayBytes;
     /// Remove a placement group by binary ID (`0` on success, `-1` on error).
     pub fn ray_placement_group_remove(group_id_data: *const c_char, group_id_len: usize) -> c_int;
     /// Wait up to `timeout_seconds` for a placement group to become ready (`1` ready, `0` timeout, `-1` error).
@@ -385,6 +393,15 @@ extern "C" {
     pub fn ray_should_capture_child_tasks_in_placement_group() -> c_int;
     /// Return whether the current worker task was cancelled (`1` yes, `0` no, `-1` error).
     pub fn ray_is_current_task_canceled() -> c_int;
+    /// Return the current node ID as 28 raw binary bytes, or a non-null zero-length buffer in
+    /// local mode (requires a patched Ray C++ SDK with `PATCH_REV >= 4`).
+    pub fn ray_get_node_id() -> RayBytes;
+    /// Return the current node IP address as UTF-8 bytes (requires a patched Ray C++ SDK with
+    /// `PATCH_REV >= 4`).
+    pub fn ray_get_node_ip_address() -> RayBytes;
+    /// Return the visible accelerator IDs map encoded as msgpack `map<str, array<str>>` (requires
+    /// a patched Ray C++ SDK with `PATCH_REV >= 4`).
+    pub fn ray_get_accelerator_ids() -> RayBytes;
     /// Cancel a running or pending task by object ID (`0` on success, `-1` on error).
     pub fn ray_cancel(
         id_data: *const c_char,
@@ -507,6 +524,9 @@ pub enum ErrorKind {
     /// Ray marked the object as failed with an error type outside the seven classes translated by
     /// the C++ SDK; recorded by `ray_get` and `ray_get_many` on a zero-length error buffer.
     Unclassified = 9,
+    /// The linked Ray C++ SDK does not support the requested capability (for example invoking a
+    /// Patched SDK feature when built against an Official PyPI SDK).
+    Unsupported = 10,
 }
 
 impl ErrorKind {
@@ -524,6 +544,7 @@ impl ErrorKind {
             7 => ErrorKind::Timeout,
             8 => ErrorKind::Runtime,
             9 => ErrorKind::Unclassified,
+            10 => ErrorKind::Unsupported,
             _ => ErrorKind::Generic,
         }
     }

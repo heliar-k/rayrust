@@ -1390,6 +1390,46 @@ impl RestartableContextActor {
     }
 }
 
+/// 补丁版 SDK 新增 `RuntimeContext` 查询结果的工人侧快照。
+#[derive(serde::Serialize)]
+pub struct PatchRuntimeInfo {
+    /// 当前节点 ID（56 字符十六进制），本地模式为 `None`。
+    pub node_id: Option<String>,
+    /// 当前节点 IP 地址。
+    pub node_ip: String,
+    /// 当前上下文可见的加速器资源 ID 映射。
+    pub accelerator_ids: std::collections::HashMap<String, Vec<String>>,
+}
+
+fn collect_patch_runtime_info() -> Result<PatchRuntimeInfo, String> {
+    let ctx = rayrust::get_runtime_context();
+    Ok(PatchRuntimeInfo {
+        node_id: ctx.get_node_id().map_err(ctx_err)?,
+        node_ip: ctx.get_node_ip_address().map_err(ctx_err)?,
+        accelerator_ids: ctx.get_accelerator_ids().map_err(ctx_err)?,
+    })
+}
+
+/// 在普通任务中采集节点 ID、节点 IP 与加速器 ID 映射（用于补丁 SDK 集群回归）。
+#[remote]
+pub fn patch_runtime_info() -> Result<PatchRuntimeInfo, String> {
+    collect_patch_runtime_info()
+}
+
+/// 在 actor 中采集节点 ID、节点 IP 与加速器 ID 映射（用于补丁 SDK 节点亲和与上下文回归）。
+struct PatchProbeActor;
+
+#[rayrust::actor]
+impl PatchProbeActor {
+    fn new() -> Self {
+        PatchProbeActor
+    }
+
+    fn info(&self) -> Result<PatchRuntimeInfo, String> {
+        collect_patch_runtime_info()
+    }
+}
+
 /// 在宿主 `ray_shutdown()` 关门之后从 worker `.so` 调用 `ray_put`，
 /// 验证全进程共享 `RuntimeGate` 立即拒绝并返回关闭错误（而非“未初始化”）。
 #[no_mangle]

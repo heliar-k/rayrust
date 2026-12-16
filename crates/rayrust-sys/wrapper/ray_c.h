@@ -232,22 +232,23 @@ void ray_shutdown(void);
 /// 或 `CoreWorkerProcess::EnsureInitialized`（同文件 `:842-856`）里调用 `QuickExit()`
 /// （`_Exit(1)`，`src/ray/util/process.cc:845-848`）终止进程，`RAY_CATCH` 无法捕获。
 ///
-/// - 关闭期间被拒绝的入口（共 41 个）：`ray_put`、`ray_put_xlang`、`ray_get`、
+/// - 关闭期间被拒绝的入口（共 45 个）：`ray_put`、`ray_put_xlang`、`ray_get`、
 ///   `ray_wait`、`ray_get_many`、`ray_task_call_with_options`、`ray_task_call_python`、
 ///   `ray_task_call_python_with_options`、`ray_actor_create_with_options`、
 ///   `ray_actor_create_python_with_options`、`ray_actor_call`、
 ///   `ray_actor_call_python`、`ray_actor_kill`、`ray_actor_handle_serialize`、
 ///   `ray_actor_handle_deserialize`、`ray_placement_group_create`、
-///   `ray_placement_group_remove`、`ray_placement_group_wait_ready`、
-///   `ray_placement_group_get_all`、`ray_placement_group_get_by_id`、
-///   `ray_placement_group_get_by_name`、`ray_was_current_actor_restarted`、
-///   `ray_get_namespace`、`ray_get_actor`、`ray_cancel`、`ray_gauge_set`、
-///   `ray_counter_inc`、`ray_histogram_observe`、`ray_metric_record`、
-///   `ray_get_job_id`、`ray_get_worker_id`、`ray_get_task_id`、`ray_get_task_name`、
-///   `ray_get_actor_id`、`ray_get_actor_name`、`ray_get_placement_group_id`、
-///   `ray_was_current_actor_restarted_checked`、
+///   `ray_placement_group_create_with_options`、`ray_placement_group_remove`、
+///   `ray_placement_group_wait_ready`、`ray_placement_group_get_all`、
+///   `ray_placement_group_get_by_id`、`ray_placement_group_get_by_name`、
+///   `ray_was_current_actor_restarted`、`ray_get_namespace`、`ray_get_actor`、
+///   `ray_cancel`、`ray_gauge_set`、`ray_counter_inc`、`ray_histogram_observe`、
+///   `ray_metric_record`、`ray_get_job_id`、`ray_get_worker_id`、`ray_get_task_id`、
+///   `ray_get_task_name`、`ray_get_actor_id`、`ray_get_actor_name`、
+///   `ray_get_placement_group_id`、`ray_was_current_actor_restarted_checked`、
 ///   `ray_should_capture_child_tasks_in_placement_group`、
-///   `ray_is_current_task_canceled`。被拒绝时返回
+///   `ray_is_current_task_canceled`、`ray_get_node_id`、`ray_get_node_ip_address`、
+///   `ray_get_accelerator_ids`。被拒绝时返回
 ///   各自的空值或错误码，错误类别为 `RAY_ERROR_KIND_RUNTIME`，`ray_last_error_bytes()`
 ///   消息原文为：
 ///   `the Ray runtime is shutting down or has shut down: calls are refused until a new runtime is initialized`。
@@ -994,7 +995,8 @@ ray_bytes_t ray_actor_handle_deserialize(const char *serialized_data,
 
 // ─── Placement Group ──────────────────────────────────────────
 
-/// Create a placement group.
+/// Create a non-detached placement group (equivalent to
+/// `ray_placement_group_create_with_options(..., false)`).
 /// `name` is a null-terminated string (can be NULL).
 /// `bundles_json` is a JSON array of bundle objects; a non-array document, an
 /// array element that is not an object, or a resource value that is not a
@@ -1009,6 +1011,17 @@ ray_bytes_t ray_actor_handle_deserialize(const char *serialized_data,
 ray_bytes_t ray_placement_group_create(const char *name,
                                         const char *bundles_json,
                                         int strategy);
+
+/// Create a placement group with an explicit `detached` lifetime flag.
+/// When `detached` is true, the group outlives the job that created it; this
+/// requires a patched Ray C++ SDK (`RAYRUST_BUILD_RAY_CPP_PATCH_REV >= 4`) and returns
+/// `{NULL, 0}` with `RAY_ERROR_KIND_UNSUPPORTED` when built against an official
+/// PyPI SDK.
+/// 关闭期间同样拒绝（返回 data=NULL），类别是 `RAY_ERROR_KIND_RUNTIME`。
+ray_bytes_t ray_placement_group_create_with_options(const char *name,
+                                                     const char *bundles_json,
+                                                     int strategy,
+                                                     bool detached);
 
 /// Remove a placement group by ID.
 /// `group_id_data`/`group_id_len` must be exactly 18 bytes
@@ -1064,7 +1077,8 @@ int ray_placement_group_wait_ready(const char *group_id_data, size_t group_id_le
                                    int timeout_seconds);
 
 /// Query placement groups. Each returns a msgpack array of groups, where a group
-/// is a 4-element array [id (bin), name (str), state (int), strategy (int)].
+/// is a 5-element array [id (bin), name (str), state (int), strategy (int),
+/// is_detached (bool on patched SDK, nil on official SDK)].
 /// - `ray_placement_group_get_all`: every row in the GCS table, including the
 ///   ones whose state is REMOVED. GCS rewrites the row to REMOVED instead of
 ///   deleting it (`src/ray/gcs/gcs_placement_group_manager.cc:458-469`), so "all"
@@ -1279,6 +1293,27 @@ int ray_should_capture_child_tasks_in_placement_group(void);
 /// `CoreWorker::IsTaskCanceled(const TaskID &)`。驱动进程、本地模式、以及 worker 内脱离任务
 /// 执行线程的调用返回 -1，消息说明任务取消检测只在 worker 侧执行中的任务内可用。
 int ray_is_current_task_canceled(void);
+
+/// 当前进程所在节点的 ID（28 字节原始二进制，`NodeID::Size()`）。
+/// 集群模式下返回当前节点 ID；本地模式返回非空零长缓冲表示缺失。
+/// 需要补丁版 Ray C++ SDK（`RAYRUST_BUILD_RAY_CPP_PATCH_REV >= 4`）；官方 SDK 下返回
+/// `{NULL, 0}` 并写入 `RAY_ERROR_KIND_UNSUPPORTED`。
+/// 关闭期间拒绝（返回 data=NULL），类别是 `RAY_ERROR_KIND_RUNTIME`。
+ray_bytes_t ray_get_node_id(void);
+
+/// 当前进程所在节点的 IP 地址（UTF-8 文本）。
+/// 集群模式与本地模式均返回非空 IP 地址字符串。
+/// 需要补丁版 Ray C++ SDK（`RAYRUST_BUILD_RAY_CPP_PATCH_REV >= 4`）；官方 SDK 下返回
+/// `{NULL, 0}` 并写入 `RAY_ERROR_KIND_UNSUPPORTED`。
+/// 关闭期间拒绝（返回 data=NULL），类别是 `RAY_ERROR_KIND_RUNTIME`。
+ray_bytes_t ray_get_node_ip_address(void);
+
+/// 当前上下文可见的加速器资源 ID 映射（msgpack 编码的 `map<str, array<str>>`）。
+/// 集群模式下返回标准加速器资源名到设备 ID 列表的映射；本地模式返回空 map。
+/// 需要补丁版 Ray C++ SDK（`RAYRUST_BUILD_RAY_CPP_PATCH_REV >= 4`）；官方 SDK 下返回
+/// `{NULL, 0}` 并写入 `RAY_ERROR_KIND_UNSUPPORTED`。
+/// 关闭期间拒绝（返回 data=NULL），类别是 `RAY_ERROR_KIND_RUNTIME`。
+ray_bytes_t ray_get_accelerator_ids(void);
 
 /// Cancel a remote task by object ID.
 /// `id_data` must be exactly 28 bytes (the Ray 2.51.1 ObjectID length); any
@@ -1688,6 +1723,8 @@ typedef enum {
     /// Ray 判定该对象失败，且错误类型在 C++ SDK 翻译的七种之外：仅由 `ray_get` 与
     /// `ray_get_many` 的零长度结果给出，与 Ray 的异常层次无关。
     RAY_ERROR_KIND_UNCLASSIFIED = 9,
+    /// 当前链接的 Ray C++ SDK 不具备请求的能力（例如在官方 PyPI SDK 上调用补丁 SDK 专属能力）。
+    RAY_ERROR_KIND_UNSUPPORTED = 10,
 } ray_error_kind_t;
 
 /// Get the last error message bytes (thread-local) and their byte length.
@@ -1698,8 +1735,8 @@ typedef enum {
 void ray_last_error_bytes(const char **data, size_t *len);
 
 /// Get the class of the last error (thread-local), one of ray_error_kind_t
-/// （0..=9，含关闭闸门写入的 `RAY_ERROR_KIND_RUNTIME` 与零长度结果写入的
-/// `RAY_ERROR_KIND_UNCLASSIFIED`）。
+/// （0..=10，含关闭闸门写入的 `RAY_ERROR_KIND_RUNTIME`、零长度结果写入的
+/// `RAY_ERROR_KIND_UNCLASSIFIED` 与能力缺失写入的 `RAY_ERROR_KIND_UNSUPPORTED`）。
 /// Returns RAY_ERROR_KIND_NONE when no error is recorded on this thread
 /// (`ray_last_error_bytes` writes `*data = NULL, *len = 0`).
 int ray_last_error_kind(void);
