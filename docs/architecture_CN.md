@@ -26,8 +26,8 @@
 - `cargo:warning=Using Ray C++ SDK at <dir> (from python3, Ray <ver>)`
 - `cargo:warning=Using Ray C++ SDK at <dir> (from download, Ray <ver>, sha256 <64 个十六进制字符的摘要>)`
 
-- **构建期校验**：`rayrust-sys/build.rs` 从 `libray_api.so` 的 ELF64 `SHT_SYMTAB` 提取 `_ZL11kRayVersion`（无符号表时读取 `../_version.py`），校验版本 `>= 2.56.1` 并记录为 `RAYRUST_BUILD_RAY_VERSION`，同时通过 `ray::RuntimeEnv::Deserialize` 导出符号探测 `_GLIBCXX_USE_CXX11_ABI` 并校验 136 字节 `ray::RayObject` 布局。
-- **运行期校验**：`Ray::connect` 与工人回调核对已加载 `libray_api.so` 的 `kRayVersion` 与构建版本一致；集群模式下连接时通过 `dlsym` 解析的 `ray::gcs::GlobalStateAccessor::GetInternalKV` 自动读取 GCS 内部 KV `("cluster", "CLUSTER_METADATA")`，校验集群 `ray_version` 与构建版本一致（低于 `2.56.1` 时同时指明最低版本要求 `Ray >= 2.56.1`）。调用方也可通过 `Ray::sdk_version()` 与 `Ray::loaded_sdk_version()` 查询构建期与运行期加载的 SDK 版本。
+- **构建期校验**：`rayrust-sys/build.rs` 从 `libray_api.so` 的 ELF64 `SHT_SYMTAB` 提取 `_ZL11kRayVersion`（无符号表时读取 `../_version.py`），校验版本 `>= 2.56.1` 并记录为 `RAYRUST_BUILD_RAY_VERSION`；同时探测 `include/ray/api/patch_info.h` 与 `libray_api.so` 的动态符号 `ray_cpp_patch_rev` 并记录 `RAYRUST_BUILD_RAY_CPP_PATCH_REV`（官方 PyPI SDK 为 `0`，补丁版 `ray-cpp` SDK 为 `>= 4`，拒绝头库不一致或缺少元数据的旧补丁布局），并通过 `ray::RuntimeEnv::Deserialize` 导出符号探测 `_GLIBCXX_USE_CXX11_ABI`、校验 136 字节 `ray::RayObject` 布局。
+- **运行期校验**：`Ray::connect` 与工人回调同时核对已加载 `libray_api.so` 的 `kRayVersion` 与 `ray_cpp_patch_rev` 是否与构建期一致；集群模式下连接时通过 `dlsym` 解析的 `ray::gcs::GlobalStateAccessor::GetInternalKV` 自动读取 GCS 内部 KV `("cluster", "CLUSTER_METADATA")`，校验集群 `ray_version` 与构建版本一致（低于 `2.56.1` 时同时指明最低版本要求 `Ray >= 2.56.1`）。调用方可通过 `Ray::sdk_version()`、`Ray::loaded_sdk_version()`、`Ray::sdk_patch_rev()` 与 `Ray::loaded_sdk_patch_rev()` 查询构建期与运行期的 SDK 版本及补丁修订号。
 
 ## 关键设计决策
 
